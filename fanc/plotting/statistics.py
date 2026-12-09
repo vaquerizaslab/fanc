@@ -128,8 +128,9 @@ def restriction_site_distance_plot(pairs, ax=None, max_percentile=95,
     """
     Plot the distribution of read pair restriction site distances.
 
-    The sum of distances to the nearest restriction site of each mate
-    is equivalent to the insert size of the sequenced DNA molecule. As
+    The sum of the distances of each mate's 5' end to the restriction
+    site it points towards (see :func:`~fanc.pairs.FragmentRead.re_distance`)
+    approximates the insert size of the sequenced DNA molecule. As
     such, this plot can serve as a quality control for DNA fragmentation
     prior to sequencing. It can also be used to derive a cutoff for the
     :class:`~fanc.pairs.ReDistanceFilter`, which excludes mate pairs with

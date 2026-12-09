@@ -477,7 +477,8 @@ def auto_parser():
         type=int,
         default=10000,
         help="Insert / ligation fragment sizes are inferred from the "
-             "sum of distances of both reads to the nearest restriction sites. "
+             "sum of distances of both reads (from their 5' ends) to the "
+             "restriction site each read points towards. "
              "Fragment larger than this value are filtered from the Pairs object. "
              "The default value of %(default)d only removes extremely large fragments, "
              "and is thus considered conservative."

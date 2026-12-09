@@ -37,6 +37,26 @@ from .tools.files import split_sam_pairs
 logger = logging.getLogger(__name__)
 
 
+def five_prime_position(read):
+    """
+    Get the (0-based) reference position of the 5' end of an aligned read.
+
+    For reads on the forward strand this is the leftmost aligned base
+    (:code:`read.pos`), for reads on the reverse strand it is the rightmost
+    aligned base (:code:`read.reference_end - 1`). Reads without alignment
+    end information (e.g. :class:`~MinimalRead` from pairs text files, which
+    already store 5' positions) return :code:`read.pos`.
+
+    :param read: :class:`~pysam.AlignedSegment` or :class:`~MinimalRead`
+    :return: int
+    """
+    if read.flag & 16:
+        reference_end = getattr(read, 'reference_end', None)
+        if reference_end is not None:
+            return reference_end - 1
+    return read.pos
+
+
 def generate_pairs(sam1_file, sam2_file, regions,
                    restriction_enzyme=None, output_file=None,
                    read_filters=(), check_sorted=True,
@@ -231,8 +251,8 @@ def _load_paired_sam_worker(monitor, input_file_queue, output_file_queue, fi, fe
         pair_generator._unmappable_count = unmappable
 
         for read1, read2 in pair_generator:
-            chrom1, pos1, flag1 = read1.reference_name, read1.pos, read1.flag
-            chrom2, pos2, flag2 = read2.reference_name, read2.pos, read2.flag
+            chrom1, pos1, flag1 = read1.reference_name, five_prime_position(read1), read1.flag
+            chrom2, pos2, flag2 = read2.reference_name, five_prime_position(read2), read2.flag
             chrom1 = chrom1.decode() if isinstance(chrom1, bytes) else chrom1
             chrom2 = chrom2.decode() if isinstance(chrom2, bytes) else chrom2
 
@@ -351,8 +371,8 @@ def _read_pairs_worker(read_pairs, input_queue, monitor, batch_size=100000, erro
         read_pairs_batch = []
         for read1, read2 in read_pairs:
             read_pairs_batch.append((
-                (read1.reference_name, read1.pos, read1.flag),
-                (read2.reference_name, read2.pos, read2.flag)
+                (read1.reference_name, five_prime_position(read1), read1.flag),
+                (read2.reference_name, five_prime_position(read2), read2.flag)
             ))
             if len(read_pairs_batch) >= batch_size:
                 logger.debug("Submitting read pair batch ({}) to input queue".format(batch_size))
@@ -1033,9 +1053,21 @@ class FragmentRead(object):
 
     def re_distance(self):
         """
-        Get the distance of the alignment to the nearest restriction site.
+        Get the distance of the read's 5' end to the restriction site it points towards.
+
+        Hi-C reads are sequenced from the end of the molecule towards the
+        ligation junction, i.e. towards the fragment end for reads on the
+        + strand and towards the fragment start for reads on the - strand.
+        The sum of this distance for both reads of a pair approximates the
+        size of the sequenced DNA molecule. If the strand is unknown (0),
+        the distance to the nearest restriction site is returned.
+
         :return: int
         """
+        if self.strand > 0:
+            return abs(self.fragment.end - self.position)
+        if self.strand < 0:
+            return abs(self.position - self.fragment.start)
         return min(abs(self.position - self.fragment.start),
                    abs(self.position - self.fragment.end))
 
@@ -1267,9 +1299,10 @@ class ReadPairs(RegionPairsTable):
 
     def _read_fragment_info(self, read):
         chromosome = read.reference_name
+        position = five_prime_position(read)
         fragment_info = None
         for row in self._regions.where(
-                        "(start <= %d) & (end >= %d) & (chromosome == b'%s')" % (read.pos, read.pos, chromosome)):
+                        "(start <= %d) & (end >= %d) & (chromosome == b'%s')" % (position, position, chromosome)):
             fragment_info = [row['ix'], self._chromosome_to_ix[chromosome], row['start'], row['end']]
 
         if fragment_info is None:
@@ -1283,8 +1316,8 @@ class ReadPairs(RegionPairsTable):
         f_ix2, f_chromosome_ix2, f_start2, f_end2 = self._read_fragment_info(read2)
         r_strand1 = -1 if read1.flag & 16 else 1
         r_strand2 = -1 if read2.flag & 16 else 1
-        return ((read1.pos, r_strand1, f_ix1, f_chromosome_ix1, f_start1, f_end1),
-                (read2.pos, r_strand2, f_ix2, f_chromosome_ix2, f_start2, f_end2))
+        return ((five_prime_position(read1), r_strand1, f_ix1, f_chromosome_ix1, f_start1, f_end1),
+                (five_prime_position(read2), r_strand2, f_ix2, f_chromosome_ix2, f_start2, f_end2))
 
     def _read_pairs_fragment_info(self, read_pairs, threads=4, batch_size=1000000, timeout=600):
         """
@@ -2643,8 +2676,12 @@ class OutwardPairsFilter(FragmentReadPairFilter):
 
 class ReDistanceFilter(FragmentReadPairFilter):
     """
-    Filters read pairs where the sum of distances of each read to its nearest
-    restriction site is larger than a certain distance.
+    Filters read pairs where the sum of distances of each read's 5' end to
+    the restriction site it points towards is larger than a certain distance.
+
+    This sum approximates the size of the sequenced DNA molecule, so pairs
+    exceeding the expected library fragment size are unlikely to originate
+    from a ligation junction. See :func:`~FragmentRead.re_distance`.
     """
 
     def __init__(self, maximum_distance=10000, mask=None):
@@ -2653,12 +2690,10 @@ class ReDistanceFilter(FragmentReadPairFilter):
 
     def valid_pair(self, pair):
         """
-        Check sum of restriction site distances < maximum_distance.
+        Check sum of restriction site distances <= maximum_distance.
         """
-        d1 = min(abs(pair.left.position - pair.left.fragment.start),
-                 abs(pair.left.position - pair.left.fragment.end))
-        d2 = min(abs(pair.right.position - pair.right.fragment.start),
-                 abs(pair.right.position - pair.right.fragment.end))
+        d1 = pair.left.re_distance()
+        d2 = pair.right.re_distance()
 
         if d1 + d2 > self.maximum_distance:
             return False

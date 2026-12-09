@@ -229,7 +229,8 @@ Example:
 
 Depending on the experimental setup, it is sometimes expected to find valid Hi-C alignments
 near restriction sites. You can filter read pairs for their (cumulative) distance to the
-nearest restriction sites using the ``-d`` parameter. To determine that cutoff, or to detect
+restriction sites the reads point towards (measured from each read's 5' end) using the
+``-d`` parameter. This sum approximates the size of the sequenced DNA molecule. To determine that cutoff, or to detect
 any issues with the Hi-C library, you can first use the ``--re-dist-plot`` parameter. Note
 that this will only plot a sample of 10,000 read pairs for a quick assessment:
 

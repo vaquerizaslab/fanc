@@ -779,7 +779,9 @@ def pairs_parser():
     parser.add_argument(
         '-d', '--filter-re-distance', dest='redist',
         type=int,
-        help='Maximum distance for a read to the nearest restriction site. '
+        help='Maximum sum of the distances of both reads (from their 5\' ends) '
+             'to the restriction site each read points towards. '
+             'This approximates the size of the sequenced DNA molecule. '
              'Default: no RE distance filter'
     )
 
@@ -820,7 +822,8 @@ def pairs_parser():
     parser.add_argument(
         '--re-dist-plot', dest='re_dist_plot',
         help='Plot the distribution of restriction site distances '
-             'of all read pairs (sum left and right read).'
+             'of all read pairs (sum left and right read, measured from '
+             'each read\'s 5\' end in the direction it points).'
     )
 
     parser.add_argument(

@@ -1,3 +1,20 @@
+Unreleased
+
+- Changed how restriction site distances are calculated (fanc pairs -d / --re-dist-plot,
+  fanc auto --max-restriction-site-distance, ReDistanceFilter, FragmentRead.re_distance).
+  The distance is now measured from a read's 5' end to the restriction site the read points
+  towards (fragment end for + strand reads, fragment start for - strand reads), instead of
+  to the nearest restriction site in either direction. The sum for both reads now
+  approximates the size of the sequenced DNA molecule. Previously, reads pointing away from
+  a nearby restriction site were assigned a small distance and passed the filter. This
+  filters slightly more read pairs than before (e.g. ~2% more at the default 10kb cutoff
+  of fanc auto on a yeast test data set) and shifts the restriction site distance plot
+- Read positions loaded from SAM/BAM files are now the 5' ends of alignments: reads on the
+  - strand report their rightmost aligned base instead of their leftmost one. This matches
+  the 4D Nucleome pairs format and is also used to assign reads to restriction fragments.
+  Pairs files created with earlier versions keep their stored (leftmost) positions;
+  recreate them from SAM/BAM to obtain 5' positions
+
 0.9.28
 
 - Fix Biopython import (#182), thanks @rlowe-altoslabs!

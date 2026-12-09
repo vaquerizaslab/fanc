@@ -30,10 +30,12 @@ class TestReadPairs:
         self.pairs.close()
 
     def test_select(self):
+        # read positions are 5' ends: reverse strand reads report their
+        # rightmost aligned base (e.g. 41038 + 76M -> 41113)
         pair = self.pairs[11]
         assert isinstance(pair, FragmentReadPair)
         assert pair.left.position == 40883
-        assert pair.right.position == 41038
+        assert pair.right.position == 41113
         assert pair.left.strand == 1
         assert pair.right.strand == -1
         assert isinstance(pair.left.fragment, GenomicRegion)
@@ -48,7 +50,7 @@ class TestReadPairs:
         pair = self.pairs[21]
         assert isinstance(pair, FragmentReadPair)
         assert pair.left.position == 19616
-        assert pair.right.position == 19735
+        assert pair.right.position == 19925
         assert pair.left.strand == 1
         assert pair.right.strand == -1
         assert isinstance(pair.left.fragment, GenomicRegion)
@@ -63,7 +65,7 @@ class TestReadPairs:
         pair = self.pairs[-1]
         assert isinstance(pair, FragmentReadPair)
         assert pair.left.position == 5066
-        assert pair.right.position == 5199
+        assert pair.right.position == 5308
         assert pair.left.strand == 1
         assert pair.right.strand == -1
         assert isinstance(pair.left.fragment, GenomicRegion)
@@ -134,7 +136,8 @@ class TestReadPairs:
 
         assert len(self.pairs) == 44
         self.pairs.filter(re_filter)
-        assert len(self.pairs) == 10
+        # strand-aware distance from 5' ends (10 with the old nearest-site distance)
+        assert len(self.pairs) == 4
 
     def test_filter_self_ligated(self):
         mask = self.pairs.add_mask_description('self_ligated', 'Mask read pairs that represent self-ligated fragments')
@@ -169,8 +172,9 @@ class TestReadPairs:
     def test_re_dist(self):
         read1 = FragmentRead(GenomicRegion(chromosome='chr1', start=1, end=1000), position=200, strand=-1)
         assert read1.re_distance() == 199
+        # reverse strand read points towards the fragment start, not the nearer end
         read2 = FragmentRead(GenomicRegion(chromosome='chr1', start=1, end=1000), position=990, strand=-1)
-        assert read2.re_distance() == 10
+        assert read2.re_distance() == 989
 
     def test_iterate_exclude_filters(self):
         mask = self.pairs.add_mask_description('inwards', 'Mask read pairs that are inward '
@@ -188,11 +192,11 @@ class TestReadPairs:
         self.pairs.filter(re_filter)
         assert len(self.pairs) == 0
         assert len(list(self.pairs.pairs(excluded_filters=['inwards', 'outwards', 're-dist']))) == 44
-        assert len(list(self.pairs.pairs(excluded_filters=['inwards', 'outwards']))) == 10
+        assert len(list(self.pairs.pairs(excluded_filters=['inwards', 'outwards']))) == 4
         assert len(list(self.pairs.pairs(excluded_filters=['inwards', 're-dist']))) == 28
         assert len(list(self.pairs.pairs(excluded_filters=['outwards', 're-dist']))) == 18
-        assert len(list(self.pairs.pairs(excluded_filters=['inwards']))) == 8
-        assert len(list(self.pairs.pairs(excluded_filters=['outwards']))) == 2
+        assert len(list(self.pairs.pairs(excluded_filters=['inwards']))) == 4
+        assert len(list(self.pairs.pairs(excluded_filters=['outwards']))) == 0
         assert len(list(self.pairs.pairs(excluded_filters=['re-dist']))) == 2
         assert len(list(self.pairs.pairs(excluded_filters=[in_filter, re_filter]))) == 28
         assert len(list(self.pairs.pairs(excluded_filters=[in_filter, mask]))) == 28
@@ -587,5 +591,84 @@ class TestReadPairErrorPropagation:
         try:
             with pytest.raises((OSError, ValueError)):
                 pairs.add_read_pairs_from_sam(truncated, bams[1], threads=1, check_sorted=False)
+        finally:
+            pairs.close()
+
+
+class TestStrandAwareReDistance:
+    """
+    AUDIT FILT-2: the restriction site distance is measured from the read's
+    5' end to the restriction site the read points towards (fragment end for
+    reads on the + strand, fragment start for reads on the - strand).
+    """
+    fragment = GenomicRegion(chromosome='chr1', start=1, end=1000)
+
+    @pytest.mark.parametrize("position,strand,expected", [
+        (990, 1, 10),    # + strand, pointing towards the near site
+        (200, 1, 800),   # + strand, pointing away from the near site
+        (200, -1, 199),  # - strand, pointing towards the near site
+        (990, -1, 989),  # - strand, pointing away from the near site
+    ])
+    def test_fragment_read(self, position, strand, expected):
+        read = FragmentRead(self.fragment, position=position, strand=strand)
+        assert read.re_distance() == expected
+
+    def test_filter_reads_pointing_away(self):
+        pairs = _synthetic_pairs([(0, 990, 1, 5, 5010, -1),   # both point at near sites: 10 + 9
+                                  (0, 50, 1, 5, 5010, -1),    # left points away: 950 + 9
+                                  (0, 990, 1, 5, 5950, -1)])  # right points away: 10 + 949
+        try:
+            mask = pairs.add_mask_description('re-dist', 'test')
+            pairs.filter(ReDistanceFilter(maximum_distance=500, mask=mask))
+            assert [pair.ix for pair in pairs.pairs()] == [0]
+        finally:
+            pairs.close()
+
+
+class TestFivePrimePositions:
+    """
+    AUDIT FILT-2: read positions loaded from SAM/BAM are the 5' end of the
+    alignment (leftmost base for + strand, rightmost base for - strand).
+    """
+    header = {'HD': {'VN': '1.0', 'SO': 'queryname'}, 'SQ': [{'LN': 20000, 'SN': 'chr1'}]}
+
+    def _sam_files(self, tmpdir):
+        sam1 = os.path.join(str(tmpdir), 'r1.sam')
+        sam2 = os.path.join(str(tmpdir), 'r2.sam')
+        # q1: mate1 + strand at 1000, mate2 - strand with leftmost base 5980,
+        #     30M alignment -> 5' end at 6009, in the next 1kb fragment
+        # q2: mate1 - strand at 2000 (5' end 2029), mate2 + strand at 8000
+        _write_sam(sam1, [('q1', 0, 1000, 0), ('q2', 0, 2000, 16)], self.header)
+        _write_sam(sam2, [('q1', 0, 5980, 16), ('q2', 0, 8000, 0)], self.header)
+        return sam1, sam2
+
+    def _pairs(self):
+        pairs = ReadPairs()
+        pairs.add_regions([GenomicRegion(chromosome='chr1', start=i * 1000 + 1, end=(i + 1) * 1000)
+                           for i in range(20)], preserve_attributes=False)
+        return pairs
+
+    def _check(self, pairs):
+        observed = sorted((p.left.position, p.left.strand, p.left.fragment.ix,
+                           p.right.position, p.right.strand, p.right.fragment.ix)
+                          for p in pairs.pairs())
+        assert observed == [(1000, 1, 1, 6009, -1, 6),
+                            (2029, -1, 2, 8000, 1, 8)]
+
+    def test_sam_generator(self, tmpdir):
+        sam1, sam2 = self._sam_files(tmpdir)
+        pairs = self._pairs()
+        try:
+            pairs.add_read_pairs(SamBamReadPairGenerator(sam1, sam2), threads=1)
+            self._check(pairs)
+        finally:
+            pairs.close()
+
+    def test_split_sam(self, tmpdir):
+        sam1, sam2 = self._sam_files(tmpdir)
+        pairs = self._pairs()
+        try:
+            pairs.add_read_pairs_from_sam(sam1, sam2, threads=1)
+            self._check(pairs)
         finally:
             pairs.close()

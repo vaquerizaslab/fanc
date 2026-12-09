@@ -100,8 +100,9 @@ two associated reads in the :py:attr:`~fanc.pairs.FragmentReadPair.left` and
 :class:`~fanc.pairs.FragmentRead` objects contain information about the read's mapping
 location (``pair.right.position`` and ``pair.right.strand``), and the fragment it maps to
 (``pair.right.fragment``). For convenience, you can also directly calculate the distance of
-the read to the end of the fragment (which is the nearest restriction site) using
-``pair.right.re_distance()``. The ``pair.right.fragment`` attribute is of type
+the read's 5' end to the restriction site it points towards (the fragment end for reads on
+the + strand, the fragment start for reads on the - strand) using
+``pair.right.re_distance()``. Read positions are the 5' ends of the alignments. The ``pair.right.fragment`` attribute is of type
 :class:`~genomic_regions.regions.GenomicRegion`, which has lots of useful properties which
 you can find in the `genomic_regions documentation <https://github.com/vaquerizaslab/genomic_regions>`_.
 Incidentally, the above pair is a self-ligated" fragment, which will be filtered out
@@ -188,8 +189,8 @@ Here are the filters available in FAN-C for read/fragment pairs:
 - :class:`~fanc.pairs.SelfLigationFilter` removes all pairs where both reads map to the same fragment
 - :class:`~fanc.pairs.ReDistanceFilter` can filter for an expected DNA (not restriction) fragment
   size in Hi-C libraries that result from fragmentation (typically sonication). It sums up the
-  distance of both reads to their nearest restriction site. If that sum exceeds the cutoff set at
-  filter creation, it will be marked as invalid
+  distances of both reads (from their 5' ends) to the restriction site each read points towards.
+  If that sum exceeds the cutoff set at filter creation, it will be marked as invalid
 - :class:`~fanc.pairs.PCRDuplicateFilter` will find pairs mapping to the exact same genomic locations
   (both reads), and will only retain one copy of the exact duplicates.
 - :class:`~fanc.pairs.InwardPairsFilter` and :class:`~fanc.pairs.OutwardPairsFilter` are removing
