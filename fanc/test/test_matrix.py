@@ -1,3 +1,5 @@
+import functools
+import itertools
 import os
 import numpy as np
 from fanc.compatibility.cooler import to_cooler
@@ -80,6 +82,40 @@ def _get_test_edges(folder=test_dir, norm=False):
     return edges
 
 
+@functools.lru_cache(maxsize=None)
+def _test_edge_weights(norm):
+    """Expected edge weights {(source, sink): weight}, parsed once per test process."""
+    return {(e.source, e.sink): e.weight for e in _get_test_edges(norm=norm)}
+
+
+def _assert_edge_weights(edges, expected, skip_missing=False, rtol=1e-03):
+    """
+    Compare edge weights against expected weights in one vectorised check.
+
+    :param skip_missing: if False, every edge must be present in expected
+    """
+    observed, wanted, missing = [], [], []
+    for edge in edges:
+        key = (edge.source, edge.sink)
+        try:
+            wanted.append(expected[key])
+        except KeyError:
+            if not skip_missing:
+                missing.append(key)
+            continue
+        observed.append(edge.weight)
+
+    assert not missing, "{} edges not in expected data, e.g. {}".format(len(missing), missing[:5])
+    assert len(observed) > 0, "no edges compared"
+
+    observed, wanted = np.array(observed), np.array(wanted)
+    close = np.isclose(observed, wanted, rtol=rtol)
+    if not close.all():
+        bad = np.where(~close)[0][:5]
+        raise AssertionError("{} of {} edge weights differ, e.g. observed {} vs expected {}".format(
+            (~close).sum(), len(close), observed[bad].tolist(), wanted[bad].tolist()))
+
+
 class RegionMatrixContainerTestFactory:
     def setup_method(self, method):
         self.matrix = None
@@ -90,25 +126,14 @@ class RegionMatrixContainerTestFactory:
     @pytest.mark.longrunning
     @pytest.mark.parametrize("lazy", [True, False])
     def test_get_edges_uncorrected(self, lazy):
-        edges_dict = {(e.source, e.sink): e.weight for e in _get_test_edges(norm=False)}
-
-        for edge in self.matrix.edges(norm=False, lazy=lazy):
-            assert np.isclose(edge.weight,
-                              edges_dict[(edge.source, edge.sink)],
-                              rtol=1e-03)
+        _assert_edge_weights(self.matrix.edges(norm=False, lazy=lazy),
+                             _test_edge_weights(norm=False))
 
     @pytest.mark.longrunning
     @pytest.mark.parametrize("lazy", [True, False])
     def test_get_edges(self, lazy):
-        edges_dict = {(e.source, e.sink): e.weight for e in _get_test_edges(norm=True)}
-
-        for edge in self.matrix.edges(norm=True, lazy=lazy):
-            if (edge.source, edge.sink) not in edges_dict:
-                continue
-
-            assert np.isclose(edge.weight,
-                              edges_dict[(edge.source, edge.sink)],
-                              rtol=1e-03)
+        _assert_edge_weights(self.matrix.edges(norm=True, lazy=lazy),
+                             _test_edge_weights(norm=True), skip_missing=True)
 
 
 class TestHic(RegionMatrixContainerTestFactory):
@@ -136,6 +161,59 @@ class TestCooler(RegionMatrixContainerTestFactory):
 
     def teardown_method(self, method):
         pass
+
+
+class TestCoolerNonLazyEdges:
+    """
+    Non-lazy edges from Cooler files must carry the correct region objects,
+    without looking up regions in the file once per edge (which made a full
+    non-lazy iteration take over an hour on the test file).
+    """
+    def setup_method(self, method):
+        hic_file = os.path.join(test_dir, 'test_matrix', 'test_cooler.hic')
+        self.matrix = CoolerHic(hic_file)
+        self.regions = list(self.matrix.regions(lazy=False))
+
+    def _check_edges(self, edges):
+        n = 0
+        for edge in edges:
+            for ix, node in ((edge.source, edge.source_node), (edge.sink, edge.sink_node)):
+                expected = self.regions[ix]
+                assert node.ix == ix
+                assert (node.chromosome, node.start, node.end) == \
+                       (expected.chromosome, expected.start, expected.end)
+                assert node.bias == expected.bias or (np.isnan(node.bias) and np.isnan(expected.bias))
+            n += 1
+        return n
+
+    def _forbid_region_lookups(self, monkeypatch):
+        def fail(*args, **kwargs):
+            raise AssertionError("per-edge region lookup")
+        monkeypatch.setattr(CoolerHic, '_get_regions', fail)
+
+    @pytest.mark.parametrize("key", [
+        ('2', '2'),     # intra-chromosomal
+        ('2', '5'),     # inter-chromosomal, upper triangle
+        ('5', '2'),     # inter-chromosomal, lower triangle
+        ('2:1-50000000', '2:30000000-120000000'),  # partially overlapping
+    ])
+    def test_edges_subset(self, key, monkeypatch):
+        lazy_weights = [(e.source, e.sink, e.weight) for e in self.matrix.edges(key, lazy=True, norm=False)]
+        self._forbid_region_lookups(monkeypatch)
+        edges = list(self.matrix.edges(key, lazy=False, norm=False))
+        assert [(e.source, e.sink, e.weight) for e in edges] == lazy_weights
+        assert self._check_edges(edges) == len(lazy_weights) > 0
+
+    def test_edges_iter(self, monkeypatch):
+        self._forbid_region_lookups(monkeypatch)
+        # first 20000 pixels cover several intra- and inter-chromosomal blocks
+        edges = itertools.islice(self.matrix._edges_iter(lazy=False), 20000)
+        assert self._check_edges(edges) == 20000
+
+    def test_edges_getitem(self):
+        edge = self.matrix.edges[5]
+        assert edge.source_node.ix == edge.source
+        assert edge.sink_node.ix == edge.sink
 
 
 class TestRegionPairs:

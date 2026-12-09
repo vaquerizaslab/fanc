@@ -392,26 +392,51 @@ class CoolerHic(RegionMatrixContainer, cooler.Cooler):
     def _chromosome_bins(self, *args, **kwargs):
         return RegionMatrixContainer._chromosome_bins(self, lazy=True)
 
-    def _tuple_to_edge(self, t, lazy_edge=None):
-        if lazy_edge is None:
-            index = set(a for a in dir(t) if not a.startswith('_'))
-            index.remove('Index')
-            index.remove('bin1_id')
-            index.remove('bin2_id')
-            index.remove('count')
+    _pixel_core_fields = {'Index', 'bin1_id', 'bin2_id', 'count'}
 
-            kwargs = {name: getattr(t, name) for name in index}
+    def _tuple_to_edge(self, t, lazy_edge=None, region_lookup=None):
+        """
+        Convert a pixel tuple (from DataFrame.itertuples) to an edge.
+
+        :param region_lookup: dict of region index -> region. If provided,
+                              source and sink nodes are taken from here instead
+                              of being read from the file for each edge
+                              (see :func:`~CoolerHic._region_lookup`).
+        """
+        if lazy_edge is None:
+            kwargs = {name: getattr(t, name) for name in t._fields
+                      if name not in CoolerHic._pixel_core_fields}
             kwargs['ix'] = int(t.Index)
             kwargs['source'] = int(t.bin1_id)
             kwargs['sink'] = int(t.bin2_id)
             kwargs['weight'] = float(t.count)
-            kwargs['source_node'] = self.regions[kwargs['source']]
-            kwargs['sink_node'] = self.regions[kwargs['sink']]
+            if region_lookup is not None:
+                kwargs['source_node'] = region_lookup[kwargs['source']]
+                kwargs['sink_node'] = region_lookup[kwargs['sink']]
+            else:
+                kwargs['source_node'] = self.regions[kwargs['source']]
+                kwargs['sink_node'] = self.regions[kwargs['sink']]
 
             return Edge(**kwargs)
         else:
             lazy_edge._series = t
             return lazy_edge
+
+    def _region_lookup(self, *ix_ranges):
+        """
+        Read the regions in the given index ranges with one file access per range.
+
+        :param ix_ranges: tuples (start, end) of region indices, end exclusive
+        :return: dict region index -> :class:`~genomic_regions.GenomicRegion`
+        """
+        lookup = {}
+        for start, end in ix_ranges:
+            if end <= start:
+                continue
+            for t in self.bins()[start:end].itertuples():
+                if t.Index not in lookup:
+                    lookup[t.Index] = self._tuple_to_region(t)
+        return lookup
 
     def _edges_iter(self, lazy=False, *args, **kwargs):
         lazy_edge = LazyCoolerEdge(None, self) if lazy else None
@@ -419,10 +444,14 @@ class CoolerHic(RegionMatrixContainer, cooler.Cooler):
         chromosomes = self.chromosomes()
         for i in range(len(chromosomes)):
             for j in range(i, len(chromosomes)):
+                region_lookup = None
+                if not lazy:
+                    region_lookup = self._region_lookup(self.extent(chromosomes[i]),
+                                                        self.extent(chromosomes[j]))
                 df = cooler.Cooler.matrix(self, as_pixels=True, balance=False).fetch(chromosomes[i],
                                                                                      chromosomes[j])
                 for t in df.itertuples():
-                    yield self._tuple_to_edge(t, lazy_edge=lazy_edge)
+                    yield self._tuple_to_edge(t, lazy_edge=lazy_edge, region_lookup=region_lookup)
 
     def _edges_subset(self, key=None, row_regions=None, col_regions=None,
                       lazy=False, *args, **kwargs):
@@ -464,9 +493,13 @@ class CoolerHic(RegionMatrixContainer, cooler.Cooler):
                                           balance=False)[overlap_start:overlap_end + 1, overlap_end + 1: row_end + 1]
                 dfs.append(df)
 
+        region_lookup = None
+        if not lazy:
+            region_lookup = self._region_lookup((row_start, row_end + 1), (col_start, col_end + 1))
+
         for i, df in enumerate(dfs):
             for t in df.itertuples():
-                yield self._tuple_to_edge(t, lazy_edge=lazy_edge)
+                yield self._tuple_to_edge(t, lazy_edge=lazy_edge, region_lookup=region_lookup)
 
     def _edges_getitem(self, item, *args, **kwargs):
         edges = []
