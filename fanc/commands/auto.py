@@ -692,7 +692,7 @@ def auto_parser():
     parser.add_argument(
         '--no-sambamba', dest='use_sambamba',
         default=True,
-        type=bool,
+        action='store_false',
         help='Do not use sambamba for sorting SAM file, '
              'even when it is available. '
              'Use pysam instead.'
@@ -1014,7 +1014,7 @@ def auto(argv, **kwargs):
             sorted_sam_files = []
             for i, ix in enumerate(sam_files):
                 sort_command = fanc_base_command + ['sort_sam', '-t', str(sort_threads)]
-                if use_sambamba:
+                if not use_sambamba:
                     sort_command.append('--no-sambamba')
                 if tmp:
                     sort_command.append('-tmp')
@@ -1083,8 +1083,6 @@ def auto(argv, **kwargs):
             runner.add_task(pairs_task, wait_for=[], threads=load_threads)
             pairs_txt_tasks.append(pairs_task)
 
-            pairs_files.append(pairs_file)
-
         for ix, i in enumerate(pairs_txt_files):
             file_names[i] = pairs_files[ix]
             file_types[i] = 'pairs'
@@ -1094,7 +1092,7 @@ def auto(argv, **kwargs):
     i = 0
     while i < len(file_names):
         if file_types[i] == 'sam':
-            if not file_types[i + 1] == 'sam':
+            if i + 1 >= len(file_types) or file_types[i + 1] != 'sam':
                 parser.error("Cannot create SAM pairs, because {} "
                              "is missing a partner file".format(file_names[i]))
             sam_file_pairs.append((i, i + 1))

@@ -605,13 +605,26 @@ class DiagonalFilter(HicEdgeFilter):
                      that is applied to filtered edges.
         """
         HicEdgeFilter.__init__(self, mask=mask)
+        self._region_chromosome_ixs = None
         self.set_hic_object(hic)
         self.distance = distance
+
+    def set_hic_object(self, hic_object):
+        HicEdgeFilter.set_hic_object(self, hic_object)
+        # region index -> chromosome index, so inter-chromosomal edges
+        # between adjacent region indices are never treated as diagonal
+        chromosome_ixs = {}
+        self._region_chromosome_ixs = np.array([
+            chromosome_ixs.setdefault(region.chromosome, len(chromosome_ixs))
+            for region in hic_object.regions(lazy=True)
+        ], dtype=np.int64)
 
     def valid_edge(self, edge):
         """
         Check if an edge is on (or near) the diagonal of the :class:`~Hic` matrix.
         """
+        if self._region_chromosome_ixs[edge.source] != self._region_chromosome_ixs[edge.sink]:
+            return True
         if abs(edge.source-edge.sink) <= self.distance:
             return False
         return True
@@ -768,11 +781,10 @@ def ice_balancing(hic, tolerance=1e-2, max_iterations=500, whole_matrix=True,
                         edges[i][2] = 0 if m[sink] == 0 else edges[i][2] / m[source] / m[sink]
 
                     current_iteration += 1
-
-                    if restore_coverage:
-                        bias_vector = bias_vector / np.sqrt(total_weight / n_regions)
-
                     logger.debug("Iteration: %d, error: %lf" % (current_iteration, marginal_error))
+
+                if restore_coverage:
+                    bias_vector = bias_vector / np.sqrt(total_weight / n_regions)
             else:
                 warnings.warn("Chromosome {} has no valid edges, skipping normalisation!".format(chromosome))
 

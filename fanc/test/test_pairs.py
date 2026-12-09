@@ -3,7 +3,7 @@ import pytest
 from fanc.pairs import SamBamReadPairGenerator, ReadPairs, UnmappedFilter, FragmentReadPair, \
     FragmentRead, InwardPairsFilter, OutwardPairsFilter, ContaminantFilter, QualityFilter, \
     BwaMemQualityFilter, ReDistanceFilter, SelfLigationFilter, LazyFragment, LazyFragmentRead, \
-    PCRDuplicateFilter
+    PCRDuplicateFilter, PairedSamBamReadPairGenerator, MinimalRead
 from genomic_regions import GenomicRegion
 from fanc.regions import Genome, Chromosome
 from fanc.general import Mask
@@ -352,3 +352,240 @@ class TestFileOpsFragmentMappedReadPairs:
                     assert not os.path.isfile(f.tmp_file_name)
 
 
+
+
+# ---------------------------------------------------------------------------
+# Regression tests for bugs found in the code audit (finding IDs in docstrings)
+# ---------------------------------------------------------------------------
+
+def _synthetic_pairs(pair_specs, n_fragments=10, fragment_size=1000):
+    """
+    Build an in-memory ReadPairs object on a single chromosome 'chr1' with
+    equally sized fragments. pair_specs is a list of tuples
+    (fragment1, position1, strand1, fragment2, position2, strand2).
+    """
+    regions = [GenomicRegion(chromosome='chr1', start=i * fragment_size + 1,
+                             end=(i + 1) * fragment_size)
+               for i in range(n_fragments)]
+    pairs = ReadPairs()
+    pairs.add_regions(regions, preserve_attributes=False)
+    for f1, p1, s1, f2, p2, s2 in pair_specs:
+        r1, r2 = regions[f1], regions[f2]
+        pairs._add_infos((p1, s1, f1, 0, r1.start, r1.end),
+                         (p2, s2, f2, 0, r2.start, r2.end))
+    pairs.flush()
+    return pairs
+
+
+class TestPCRDuplicateFilterRegression:
+    """AUDIT FILT-1: duplicates must be found regardless of interleaved pairs."""
+
+    def test_exact_duplicate_with_interleaved_pair(self):
+        # A and C are exact duplicates, B shares only the left position
+        pairs = _synthetic_pairs([(0, 100, 1, 5, 5100, -1),   # A
+                                  (0, 100, 1, 8, 8100, -1),   # B
+                                  (0, 100, 1, 5, 5100, -1)])  # C
+        try:
+            f = PCRDuplicateFilter(pairs=pairs, threshold=0)
+            assert f.duplicates_set == {2}
+        finally:
+            pairs.close()
+
+    def test_near_duplicate_within_threshold(self):
+        pairs = _synthetic_pairs([(0, 100, 1, 5, 5100, -1),   # A
+                                  (0, 100, 1, 8, 8100, -1),   # B
+                                  (0, 101, 1, 5, 5102, -1),   # C: within 2bp of A
+                                  (0, 104, 1, 5, 5100, -1)])  # D: left 4bp from A -> not dup
+        try:
+            f = PCRDuplicateFilter(pairs=pairs, threshold=2)
+            assert f.duplicates_set == {2}
+        finally:
+            pairs.close()
+
+    def test_unsorted_input_order(self):
+        # duplicates far apart in table order, separated by many other pairs
+        specs = [(0, 100, 1, 5, 5100, -1)]
+        specs += [(0, 100, 1, 6, 6000 + i * 10, -1) for i in range(20)]
+        specs += [(0, 100, 1, 5, 5100, -1)]
+        pairs = _synthetic_pairs(specs)
+        try:
+            f = PCRDuplicateFilter(pairs=pairs, threshold=0)
+            assert f.duplicates_set == {21}
+        finally:
+            pairs.close()
+
+    def test_empty_pairs_object(self):
+        pairs = _synthetic_pairs([])
+        try:
+            f = PCRDuplicateFilter(pairs=pairs, threshold=2)
+            assert len(f.duplicates_set) == 0
+        finally:
+            pairs.close()
+
+
+class _MockRead(object):
+    def __init__(self, reference_id, pos, alen=50):
+        self.reference_id = reference_id
+        self.pos = pos
+        self.alen = alen
+
+
+class TestResolveChimeric:
+    """AUDIT PAIRS-3: chained comparison in resolve_chimeric."""
+
+    def test_two_reads(self):
+        r1, r2 = _MockRead(0, 100), _MockRead(1, 500)
+        assert PairedSamBamReadPairGenerator.resolve_chimeric([r1, r2]) == (r1, r2, False)
+
+    @pytest.mark.parametrize("refs,near,expected", [
+        # (chromosomes of reads 0, 1, 2), which two reads are close together,
+        # indices of the expected returned pair
+        ((0, 0, 1), (0, 1), (0, 2)),
+        ((0, 1, 1), (1, 2), (0, 1)),
+        ((0, 1, 0), (0, 2), (1, 2)),  # previously unreachable branch
+    ])
+    def test_three_reads_inter_chromosomal(self, refs, near, expected):
+        positions = [100000, 200000, 300000]
+        positions[near[1]] = positions[near[0]] + 100
+        reads = [_MockRead(ref, pos) for ref, pos in zip(refs, positions)]
+        read1, read2, is_chimeric = PairedSamBamReadPairGenerator.resolve_chimeric(reads)
+        assert (read1, read2) == (reads[expected[0]], reads[expected[1]])
+        assert is_chimeric
+
+    def test_three_reads_three_chromosomes(self):
+        reads = [_MockRead(0, 100), _MockRead(1, 100), _MockRead(2, 100)]
+        read1, read2, _ = PairedSamBamReadPairGenerator.resolve_chimeric(reads)
+        assert read1 is None and read2 is None
+
+
+def _write_sam(file_name, reads, header):
+    import pysam
+    with pysam.AlignmentFile(file_name, 'w', header=header) as f:
+        for qname, ref, pos, flag in reads:
+            a = pysam.AlignedSegment()
+            a.query_name = qname
+            a.flag = flag
+            a.query_sequence = 'A' * 30
+            a.query_qualities = pysam.qualitystring_to_array('I' * 30)
+            if flag & 4:
+                a.reference_id = -1
+                a.reference_start = -1
+            else:
+                a.reference_id = ref
+                a.reference_start = pos
+                a.cigarstring = '30M'
+                a.mapping_quality = 60
+            f.write(a)
+
+
+class TestSplitSamPairs:
+    """AUDIT PAIRS-2: a mate without mapped alignments must not produce a pair."""
+
+    header = {'HD': {'VN': '1.0', 'SO': 'queryname'},
+              'SQ': [{'LN': 100000, 'SN': 'chr1'}, {'LN': 100000, 'SN': 'chr2'}]}
+
+    def _pairs_from(self, tmpdir, reads1, reads2):
+        import pysam
+        from fanc.tools.files import split_sam_pairs
+        sam1, sam2 = os.path.join(str(tmpdir), 'r1.sam'), os.path.join(str(tmpdir), 'r2.sam')
+        _write_sam(sam1, reads1, self.header)
+        _write_sam(sam2, reads2, self.header)
+        names = []
+        total, unmappable = 0, 0
+        for chunk, n, u in split_sam_pairs(sam1, sam2, os.path.join(str(tmpdir), 'split')):
+            total += n
+            unmappable += u
+            for read1, read2 in PairedSamBamReadPairGenerator(chunk):
+                names.append((read1.query_name, read1.reference_name, read2.reference_name))
+        return names, total, unmappable
+
+    def test_chimeric_mate_with_unmapped_partner(self, tmpdir):
+        names, total, unmappable = self._pairs_from(
+            tmpdir,
+            [('q1', 0, 1000, 0), ('q1', 1, 5000, 2048), ('q2', 0, 20000, 0)],
+            [('q1', -1, -1, 4), ('q2', 0, 30000, 16)])
+        assert names == [('q2', 'chr1', 'chr1')]
+        assert total == 1
+        assert unmappable == 1
+
+    def test_secondary_alignments_with_unmapped_partner(self, tmpdir):
+        names, _, _ = self._pairs_from(
+            tmpdir,
+            [('q1', 0, 1000, 0), ('q1', 1, 5000, 256), ('q2', 0, 20000, 0)],
+            [('q1', -1, -1, 4), ('q2', 0, 30000, 16)])
+        assert [n[0] for n in names] == ['q2']
+
+    def test_regular_chimeric_pair_kept(self, tmpdir):
+        # mate 1 split: chr1 part and a chr2 part next to mate 2
+        names, _, _ = self._pairs_from(
+            tmpdir,
+            [('q1', 0, 1000, 0), ('q1', 1, 5000, 2048)],
+            [('q1', 1, 5100, 16)])
+        assert len(names) == 1
+        assert set(names[0][1:]) == {'chr1', 'chr2'}
+
+
+class TestMinimalReadStrand:
+    """AUDIT PAIRS-4: strand strings must be parsed correctly."""
+
+    @pytest.mark.parametrize("strand,expected", [
+        ('+', 1), ('-', -1), ('1', 1), ('+1', 1), ('-1', -1), ('.', 1), (1, 1), (-1, -1),
+    ])
+    def test_strand(self, strand, expected):
+        read = MinimalRead('chr1', 100, strand)
+        assert (-1 if read.flag & 16 else 1) == expected
+        assert not read.flag & 4  # must never look unmapped
+
+
+class TestReadPairErrorPropagation:
+    """AUDIT PAIRS-1: errors while reading input must not be swallowed."""
+
+    lambda_chromosome = 'gi|9626243|ref|NC_001416.1|'
+
+    def _lambda_pairs(self):
+        pairs = ReadPairs()
+        pairs.add_regions([GenomicRegion(chromosome=self.lambda_chromosome,
+                                         start=i * 1000 + 1, end=min((i + 1) * 1000, 48502))
+                           for i in range(49)], preserve_attributes=False)
+        return pairs
+
+    def test_malformed_txt_line(self, tmpdir):
+        from fanc.pairs import FourDNucleomePairGenerator
+        file_name = os.path.join(str(tmpdir), 'bad.pairs.txt')
+        with open(file_name, 'w') as f:
+            f.write('## pairs format v1.0\n')
+            f.write('#columns: readID chr1 pos1 chr2 pos2 strand1 strand2\n')
+            for i in range(10):
+                f.write('r{0}\t{1}\t{2}\t{1}\t{3}\t+\t-\n'.format(i, self.lambda_chromosome,
+                                                                 1000 + i, 20000 + i))
+            f.write('bad\t{0}\tNOTANINT\t{0}\t5\t+\t-\n'.format(self.lambda_chromosome))
+        pairs = self._lambda_pairs()
+        try:
+            with pytest.raises(ValueError):
+                pairs.add_read_pairs(FourDNucleomePairGenerator(file_name), threads=1)
+        finally:
+            pairs.close()
+
+    def test_truncated_bam(self, tmpdir):
+        import pysam
+        test_dir = os.path.dirname(os.path.realpath(__file__))
+        bams = []
+        for i in (1, 2):
+            sam = os.path.join(test_dir, 'test_pairs', 'lambda_reads{}_sort.sam'.format(i))
+            bam = os.path.join(str(tmpdir), 'reads{}.bam'.format(i))
+            with pysam.AlignmentFile(sam) as s, pysam.AlignmentFile(bam, 'wb', template=s) as b:
+                for read in s:
+                    b.write(read)
+            bams.append(bam)
+        truncated = os.path.join(str(tmpdir), 'reads1_truncated.bam')
+        with open(bams[0], 'rb') as f:
+            data = f.read()
+        with open(truncated, 'wb') as f:
+            f.write(data[:len(data) // 2])
+
+        pairs = self._lambda_pairs()
+        try:
+            with pytest.raises((OSError, ValueError)):
+                pairs.add_read_pairs_from_sam(truncated, bams[1], threads=1, check_sorted=False)
+        finally:
+            pairs.close()

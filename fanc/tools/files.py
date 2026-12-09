@@ -413,14 +413,13 @@ def split_sam_pairs(sam_file_1, sam_file_2, output_prefix,
 
             cmp = natural_cmp(qname1, qname2)
             if cmp == 0:  # read name identical
-                read_counter = 0
-                if len(reads1) + len(reads2) > 1:
+                # both mates need at least one mapped alignment, otherwise
+                # alignments of a single mate would be paired with each other
+                if len(reads1) > 0 and len(reads2) > 0:
                     total += 1
                     for read in reads1 + reads2:
                         output_file.write(read.to_string() + '\n')
-                        read_counter += 1
-
-                if read_counter == 0:
+                else:
                     unmappable += 1
 
                 if total >= chunk_size:

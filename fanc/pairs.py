@@ -157,25 +157,32 @@ class Monitor(WorkerMonitor):
 
 
 def _split_sam_worker(sam_file1, sam_file2, input_queue, monitor, batch_size=10000000,
-                      tmpdir=None, check_sorted=True):
+                      tmpdir=None, check_sorted=True, errors=None):
+    """
+    Split and pair SAM files into chunks and submit them to the input queue.
+
+    Runs in a thread of the main process. Any exception is appended to
+    'errors' so that the consumer can re-raise it instead of finishing silently.
+    """
     monitor.set_generating_pairs(True)
     try:
         if tmpdir is None:
             tmpdir = tempfile.mkdtemp()
 
         output_prefix = os.path.join(tmpdir, 'split_pairs')
-        try:
-            logger.debug("Splitting and pairing SAM files")
-            for pairs_file, chunk_size, unmappable in split_sam_pairs(sam_file1, sam_file2, output_prefix,
-                                                                      chunk_size=batch_size,
-                                                                      check_sorted=check_sorted):
-                logger.debug("Split pairs batch {}".format(pairs_file))
-                input_queue.put([pairs_file, chunk_size, unmappable])
-                monitor.increment()
-        except ValueError as e:
-            logger.error(e)
+        logger.debug("Splitting and pairing SAM files")
+        for pairs_file, chunk_size, unmappable in split_sam_pairs(sam_file1, sam_file2, output_prefix,
+                                                                  chunk_size=batch_size,
+                                                                  check_sorted=check_sorted):
+            logger.debug("Split pairs batch {}".format(pairs_file))
+            input_queue.put([pairs_file, chunk_size, unmappable])
             monitor.increment()
-            input_queue.put(e)
+    except Exception as e:
+        logger.error("Error while splitting SAM files: {}".format(e))
+        if errors is not None:
+            errors.append(e)
+        else:
+            raise
     finally:
         monitor.set_generating_pairs(False)
 
@@ -326,14 +333,18 @@ def _fragment_info_worker(monitor, input_queue, output_queue, fi, fe):
         del read_pairs
 
 
-def _read_pairs_worker(read_pairs, input_queue, monitor, batch_size=100000):
+def _read_pairs_worker(read_pairs, input_queue, monitor, batch_size=100000, errors=None):
     """
     Worker to distribute incoming read pairs to fragment info workers.
+
+    Runs in a thread of the main process. Any exception is appended to
+    'errors' so that the consumer can re-raise it instead of finishing silently.
 
     :param read_pairs: Iterator of read tuples (read1, read2)
     :param input_queue: Input queue for read pairs
     :param monitor: :class:`~Monitor`
     :param batch_size: Number of read pairs sent to each worker
+    :param errors: list to which exceptions are appended
     """
     logger.debug("Starting read pairs worker")
     try:
@@ -352,6 +363,12 @@ def _read_pairs_worker(read_pairs, input_queue, monitor, batch_size=100000):
             logger.debug("Submitting read pair batch ({}) to input queue".format(batch_size))
             input_queue.put(msgpack.dumps(read_pairs_batch))
             monitor.increment()
+    except Exception as e:
+        logger.error("Error while reading read pairs: {}".format(e))
+        if errors is not None:
+            errors.append(e)
+        else:
+            raise
     finally:
         monitor.set_generating_pairs(False)
     logger.debug("Terminating read pairs worker")
@@ -385,16 +402,20 @@ class MinimalRead(object):
 
     .. attribute:: flag
 
-        Flag representing the strandedness of a read.
-        0 if on forward strand, else -1
+        SAM-style flag representing the strandedness of a read.
+        0 if on forward (or unknown) strand, 16 if on reverse strand
     """
+
+    _reverse_strands = {'-', '-1'}
 
     def __init__(self, chromosome, position, strand):
         self.chromosome = chromosome
         self.reference_name = chromosome
         self.position = position
         self.strand = strand
-        self.flag = 0 if strand == '+' or strand == 1 else -1
+        # strand may be '+', '-', '1', '+1', '-1', '.' (unknown, treated as forward),
+        # or an integer
+        self.flag = 16 if str(strand).strip() in MinimalRead._reverse_strands else 0
         self.pos = position
         self.tags = {}
 
@@ -708,7 +729,7 @@ class PairedSamBamReadPairGenerator(ReadPairGenerator):
         if len(reads) == 2:
             return reads[0], reads[1], False
         elif len(reads) == 3:
-            if reads[0].reference_id != reads[1].reference_id != reads[2].reference_id:
+            if len({read.reference_id for read in reads}) == 3:
                 return None, None, False
             else:
                 start0, stop0 = reads[0].pos, reads[0].pos + reads[0].alen
@@ -1288,6 +1309,7 @@ class ReadPairs(RegionPairsTable):
 
         worker_pool = None
         t_pairs = None
+        producer_errors = []
         try:
             manager = mp.Manager()
             monitor = Monitor(manager=manager)
@@ -1296,7 +1318,8 @@ class ReadPairs(RegionPairsTable):
 
             monitor.set_generating_pairs(True)
             t_pairs = threading.Thread(target=_read_pairs_worker, args=(read_pairs, input_queue,
-                                                                        monitor, batch_size))
+                                                                        monitor, batch_size,
+                                                                        producer_errors))
             t_pairs.daemon = True
             t_pairs.start()
 
@@ -1305,18 +1328,27 @@ class ReadPairs(RegionPairsTable):
                                               (monitor, input_queue, output_queue,
                                                fragment_infos, fragment_ends)) as worker_pool:
                 output_counter = 0
+                seconds_without_output = 0
                 while output_counter < monitor.value() or not monitor.workers_idle() or monitor.is_generating_pairs():
+                    if producer_errors:
+                        raise producer_errors[0]
                     try:
-                        read_pair_infos = output_queue.get(block=True, timeout=timeout)
-
-                        for read1_info, read2_info in msgpack.loads(read_pair_infos, strict_map_key=False):
-                            yield read1_info, read2_info
-                        output_counter += 1
-                        del read_pair_infos
+                        read_pair_infos = output_queue.get(block=True, timeout=1)
                     except Empty:
-                        logger.warning("Reached SAM pair generator timeout. This could mean that no "
-                                       "valid read pairs were found after filtering. "
-                                       "Check filter settings!")
+                        seconds_without_output += 1
+                        if seconds_without_output == timeout:
+                            logger.warning("No read pairs received for {}s. This could mean that no "
+                                           "valid read pairs were found after filtering. "
+                                           "Check filter settings!".format(timeout))
+                        continue
+                    seconds_without_output = 0
+
+                    for read1_info, read2_info in msgpack.loads(read_pair_infos, strict_map_key=False):
+                        yield read1_info, read2_info
+                    output_counter += 1
+                    del read_pair_infos
+            if producer_errors:
+                raise producer_errors[0]
         finally:
             if worker_pool is not None:
                 worker_pool.terminate()
@@ -1411,6 +1443,7 @@ class ReadPairs(RegionPairsTable):
         worker_pool = None
         t_split = None
         all_stats = defaultdict(int)
+        producer_errors = []
         try:
             queue_manager = mp.Manager()
             input_file_queue = queue_manager.Queue(maxsize=threads * 3)
@@ -1422,7 +1455,8 @@ class ReadPairs(RegionPairsTable):
                                                                        input_file_queue,
                                                                        monitor, batch_size,
                                                                        split_tmpdir,
-                                                                       check_sorted))
+                                                                       check_sorted,
+                                                                       producer_errors))
             t_split.daemon = True
             logger.debug("Launching SAM splitting thread")
             t_split.start()
@@ -1437,32 +1471,35 @@ class ReadPairs(RegionPairsTable):
                 output_counter = 0
                 cumulative_wait_time = 0
                 cumulative_load_time = 0
+                s = datetime.now()
                 while output_counter < monitor.value() or not monitor.workers_idle() or monitor.is_generating_pairs():
+                    if producer_errors:
+                        raise producer_errors[0]
                     try:
-                        logger.debug("SAM output collection counter: {}".format(output_counter))
-                        s = datetime.now()
-                        output_data = output_file_queue.get(block=True)
-                        if isinstance(output_data, Exception):
-                            raise output_data
-                        input_file, read_pairs_file, chunk_stats = output_data
-                        w = datetime.now() - s
-                        logger.debug("Wait time: {}".format(w))
-                        cumulative_wait_time += w.total_seconds()
-
-                        s = datetime.now()
-                        os.remove(input_file)
-                        self.load_read_pairs_fragment_info_file(read_pairs_file)
-                        os.remove(read_pairs_file)
-                        for key, value in chunk_stats.items():
-                            all_stats[key] += value
-                        output_counter += 1
-                        l = datetime.now() - s
-                        logger.debug("Load time: {}".format(l))
-                        cumulative_load_time += l.total_seconds()
+                        output_data = output_file_queue.get(block=True, timeout=1)
                     except Empty:
-                        logger.warning("Reached SAM pair generator timeout. This could mean that no "
-                                       "valid read pairs were found after filtering. "
-                                       "Check filter settings!")
+                        continue
+                    logger.debug("SAM output collection counter: {}".format(output_counter))
+                    if isinstance(output_data, Exception):
+                        raise output_data
+                    input_file, read_pairs_file, chunk_stats = output_data
+                    w = datetime.now() - s
+                    logger.debug("Wait time: {}".format(w))
+                    cumulative_wait_time += w.total_seconds()
+
+                    s = datetime.now()
+                    os.remove(input_file)
+                    self.load_read_pairs_fragment_info_file(read_pairs_file)
+                    os.remove(read_pairs_file)
+                    for key, value in chunk_stats.items():
+                        all_stats[key] += value
+                    output_counter += 1
+                    l = datetime.now() - s
+                    logger.debug("Load time: {}".format(l))
+                    cumulative_load_time += l.total_seconds()
+                    s = datetime.now()
+            if producer_errors:
+                raise producer_errors[0]
         finally:
             if worker_pool is not None:
                 worker_pool.terminate()
@@ -2513,46 +2550,60 @@ class PCRDuplicateFilter(FragmentReadPairFilter):
             self._mark_duplicates(edge_table)
 
         n_dups = len(self.duplicates_set)
-        percent_dups = 1. * n_dups / original_len
+        percent_dups = 1. * n_dups / original_len if original_len > 0 else 0.
         logger.info("PCR duplicate stats: " +
                     "{} ({:.1%}) of pairs marked as duplicate. ".format(n_dups, percent_dups) +
                     " (multiplicity:occurances) " +
                     " ".join("{}:{}".format(k, v) for k, v in self.duplicate_stats.items()))
 
     def _mark_duplicates(self, edge_table):
-        pairs = [
+        """
+        Mark pairs as duplicates if both their left and right read positions
+        are within self.threshold of an earlier, non-duplicate pair
+        ("representative") on the same chromosome pair.
+
+        Pairs are swept in order of (chromosomes, left position, right position).
+        Representatives are indexed by right position, so each pair is only
+        compared to representatives with a right position within the threshold,
+        independent of any other pairs that sort in between.
+        """
+        pairs = sorted(
             (
-                row['ix'],
                 row['left_fragment_chromosome'], row['right_fragment_chromosome'],
-                row['left_read_position'], row['right_read_position']
-             ) for row in edge_table._iter_visible_and_masked()
-        ]
-        pairs = sorted(pairs, key=lambda p: p[3])
+                row['left_read_position'], row['right_read_position'],
+                row['ix']
+            ) for row in edge_table._iter_visible_and_masked()
+        )
 
-        current_positions = {}
-        current_duplicates = {}
-        for ix, left_chromosome, right_chromosome, left_position, right_position in pairs:
+        threshold = self.threshold
+        current_chromosomes = None
+        representatives = {}  # right position -> (left position, representative ix)
+        cluster_sizes = defaultdict(int)  # representative ix -> pairs in cluster
+        for left_chromosome, right_chromosome, left_position, right_position, ix in pairs:
             chromosomes = (left_chromosome, right_chromosome)
+            if chromosomes != current_chromosomes:
+                current_chromosomes = chromosomes
+                representatives = {}
 
-            # case 1: no current duplicates
-            if current_positions.get(chromosomes) is None:
-                current_positions[chromosomes] = (left_position, right_position)
-                current_duplicates[chromosomes] = 1
-                continue
+            duplicate_of = None
+            for candidate_right_position in range(right_position - threshold,
+                                                  right_position + threshold + 1):
+                representative = representatives.get(candidate_right_position)
+                # sorted by left position, so left_position >= representative left position
+                if representative is not None and left_position - representative[0] <= threshold:
+                    duplicate_of = representative[1]
+                    break
 
-            # case 2: found duplicate
-            if (abs(left_position - current_positions[chromosomes][0]) <= self.threshold and
-                    abs(right_position - current_positions[chromosomes][1]) <= self.threshold):
+            if duplicate_of is None:
+                representatives[right_position] = (left_position, ix)
+                cluster_sizes[ix] = 1
+            else:
                 self.duplicates_set.add(ix)
-                current_duplicates[chromosomes] += 1
-                continue
+                cluster_sizes[duplicate_of] += 1
 
-            # update statistics
-            if current_duplicates[chromosomes] > 1:
-                self.duplicate_stats[current_duplicates[chromosomes]] += 1
-
-            current_positions[chromosomes] = (left_position, right_position)
-            current_duplicates[chromosomes] = 1
+        for size in cluster_sizes.values():
+            if size > 1:
+                self.duplicate_stats[size] += 1
 
     def valid_pair(self, pair):
         """
