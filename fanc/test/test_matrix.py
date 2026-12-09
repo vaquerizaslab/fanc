@@ -970,12 +970,19 @@ class TestHicBasic:
                 if i == j:
                     assert m[i, j] != 0
 
+        m_unfiltered = hic[:]
+        chromosomes = [region.chromosome for region in hic.regions]
         hic.filter_diagonal(distance=1)
         m = hic[:]
         for i in range(m.shape[0]):
             for j in range(m.shape[1]):
                 if abs(i - j) <= 1:
-                    assert m[i, j] == 0
+                    if chromosomes[i] == chromosomes[j]:
+                        assert m[i, j] == 0
+                    else:
+                        # adjacent indices across a chromosome boundary are
+                        # inter-chromosomal contacts, not diagonal (AUDIT HFILT-1)
+                        assert m[i, j] == m_unfiltered[i, j]
 
     def test_low_coverage_filter(self):
         hic = self.hic
