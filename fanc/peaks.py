@@ -98,7 +98,7 @@ class PeakInfo(RegionMatrixTable):
 
         self.peak_table = self._edges
 
-    def _row_to_edge(self, row, lazy_edge=False, distances_in_bp=False):
+    def _row_to_edge(self, row, lazy_edge=None, distances_in_bp=False, region_lookup=None, **kwargs):
         if distances_in_bp:
             bin_size = self.bin_size
         else:
@@ -117,10 +117,12 @@ class PeakInfo(RegionMatrixTable):
                     else:
                         d[field] = value
 
-            source_node_row = self._regions[source]
-            source_node = self.regions[source]
-            sink_node_row = self._regions[sink]
-            sink_node = self.regions[sink]
+            if region_lookup is not None:
+                source_node = region_lookup[source]
+                sink_node = region_lookup[sink]
+            else:
+                source_node = self.regions[source]
+                sink_node = self.regions[sink]
             return Peak(source_node, sink_node, **d)
 
         lazy_edge._row = row
@@ -129,21 +131,26 @@ class PeakInfo(RegionMatrixTable):
     def peaks(self, distances_in_bp=False, lazy=False):
         return self.edges(lazy=lazy, distances_in_bp=distances_in_bp)
 
+    def _lazy_peak(self, lazy, lazy_edge, distances_in_bp=False):
+        """
+        Lazy peak object to use for iteration: the one supplied, or a new
+        :class:`~LazyPeak` that reports x, y, and radius in base pairs if requested.
+        """
+        if not lazy:
+            return None
+        if lazy_edge is not None:
+            return lazy_edge
+        return LazyPeak(None, self._regions, bin_size=self.bin_size if distances_in_bp else 1)
+
     def _edges_subset(self, key=None, row_regions=None, col_regions=None,
                       lazy=False, lazy_edge=None, *args, **kwargs):
-        if lazy:
-            lazy_edge = LazyPeak(None, self._regions)
-        else:
-            lazy_edge = None
+        lazy_edge = self._lazy_peak(lazy, lazy_edge, kwargs.get('distances_in_bp', False))
         return RegionMatrixTable._edges_subset(self, key=key, row_regions=row_regions,
                                                col_regions=col_regions, lazy=lazy,
                                                lazy_edge=lazy_edge, *args, **kwargs)
 
     def _edges_iter(self, lazy=False, lazy_edge=None, *args, **kwargs):
-        if lazy:
-            lazy_edge = LazyPeak(None, self._regions)
-        else:
-            lazy_edge = None
+        lazy_edge = self._lazy_peak(lazy, lazy_edge, kwargs.get('distances_in_bp', False))
         return RegionMatrixTable._edges_iter(self, lazy=lazy,
                                              lazy_edge=lazy_edge,
                                              *args, **kwargs)

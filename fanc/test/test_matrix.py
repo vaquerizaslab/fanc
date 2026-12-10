@@ -163,6 +163,81 @@ class TestCooler(RegionMatrixContainerTestFactory):
         pass
 
 
+class TestRegionMatrixTableEdges:
+    """
+    Edge iteration on FAN-C (PyTables) matrices: a lazy edge object supplied
+    by the caller must be used, and non-lazy edges must carry the correct
+    region objects without reading regions from file once per edge.
+    """
+    def setup_method(self, method):
+        self.matrix = Hic(os.path.join(test_dir, 'test_matrix', 'test_fanc.hic'), mode='r')
+        self.regions = list(self.matrix.regions(lazy=False))
+
+    def teardown_method(self, method):
+        self.matrix.close()
+
+    def _subset_regions(self, key):
+        return self.matrix._key_to_regions(key)
+
+    def test_supplied_lazy_edge_used_in_subset(self):
+        from fanc.matrix import LazyEdge
+        marker = LazyEdge(None, self.matrix._regions)
+        rows, cols = self._subset_regions(('2', '2'))
+        edges = list(itertools.islice(self.matrix._edges_subset(None, rows, cols, lazy=True,
+                                                                lazy_edge=marker), 100))
+        assert len(edges) == 100
+        assert all(edge is marker for edge in edges)
+
+    def test_supplied_lazy_edge_used_in_iter(self):
+        from fanc.matrix import LazyEdge
+        marker = LazyEdge(None, self.matrix._regions)
+        edges = list(itertools.islice(self.matrix._edges_iter(lazy=True, lazy_edge=marker), 100))
+        assert len(edges) == 100
+        assert all(edge is marker for edge in edges)
+
+    def test_lazy_edge_ignored_when_not_lazy(self):
+        from fanc.matrix import LazyEdge
+        marker = LazyEdge(None, self.matrix._regions)
+        edge = next(self.matrix._edges_iter(lazy=False, lazy_edge=marker))
+        assert edge is not marker
+        assert isinstance(edge, Edge)
+
+    def _check_edges(self, edges):
+        n = 0
+        for edge in edges:
+            for ix, node in ((edge.source, edge.source_node), (edge.sink, edge.sink_node)):
+                expected = self.regions[ix]
+                assert node.ix == ix
+                assert (node.chromosome, node.start, node.end, node.bias, node.valid) == \
+                       (expected.chromosome, expected.start, expected.end, expected.bias, expected.valid)
+            n += 1
+        return n
+
+    def _forbid_single_region_lookups(self, monkeypatch):
+        original = Hic._get_regions
+
+        def checked(this, key, *args, **kwargs):
+            if not isinstance(key, slice):
+                raise AssertionError("per-edge region lookup ({})".format(key))
+            return original(this, key, *args, **kwargs)
+        monkeypatch.setattr(Hic, '_get_regions', checked)
+
+    @pytest.mark.parametrize("key", [('2', '2'), ('2', '5'), ('5', '2'),
+                                     ('2:1-50000000', '2:30000000-120000000')])
+    def test_nonlazy_edges_subset(self, key, monkeypatch):
+        expected = [(e.source, e.sink, e.weight) for e in self.matrix.edges(key, lazy=True, norm=False)]
+        self._forbid_single_region_lookups(monkeypatch)
+        edges = list(self.matrix.edges(key, lazy=False, norm=False))
+        assert [(e.source, e.sink, e.weight) for e in edges] == expected
+        assert self._check_edges(edges) == len(expected) > 0
+
+    def test_nonlazy_edges_iter(self, monkeypatch):
+        self._forbid_single_region_lookups(monkeypatch)
+        # spans several edge table partitions
+        edges = itertools.islice(self.matrix._edges_iter(lazy=False), 50000)
+        assert self._check_edges(edges) == 50000
+
+
 class TestCoolerNonLazyEdges:
     """
     Non-lazy edges from Cooler files must carry the correct region objects,

@@ -183,3 +183,49 @@ class TestOverlapPeaks:
 
         for p in merged.values():
             p.close()
+
+
+class TestPeakInfoLazy:
+    """
+    PeakInfo.peaks(lazy=True) must return lazy peaks (previously the lazy
+    peak object was silently discarded) with the same values as non-lazy
+    peaks, including when distances are converted to base pairs.
+    """
+    def setup_method(self, method):
+        from fanc.peaks import PeakInfo
+        from fanc.matrix import Edge
+        self.peaks = PeakInfo()
+        self.peaks.add_regions([GenomicRegion(chromosome='chr1', start=i * 1000 + 1, end=(i + 1) * 1000)
+                                for i in range(10)], preserve_attributes=False)
+        self.peaks.add_edge(Edge(source=1, sink=5, weight=3.0, x=1.5, y=5.5, radius=2.0))
+        self.peaks.add_edge(Edge(source=2, sink=8, weight=4.0, x=2.0, y=8.0, radius=0.5))
+        self.peaks.flush()
+
+    def teardown_method(self, method):
+        self.peaks.close()
+
+    @staticmethod
+    def _values(peaks):
+        return [(p.source, p.sink, p.x, p.y, p.radius) for p in peaks]
+
+    def test_lazy_peaks_are_lazy(self):
+        from fanc.peaks import LazyPeak
+        assert all(isinstance(p, LazyPeak) for p in self.peaks.peaks(lazy=True))
+
+    def test_lazy_matches_non_lazy(self):
+        for distances_in_bp in (False, True):
+            lazy = self._values(self.peaks.peaks(lazy=True, distances_in_bp=distances_in_bp))
+            non_lazy = self._values(self.peaks.peaks(lazy=False, distances_in_bp=distances_in_bp))
+            assert lazy == non_lazy
+
+    def test_distances_in_bp(self):
+        values = self._values(self.peaks.peaks(lazy=True, distances_in_bp=True))
+        assert values == [(1, 5, 1500, 5500, 2000), (2, 8, 2000, 8000, 500)]
+
+    def test_to_bedpe_uses_bp_radius(self, tmpdir):
+        bedpe = os.path.join(str(tmpdir), 'peaks.bedpe')
+        self.peaks.to_bedpe(bedpe)
+        with open(bedpe) as f:
+            first = f.readline().split('\t')
+        # region 1 is chr1:1001-2000, widened by the radius of 2 bins (2000bp)
+        assert first[:3] == ['chr1', str(1001 - 2000), str(2000 + 2000)]

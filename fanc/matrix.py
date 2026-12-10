@@ -8,7 +8,7 @@ import logging
 import os
 import warnings
 from bisect import bisect_right
-from collections import defaultdict
+from collections import defaultdict, ChainMap
 
 import intervaltree
 import numpy as np
@@ -1942,7 +1942,17 @@ class RegionPairsTable(RegionPairsContainer, Maskable, RegionsTable):
         for row in self._edge_subset_rows_from_regions(row_regions, col_regions, *args, **kwargs):
             yield (row['source'], row['sink'], row[score_field])
 
-    def _row_to_edge(self, row, lazy_edge=None, **kwargs):
+    def _row_to_edge(self, row, lazy_edge=None, region_lookup=None, **kwargs):
+        """
+        Convert an edge table row to an edge.
+
+        :param lazy_edge: If provided, this lazy edge object is pointed to the
+                          row and returned instead of creating a new :class:`~Edge`
+        :param region_lookup: mapping of region index -> region. If provided,
+                              source and sink nodes of non-lazy edges are taken from
+                              here instead of being read from file for each edge
+                              (see :func:`~RegionPairsTable._region_lookup`)
+        """
         if lazy_edge is None:
             source = row["source"]
             sink = row["sink"]
@@ -1953,41 +1963,93 @@ class RegionPairsTable(RegionPairsContainer, Maskable, RegionsTable):
                     value = value.decode() if isinstance(value, bytes) else value
                     d[field] = value
 
-            source_node = self.regions[source]
-            sink_node = self.regions[sink]
+            if region_lookup is not None:
+                source_node = region_lookup[source]
+                sink_node = region_lookup[sink]
+            else:
+                source_node = self.regions[source]
+                sink_node = self.regions[sink]
             return Edge(source_node, sink_node, **d)
 
         lazy_edge._row = row
         return lazy_edge
 
+    def _region_lookup(self, *ix_ranges):
+        """
+        Read the regions in the given index ranges with one table read per range.
+
+        :param ix_ranges: tuples (start, end) of region indices, end exclusive
+        :return: dict region index -> :class:`~genomic_regions.GenomicRegion`
+        """
+        lookup = {}
+        for start, end in ix_ranges:
+            if end <= start:
+                continue
+            for offset, region in enumerate(self._get_regions(slice(start, end))):
+                lookup.setdefault(start + offset, region)
+        return lookup
+
+    def _partition_region_range(self, partition_ix):
+        """
+        Region index range (start, end exclusive) covered by a partition.
+        """
+        start = self._partition_breaks[partition_ix - 1] if partition_ix > 0 else 0
+        if partition_ix < len(self._partition_breaks):
+            end = self._partition_breaks[partition_ix]
+        else:
+            end = len(self._regions)
+        return start, end
+
     def _edges_subset(self, key=None, row_regions=None, col_regions=None,
                       lazy=False, lazy_edge=None, weight_field='weight',
                       writable=False, *args, **kwargs):
-        if lazy and lazy_edge is None:
-            if writable:
-                lazy_edge = MutableLazyEdge(None, self._regions, _weight_field=weight_field)
-            else:
+        region_lookup = None
+        if lazy:
+            if lazy_edge is None:
+                if writable:
+                    lazy_edge = MutableLazyEdge(None, self._regions, _weight_field=weight_field)
+                else:
+                    lazy_edge = LazyEdge(None, self._regions, _weight_field=weight_field)
+        else:
+            lazy_edge = None
+            row_regions = list(row_regions)
+            col_regions = list(col_regions)
+            row_start, row_end = self._min_max_region_ix(row_regions)
+            col_start, col_end = self._min_max_region_ix(col_regions)
+            region_lookup = self._region_lookup((row_start, row_end + 1), (col_start, col_end + 1))
+
+        excluded_filters = kwargs.get('excluded_filters', 0)
+
+        for row in self._edge_subset_rows_from_regions(row_regions, col_regions,
+                                                       excluded_filters=excluded_filters):
+            yield self._row_to_edge(row, lazy_edge=lazy_edge, region_lookup=region_lookup, **kwargs)
+
+    def _edges_iter(self, lazy=False, lazy_edge=None, weight_field='weight', *args, **kwargs):
+        if lazy:
+            if lazy_edge is None:
                 lazy_edge = LazyEdge(None, self._regions, _weight_field=weight_field)
         else:
             lazy_edge = None
 
         excluded_filters = kwargs.get('excluded_filters', 0)
 
-        for row in self._edge_subset_rows_from_regions(row_regions, col_regions,
-                                                       excluded_filters=excluded_filters):
-            yield self._row_to_edge(row, lazy_edge=lazy_edge, **kwargs)
-
-    def _edges_iter(self, lazy=False, lazy_edge=None, weight_field='weight', *args, **kwargs):
-        if lazy and lazy_edge is None:
-            lazy_edge = LazyEdge(None, self._regions, _weight_field=weight_field)
-        else:
-            lazy_edge = None
-
-        excluded_filters = kwargs.get('excluded_filters', 0)
-
+        # for non-lazy edges, keep regions of the current source partition and
+        # read those of each sink partition once per edge table
+        source_partition, source_lookup = None, None
         for (i, j), edge_table in self._iter_edge_tables():
+            region_lookup = None
+            if not lazy:
+                if i != source_partition:
+                    source_partition = i
+                    source_lookup = self._region_lookup(self._partition_region_range(i))
+                if j == i:
+                    region_lookup = source_lookup
+                else:
+                    region_lookup = ChainMap(source_lookup,
+                                             self._region_lookup(self._partition_region_range(j)))
+
             for row in edge_table.iterrows(maskable=self, excluded_filters=excluded_filters):
-                yield self._row_to_edge(row, lazy_edge=lazy_edge, **kwargs)
+                yield self._row_to_edge(row, lazy_edge=lazy_edge, region_lookup=region_lookup, **kwargs)
 
     def edges_dict(self, *args, **kwargs):
         return self._edge_subset_rows(*args, **kwargs)
