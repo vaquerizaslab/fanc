@@ -123,7 +123,7 @@ def to_cooler(hic, path, balance=True, multires=True,
                     pixels = np.fromiter(chromosome_pixel_iter(),
                                          dtype=[("bin1_id", np.int_),
                                                 ("bin2_id", np.int_),
-                                                ("count", np.float_)])
+                                                ("count", np.float64)])
                     pixels = np.sort(pixels, order=("bin1_id", "bin2_id"))
                     if len(pixels) > 0:
                         yield pandas.DataFrame(pixels)

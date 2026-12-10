@@ -1152,12 +1152,34 @@ class TestHicBasic:
                     assert m[i, j] != 0
 
     def test_to_cooler(self, tmpdir):
+        # The shared fixture has overlapping chr3 bins, which Cooler (>= 0.12)
+        # rejects, so this test uses its own matrix whose bins tile each
+        # chromosome from 1.
         cooler = pytest.importorskip("cooler")
-        out = str(tmpdir.join("test_to_cooler.cool"))
-        to_cooler(self.hic, out)
-        bin_size = self.hic.bin_size
+        nodes = []
+        for chromosome, n_bins in (("chr1", 5), ("chr2", 3), ("chr3", 4)):
+            for i in range(1, n_bins * 1000, 1000):
+                nodes.append(GenomicRegion(chromosome=chromosome, start=i, end=i + 1000 - 1))
+        weight = 1
+        edges = []
+        for i in range(len(nodes)):
+            for j in range(i, len(nodes)):
+                edges.append(Edge(source=i, sink=j, weight=weight))
+                weight += 1
+
+        with Hic() as hic:
+            hic.add_regions(nodes)
+            hic.add_edges(edges)
+            out = str(tmpdir.join("test_to_cooler.cool"))
+            to_cooler(hic, out)
+            expected = hic[:]
+
         c = cooler.Cooler(out + '::/resolutions/1000')
-        assert np.all(np.isclose(c.matrix(balance=False)[:], self.hic[:]))
+        bins = c.bins()[:]
+        assert list(bins['chrom']) == [n.chromosome for n in nodes]
+        assert list(bins['start']) == [n.start - 1 for n in nodes]
+        assert list(bins['end']) == [n.end for n in nodes]
+        assert np.allclose(c.matrix(balance=False)[:], expected)
 
 
 class TestRegionMatrix:
