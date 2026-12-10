@@ -17,6 +17,15 @@ Unreleased
 - Fixed fancplot and fanc.plotting failing to import with Matplotlib 3.9 and later
   (removed register_cmap and cm.get_cmap), and a Matplotlib 3.11 deprecation in genome
   coordinate tick labels
+- Fixed filtering going silently wrong after repeated filter runs (e.g. fanc pairs/hic
+  --reset-filters): every run added new filter masks, and beyond 31 masks rows were no
+  longer filtered and statistics were wrong. Re-running a filter with the same settings
+  now reuses its mask, and running out of masks raises an error
+- Fixed filter statistics (fanc stats, filter statistics plots) reporting 0 valid
+  pairs/contacts after --reset-filters without new filters
+- Filtering a file opened read-only now raises an error instead of silently doing nothing
+- Fixed changes being discarded when a file is opened with tmpdir in 'r+' mode, and
+  slicing of filtered tables (negative indices, slices past the end)
 
 0.9.28
 
