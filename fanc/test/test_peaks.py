@@ -229,3 +229,31 @@ class TestPeakInfoLazy:
             first = f.readline().split('\t')
         # region 1 is chr1:1001-2000, widened by the radius of 2 bins (2000bp)
         assert first[:3] == ['chr1', str(1001 - 2000), str(2000 + 2000)]
+
+
+class TestRaoPeakInfoFilterMasks:
+    def setup_method(self, method):
+        from fanc.matrix import Edge
+        self.peaks = RaoPeakInfo()
+        self.peaks.add_regions([GenomicRegion(chromosome='chr1', start=i * 1000 + 1, end=(i + 1) * 1000)
+                                for i in range(6)])
+        # (observed, fdr): fails observed only, fails fdr only, passes both, fails both
+        values = [(1, .01), (5, .2), (8, .01), (2, .3)]
+        self.peaks.add_edges([Edge(source=0, sink=i + 2, weight=1, uncorrected=observed,
+                                   fdr_ll=fdr, fdr_h=fdr, fdr_v=fdr, fdr_d=fdr)
+                              for i, (observed, fdr) in enumerate(values)])
+
+    def teardown_method(self, method):
+        self.peaks.close()
+
+    def test_observed_and_fdr_masks_are_separate(self):
+        # filter_observed registered its mask under the name 'fdr', merging
+        # its counts with the FDR filter
+        self.peaks.filter_fdr(0.1, queue=True)
+        self.peaks.filter_observed(4, queue=True)
+        self.peaks.run_queued_filters()
+
+        assert self.peaks.get_mask('observed').ix != self.peaks.get_mask('fdr').ix
+        assert dict(self.peaks.mask_statistics(self.peaks._edges)) == {
+            'valid': 1, 'fdr': 2, 'observed': 2}
+        assert [(p.source, p.sink) for p in self.peaks.edges()] == [(0, 4)]

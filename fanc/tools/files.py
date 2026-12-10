@@ -31,7 +31,7 @@ def get_number_of_lines(file_name):
         return sum(1 for _ in f)
 
 
-def tmp_file_name(tmpdir, prefix='tmp_fanc', extension='h5'):
+def tmp_file_name(tmpdir, prefix='tmp_fanc', extension='.h5'):
     with tempfile.NamedTemporaryFile('w', prefix=prefix, dir=tmpdir, suffix=extension) as f:
         name = f.name
     return name

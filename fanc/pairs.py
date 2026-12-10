@@ -1935,15 +1935,16 @@ class ReadPairs(RegionPairsTable):
         """
         Convenience function that applies an :class:`~ReDistanceFilter`.
 
-        :param maximum_distance: Maximum distance a read can have to the
-                                 nearest region border (=restriction site)
+        :param maximum_distance: Maximum sum of the distances of both reads'
+                                 5' ends to the restriction site each read
+                                 points towards
         :param queue: If True, filter will be queued and can be executed
                       along with other queued filters using
                       run_queued_filters
         """
         mask = self.add_mask_description('restriction site distance',
-                                         'Mask read pairs where the cumulative distance of reads to '
-                                         'the nearest RE site exceeds {}'.format(maximum_distance))
+                                         'Mask read pairs where the summed distance of the reads\' 5\' '
+                                         'ends to the RE site they point towards exceeds {}'.format(maximum_distance))
         re_filter = ReDistanceFilter(maximum_distance=maximum_distance, mask=mask)
         self.filter(re_filter, queue)
 

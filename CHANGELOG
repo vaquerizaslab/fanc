@@ -26,6 +26,9 @@ Unreleased
 - Filtering a file opened read-only now raises an error instead of silently doing nothing
 - Fixed changes being discarded when a file is opened with tmpdir in 'r+' mode, and
   slicing of filtered tables (negative indices, slices past the end)
+- The peak filter for minimum observed values (RaoPeakInfo.filter_observed) now records its
+  mask as 'observed' instead of 'fdr', so its statistics are no longer merged with the FDR
+  filter
 
 0.9.28
 

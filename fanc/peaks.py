@@ -317,7 +317,7 @@ class RaoPeakInfo(RegionMatrixTable):
                       along with other queued filters using
                       run_queued_filters
         """
-        mask = self.add_mask_description('fdr', 'Mask peaks with an observed value lower than %e' % cutoff)
+        mask = self.add_mask_description('observed', 'Mask peaks with an observed value lower than %e' % cutoff)
         observed_filter = ObservedPeakFilter(cutoff=cutoff, mask=mask)
         self.filter(observed_filter, queue)
 
@@ -591,7 +591,7 @@ class PeakFilter(with_metaclass(ABCMeta, MaskFilter)):
 
 class ObservedPeakFilter(PeakFilter):
     """
-    Filter for peaks that do not pass a certain FDR cutoff.
+    Filter for peaks with an observed (uncorrected) value below a cutoff.
     """
     def __init__(self, cutoff=1, mask=None):
         """
@@ -605,9 +605,9 @@ class ObservedPeakFilter(PeakFilter):
 
     def valid_peak(self, peak):
         """
-        Evaluate whether a peak passes FDR cutoffs set in __init__
+        Evaluate whether a peak passes the observed value cutoff set in __init__
         :param peak: An :class:`~fanc.data.genomic.Edge` object
-        :return: True if peak passes interal FDR cutoffs, False otherwise
+        :return: True if the peak's observed value is at least the cutoff, False otherwise
         """
         if peak.uncorrected < self.cutoff:
             return False

@@ -139,6 +139,13 @@ class TestReadPairs:
         # strand-aware distance from 5' ends (10 with the old nearest-site distance)
         assert len(self.pairs) == 4
 
+    def test_filter_re_dist_convenience(self):
+        self.pairs.filter_re_dist(300)
+        assert len(self.pairs) == 4
+        description = self.pairs.get_mask('restriction site distance').description
+        assert 'nearest' not in description
+        assert "5' ends to the RE site they point towards exceeds 300" in description
+
     def test_filter_self_ligated(self):
         mask = self.pairs.add_mask_description('self_ligated', 'Mask read pairs that represent self-ligated fragments')
         self_ligation_filter = SelfLigationFilter(mask=mask)

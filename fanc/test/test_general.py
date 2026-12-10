@@ -945,3 +945,12 @@ class TestMaskFilterAudit:
         mask = Mask(name=b'n', description=b'd', ix=1)
         assert (mask.name, mask.description, repr(mask)) == ('n', 'd', '1. n: d')
         assert pickle.loads(pickle.dumps(mask)).name == 'n'
+
+
+def test_tmp_file_name_extension(tmpdir):
+    # the extension used to be appended without a dot (tmp_fancXXXXh5)
+    from fanc.tools.files import tmp_file_name
+    assert tmp_file_name(str(tmpdir)).endswith('.h5')
+    with FileBased(str(tmpdir.join('x.h5')), mode='w', tmpdir=str(tmpdir.mkdir('tmp'))) as f:
+        assert os.path.basename(f.tmp_file_name).startswith('tmp_fanc')
+        assert f.tmp_file_name.endswith('.h5')
