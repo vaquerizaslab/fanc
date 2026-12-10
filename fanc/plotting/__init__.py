@@ -223,8 +223,21 @@ if config['pdf_font_as_text']:
 
 sns.set_style("ticks")
 
-plt.register_cmap(name='RdBuWhitespace_r', cmap=fc_cmap)
-plt.register_cmap(name='germany', cmap=germany_cmap)
-plt.register_cmap(name='germany_r', cmap=germany_r)
-plt.register_cmap(name='white_red', cmap=white_red)
-plt.register_cmap(name='white_red_r', cmap=white_red_r)
+
+
+def _register_cmap(name, cmap):
+    try:
+        registry = matplotlib.colormaps
+    except AttributeError:  # matplotlib < 3.5
+        plt.register_cmap(name=name, cmap=cmap)
+        return
+    # registering an existing name raises, e.g. on module reload
+    if name not in registry:
+        registry.register(cmap, name=name)
+
+
+_register_cmap('RdBuWhitespace_r', fc_cmap)
+_register_cmap('germany', germany_cmap)
+_register_cmap('germany_r', germany_r)
+_register_cmap('white_red', white_red)
+_register_cmap('white_red_r', white_red_r)

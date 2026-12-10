@@ -57,6 +57,11 @@ class GenomeCoordFormatter(Formatter):
             return "{}:{}".format(self.chromosome, s)
         return s
 
+    def set_locs(self, locs):
+        # Formatter.locs is private from matplotlib 3.11, so keep our own copy
+        super(GenomeCoordFormatter, self).set_locs(locs)
+        self._tick_locs = locs
+
     def get_offset(self):
         """
         Return information about the distances between
@@ -64,11 +69,12 @@ class GenomeCoordFormatter(Formatter):
         Is called by matplotlib and displayed in lower right corner
         of plots.
         """
-        if not self.display_scale or self.locs is None or len(self.locs) == 0:
+        locs = getattr(self, '_tick_locs', None)
+        if not self.display_scale or locs is None or len(locs) < 2:
             return ""
         view_range = self.axis.axes.get_xlim()
         view_dist = abs(view_range[1] - view_range[0])
-        tick_dist = abs(self.locs[1] - self.locs[0])
+        tick_dist = abs(locs[1] - locs[0])
         minor_tick_dist = abs(tick_dist/self.minor_div)
         minor_tick_dist_str = self._format_val(minor_tick_dist, prec_offset=2)
         tick_dist_str = self._format_val(tick_dist, prec_offset=1)
@@ -557,7 +563,7 @@ class BasePlotterMatrix(with_metaclass(PlotMeta, object)):
         """
         super(BasePlotterMatrix, self).__init__(**kwargs)
         if isinstance(colormap, string_types):
-            colormap = mpl.cm.get_cmap(colormap)
+            colormap = plt.get_cmap(colormap)
         self.colormap = colormap
         self._vmin = vmin
         self._vmax = vmax

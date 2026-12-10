@@ -14,6 +14,9 @@ Unreleased
   the 4D Nucleome pairs format and is also used to assign reads to restriction fragments.
   Pairs files created with earlier versions keep their stored (leftmost) positions;
   recreate them from SAM/BAM to obtain 5' positions
+- Fixed fancplot and fanc.plotting failing to import with Matplotlib 3.9 and later
+  (removed register_cmap and cm.get_cmap), and a Matplotlib 3.11 deprecation in genome
+  coordinate tick labels
 
 0.9.28
 

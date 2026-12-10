@@ -14,7 +14,7 @@ import matplotlib.gridspec as grd
 import matplotlib.patches as patches
 from abc import ABCMeta
 import numpy as np
-from scipy.ndimage.filters import gaussian_filter
+from scipy.ndimage import gaussian_filter
 import itertools as it
 import types
 import seaborn as sns
