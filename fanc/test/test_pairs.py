@@ -117,7 +117,9 @@ class TestReadPairs:
         assert len(self.pairs) == 44
         self.pairs.filter(in_filter)
 
-        assert len(self.pairs) == 18
+        # all close pairs in this data set face inward in genomic order (18 when
+        # reads on the same fragment were classified in mate order, AUDIT PAIRS-12)
+        assert len(self.pairs) == 2
 
     def test_filter_outward(self):
         mask = self.pairs.add_mask_description('outwards', 'Mask read pairs that are outward '
@@ -126,7 +128,8 @@ class TestReadPairs:
 
         assert len(self.pairs) == 44
         self.pairs.filter(out_filter)
-        assert len(self.pairs) == 28
+        # no outward pairs (28 with mate-order classification, AUDIT PAIRS-12)
+        assert len(self.pairs) == 44
 
     def test_filter_redist(self):
         mask = self.pairs.add_mask_description('re-dist',
@@ -200,14 +203,15 @@ class TestReadPairs:
         assert len(self.pairs) == 0
         assert len(list(self.pairs.pairs(excluded_filters=['inwards', 'outwards', 're-dist']))) == 44
         assert len(list(self.pairs.pairs(excluded_filters=['inwards', 'outwards']))) == 4
-        assert len(list(self.pairs.pairs(excluded_filters=['inwards', 're-dist']))) == 28
-        assert len(list(self.pairs.pairs(excluded_filters=['outwards', 're-dist']))) == 18
+        # values verified from the raw SAM files with genomic-order classification
+        assert len(list(self.pairs.pairs(excluded_filters=['inwards', 're-dist']))) == 44
+        assert len(list(self.pairs.pairs(excluded_filters=['outwards', 're-dist']))) == 2
         assert len(list(self.pairs.pairs(excluded_filters=['inwards']))) == 4
         assert len(list(self.pairs.pairs(excluded_filters=['outwards']))) == 0
         assert len(list(self.pairs.pairs(excluded_filters=['re-dist']))) == 2
-        assert len(list(self.pairs.pairs(excluded_filters=[in_filter, re_filter]))) == 28
-        assert len(list(self.pairs.pairs(excluded_filters=[in_filter, mask]))) == 28
-        assert len(list(self.pairs.pairs(excluded_filters=[in_filter, 3]))) == 28
+        assert len(list(self.pairs.pairs(excluded_filters=[in_filter, re_filter]))) == 44
+        assert len(list(self.pairs.pairs(excluded_filters=[in_filter, mask]))) == 44
+        assert len(list(self.pairs.pairs(excluded_filters=[in_filter, 3]))) == 44
 
 
 class TestFragmentRead:
@@ -679,3 +683,424 @@ class TestFivePrimePositions:
             self._check(pairs)
         finally:
             pairs.close()
+
+
+# ---------------------------------------------------------------------------
+# Second audit pass of pairs.py (AUDIT.md section 3)
+# ---------------------------------------------------------------------------
+
+import gzip
+import threading
+import time
+
+from fanc.pairs import ReadFilter, generate_pairs_split
+
+TEST_DIR = os.path.dirname(os.path.realpath(__file__))
+LAMBDA_CHROMOSOME = 'gi|9626243|ref|NC_001416.1|'
+LAMBDA_SAM1 = os.path.join(TEST_DIR, 'test_pairs', 'lambda_reads1_sort.sam')
+LAMBDA_SAM2 = os.path.join(TEST_DIR, 'test_pairs', 'lambda_reads2_sort.sam')
+
+
+def _lambda_read_pairs():
+    pairs = ReadPairs()
+    pairs.add_regions([GenomicRegion(chromosome=LAMBDA_CHROMOSOME,
+                                     start=i * 1000 + 1, end=min((i + 1) * 1000, 48502))
+                       for i in range(49)], preserve_attributes=False)
+    return pairs
+
+
+def _small_read_pairs():
+    pairs = ReadPairs()
+    pairs.add_regions([GenomicRegion(chromosome='chr1', start=i * 1000 + 1, end=(i + 1) * 1000)
+                       for i in range(3)])
+    return pairs
+
+
+def _run_with_timeout(fn, timeout=60):
+    """
+    Run fn in a daemon thread. Returns ('ok', result) or ('error', exception),
+    and fails the test if fn is still running after timeout seconds (hang).
+    """
+    outcome = {}
+
+    def target():
+        try:
+            outcome['ok'] = fn()
+        except BaseException as e:
+            outcome['error'] = e
+
+    thread = threading.Thread(target=target, daemon=True)
+    thread.start()
+    thread.join(timeout)
+    assert not thread.is_alive(), "hangs: still running after {}s".format(timeout)
+    return ('ok', outcome['ok']) if 'ok' in outcome else ('error', outcome['error'])
+
+
+class _SlowIterable(object):
+    """Yields the given items after a delay, so the consumer loop starts first."""
+
+    def __init__(self, items, delay=0.5):
+        self.items = items
+        self.delay = delay
+
+    def __iter__(self):
+        time.sleep(self.delay)
+        for item in self.items:
+            yield item
+
+
+@pytest.fixture
+def racy_monitor(monkeypatch):
+    """
+    Force the interleaving that loses batches (AUDIT PAIRS-8): the consumer
+    reads the batch counter, then the producer submits its batch and finishes,
+    then the consumer reads the 'generating' flag.
+    """
+    from fanc.tools.general import WorkerMonitor
+    original_value = WorkerMonitor.value
+
+    def racy_value(self):
+        value = original_value(self)
+        deadline = time.time() + 20
+        while getattr(self, 'generating_pairs', False) and time.time() < deadline:
+            time.sleep(0.01)
+        return value
+
+    monkeypatch.setattr(WorkerMonitor, 'value', racy_value)
+
+
+class TestPairCollectionRace:
+    """AUDIT PAIRS-8: no batch may be lost when the producer finishes."""
+
+    def test_txt_path(self, racy_monitor):
+        read_pairs = [(MinimalRead(LAMBDA_CHROMOSOME, 1000 + i, '+'),
+                       MinimalRead(LAMBDA_CHROMOSOME, 20000 + i, '-')) for i in range(20)]
+        pairs = _lambda_read_pairs()
+        try:
+            status, _ = _run_with_timeout(
+                lambda: pairs.add_read_pairs(_SlowIterable(read_pairs), threads=1))
+            assert status == 'ok'
+            assert len(pairs) == 20
+        finally:
+            pairs.close()
+
+    def test_sam_path(self, racy_monitor, monkeypatch):
+        import fanc.pairs
+        original_split = fanc.pairs.split_sam_pairs
+
+        def slow_split(*args, **kwargs):
+            time.sleep(0.5)
+            for chunk in original_split(*args, **kwargs):
+                yield chunk
+
+        monkeypatch.setattr(fanc.pairs, 'split_sam_pairs', slow_split)
+        pairs = _lambda_read_pairs()
+        try:
+            status, _ = _run_with_timeout(
+                lambda: pairs.add_read_pairs_from_sam(LAMBDA_SAM1, LAMBDA_SAM2, threads=1))
+            assert status == 'ok'
+            assert len(pairs) == 44
+            # strands are stored as integers
+            assert {p.left.strand for p in pairs.pairs()} | {p.right.strand for p in pairs.pairs()} <= {-1, 1}
+        finally:
+            pairs.close()
+
+
+SAM_HEADER = {'HD': {'VN': '1.0', 'SO': 'queryname'},
+              'SQ': [{'LN': 100000, 'SN': 'chr1'}, {'LN': 100000, 'SN': 'chr2'}]}
+
+
+class TestMateAwareChimeras:
+    """
+    AUDIT PAIRS-9: a chimeric mate must be paired with the *other* mate, not
+    with its own supplementary alignment.
+    """
+
+    def _split_pairs(self, tmpdir, reads1, reads2):
+        from fanc.tools.files import split_sam_pairs
+        sam1, sam2 = os.path.join(str(tmpdir), 'r1.sam'), os.path.join(str(tmpdir), 'r2.sam')
+        _write_sam(sam1, reads1, SAM_HEADER)
+        _write_sam(sam2, reads2, SAM_HEADER)
+        result = []
+        for chunk, _, _ in split_sam_pairs(sam1, sam2, os.path.join(str(tmpdir), 'split')):
+            for read1, read2 in PairedSamBamReadPairGenerator(chunk):
+                result.append(((read1.reference_name, read1.reference_start, read1.is_reverse),
+                               (read2.reference_name, read2.reference_start, read2.is_reverse)))
+        return result
+
+    @pytest.mark.parametrize("reads1,reads2,expected", [
+        # mate 1 split, primary (5' part) first
+        ([('q1', 0, 10000, 0), ('q1', 0, 50000, 2048)], [('q1', 0, 50200, 16)],
+         (('chr1', 10000, False), ('chr1', 50200, True))),
+        # mate 1 split, supplementary first
+        ([('q1', 0, 50000, 2048), ('q1', 0, 10000, 0)], [('q1', 0, 50200, 16)],
+         (('chr1', 10000, False), ('chr1', 50200, True))),
+        # mate 2 split
+        ([('q1', 0, 10000, 0)], [('q1', 0, 50000, 16), ('q1', 0, 10100, 2048 + 16)],
+         (('chr1', 10000, False), ('chr1', 50000, True))),
+        # inter-chromosomal, mate 1 split
+        ([('q1', 0, 10000, 0), ('q1', 1, 50000, 2048)], [('q1', 1, 50200, 16)],
+         (('chr1', 10000, False), ('chr2', 50200, True))),
+    ], ids=['mate1-primary-first', 'mate1-supplementary-first', 'mate2', 'inter-chromosomal'])
+    def test_split_path(self, tmpdir, reads1, reads2, expected):
+        assert self._split_pairs(tmpdir, reads1, reads2) == [expected]
+
+    @pytest.mark.parametrize("reads1,reads2", [
+        # both alignments of the chimeric mate are far from the other mate
+        ([('q1', 0, 10000, 0), ('q1', 0, 30000, 2048)], [('q1', 0, 60000, 16)]),
+        # both mates chimeric
+        ([('q1', 0, 10000, 0), ('q1', 0, 50000, 2048)], [('q1', 0, 50200, 16), ('q1', 0, 10100, 2048)]),
+    ])
+    def test_unresolvable(self, tmpdir, reads1, reads2):
+        assert self._split_pairs(tmpdir, reads1, reads2) == []
+
+    def test_split_path_matches_two_file_path(self, tmpdir):
+        # real bwa mem output with chimeric reads (D. melanogaster chr4)
+        import pysam
+        sams = []
+        for i in (1, 2):
+            sorted_sam = os.path.join(str(tmpdir), 'bwa{}.sam'.format(i))
+            pysam.sort('-n', '-o', sorted_sam, os.path.join(TEST_DIR, 'test_pairs', 'test_bwa{}.sam'.format(i)))
+            sams.append(sorted_sam)
+
+        mates = {}
+        for mate, sam in enumerate(sams, 1):
+            with pysam.AlignmentFile(sam) as f:
+                for read in f:
+                    if not read.is_unmapped:
+                        mates[(read.query_name, read.reference_id, read.reference_start, read.cigarstring)] = mate
+
+        def key(read):
+            return read.query_name, read.reference_id, read.reference_start, read.cigarstring
+
+        two_file = {r1.query_name: {key(r1), key(r2)} for r1, r2 in SamBamReadPairGenerator(*sams)}
+
+        from fanc.tools.files import split_sam_pairs
+        split = {}
+        for chunk, _, _ in split_sam_pairs(sams[0], sams[1], os.path.join(str(tmpdir), 'split')):
+            for read1, read2 in PairedSamBamReadPairGenerator(chunk):
+                assert mates[key(read1)] == 1 and mates[key(read2)] == 2, read1.query_name
+                split[read1.query_name] = {key(read1), key(read2)}
+
+        assert len(split) > 400
+        assert split == two_file
+
+
+class _BrokenReadFilter(ReadFilter):
+    def valid_read(self, read):
+        raise RuntimeError('broken read filter')
+
+    def __reduce__(self):
+        return _BrokenReadFilter, ()
+
+
+class TestWorkerErrors:
+    """AUDIT PAIRS-10: an exception in a worker process must fail, not hang."""
+
+    def test_sam_path(self):
+        pairs = _lambda_read_pairs()
+        try:
+            status, error = _run_with_timeout(lambda: pairs.add_read_pairs_from_sam(
+                LAMBDA_SAM1, LAMBDA_SAM2, threads=1, read_filters=[_BrokenReadFilter()]))
+            assert status == 'error'
+            assert 'broken read filter' in str(error)
+        finally:
+            pairs.close()
+
+    def test_txt_path(self):
+        # a non-integer position makes the fragment lookup in the worker fail
+        read_pairs = [(MinimalRead(LAMBDA_CHROMOSOME, 'not a position', '+'),
+                       MinimalRead(LAMBDA_CHROMOSOME, 20000, '-'))]
+        pairs = _lambda_read_pairs()
+        try:
+            status, error = _run_with_timeout(lambda: pairs.add_read_pairs(read_pairs, threads=1))
+            assert status == 'error'
+            assert 'TypeError' in str(error)
+        finally:
+            pairs.close()
+
+
+class TestEarlyConsumerExit:
+    """AUDIT PAIRS-11: stopping the consumer early must not hang the clean-up."""
+
+    def test_close_fragment_info_generator(self):
+        pairs = _lambda_read_pairs()
+        try:
+            generator = pairs._read_pairs_fragment_info(
+                SamBamReadPairGenerator(LAMBDA_SAM1, LAMBDA_SAM2), threads=1, batch_size=1)
+
+            def first_then_close():
+                first = next(generator)
+                generator.close()
+                return first
+
+            status, _ = _run_with_timeout(first_then_close)
+            assert status == 'ok'
+        finally:
+            pairs.close()
+
+    def test_error_while_storing_sam_chunks(self, monkeypatch):
+        def fail(self, read_pairs_file):
+            raise OSError('disk full')
+
+        monkeypatch.setattr(ReadPairs, 'load_read_pairs_fragment_info_file', fail)
+        pairs = _lambda_read_pairs()
+        try:
+            status, error = _run_with_timeout(lambda: pairs.add_read_pairs_from_sam(
+                LAMBDA_SAM1, LAMBDA_SAM2, threads=1, batch_size=1))
+            assert status == 'error'
+            assert isinstance(error, OSError)
+        finally:
+            pairs.close()
+
+
+class TestSameFragmentOrder:
+    """
+    AUDIT PAIRS-12: reads on the same fragment must be ordered by position,
+    so that inward/outward classification does not depend on mate order.
+    """
+
+    # mate 1 is downstream of mate 2 on the same fragment, reads face each
+    # other: a dangling end (inward)
+    mate1 = (LAMBDA_CHROMOSOME, 900, '-')
+    mate2 = (LAMBDA_CHROMOSOME, 100, '+')
+
+    def test_txt_path(self):
+        pairs = _lambda_read_pairs()
+        try:
+            pairs.add_read_pairs([(MinimalRead(*self.mate1), MinimalRead(*self.mate2))], threads=1)
+            pair = pairs[0]
+            assert (pair.left.position, pair.right.position) == (100, 900)
+            assert pair.is_inward_pair() and not pair.is_outward_pair()
+        finally:
+            pairs.close()
+
+    def test_fragment_info_file(self, tmpdir):
+        file_name = str(tmpdir.join('info.txt'))
+        with open(file_name, 'w') as f:
+            f.write('0\t900\t-1\t0\t0\t1\t1000\t0\t100\t1\t0\t0\t1\t1000\n')
+        pairs = _lambda_read_pairs()
+        try:
+            pairs.load_read_pairs_fragment_info_file(file_name)
+            pairs.flush()
+            pair = pairs[0]
+            assert (pair.left.position, pair.right.position) == (100, 900)
+            assert pair.is_inward_pair()
+        finally:
+            pairs.close()
+
+    def test_classification_of_existing_files(self):
+        # files written before the fix can store same-fragment reads in mate order
+        fragment = GenomicRegion(chromosome='chr1', start=1, end=1000, ix=0)
+        downstream = FragmentRead(fragment, position=900, strand=-1)
+        upstream = FragmentRead(fragment, position=100, strand=1)
+        assert FragmentReadPair(downstream, upstream).is_inward_pair()
+        assert not FragmentReadPair(downstream, upstream).is_outward_pair()
+        assert FragmentReadPair(FragmentRead(fragment, 900, 1), FragmentRead(fragment, 100, -1)).is_outward_pair()
+
+
+class TestAddSingleReadPair:
+    """AUDIT PAIRS-13: add_read_pair must agree with the bulk loaders."""
+
+    def test_fragment_boundary(self):
+        # 0-based position 1000 is the first base of fragment 1001-2000
+        pairs = _small_read_pairs()
+        try:
+            pairs.add_read_pair((MinimalRead('chr1', 1000, '+'), MinimalRead('chr1', 2500, '+')))
+            assert (pairs[0].left.fragment.start, pairs[0].left.fragment.end) == (1001, 2000)
+        finally:
+            pairs.close()
+
+    def test_position_zero(self):
+        pairs = _small_read_pairs()
+        try:
+            pairs.add_read_pair((MinimalRead('chr1', 0, '+'), MinimalRead('chr1', 2500, '+')))
+            assert pairs[0].left.fragment.start == 1
+        finally:
+            pairs.close()
+
+    def test_order(self):
+        pairs = _small_read_pairs()
+        try:
+            pairs.add_read_pair((MinimalRead('chr1', 2500, '-'), MinimalRead('chr1', 10, '+')))
+            edge = list(pairs.edges(lazy=False))[0]
+            assert (edge.source, edge.sink) == (0, 2)
+            pair = pairs[0]
+            assert (pair.left.position, pair.left.strand) == (10, 1)
+            assert (pair.right.position, pair.right.strand) == (2500, -1)
+        finally:
+            pairs.close()
+
+
+class TestReadPairsAccess:
+    def setup_method(self, method):
+        self.pairs = _lambda_read_pairs()
+        self.pairs.add_read_pairs(SamBamReadPairGenerator(LAMBDA_SAM1, LAMBDA_SAM2), threads=1)
+
+    def teardown_method(self, method):
+        self.pairs.close()
+
+    def test_slice(self):
+        # AUDIT PAIRS-14
+        all_ix = [p.ix for p in self.pairs.pairs()]
+        assert [p.ix for p in self.pairs[0:3]] == all_ix[0:3]
+        assert [p.ix for p in self.pairs[-2:]] == all_ix[-2:]
+        assert self.pairs[np.int64(1)].ix == all_ix[1]
+
+    def test_inward_outward_zero_threshold(self):
+        # AUDIT PAIRS-16: 0 is a valid threshold, not "detect automatically"
+        self.pairs.filter_inward(0)
+        self.pairs.filter_outward(0)
+        assert 'inward ligation error' in self.pairs.filter_statistics()
+
+    def test_non_queued_filter_updates_mappability(self):
+        # AUDIT PAIRS-19
+        self.pairs.filter(SelfLigationFilter(mask=self.pairs.add_mask_description('self', 'self')))
+        expected = [False] * len(self.pairs.regions)
+        for pair in self.pairs.pairs():
+            expected[pair.left.fragment.ix] = expected[pair.right.fragment.ix] = True
+        assert list(self.pairs.region_data('valid')) == expected
+
+
+class TestLigationBiasesWithoutIntraChromosomalPairs:
+    """AUDIT PAIRS-15"""
+
+    def setup_method(self, method):
+        self.pairs = ReadPairs()
+        self.pairs.add_regions([GenomicRegion(chromosome='chr1', start=1, end=1000),
+                                GenomicRegion(chromosome='chr2', start=1, end=1000)])
+        self.pairs.add_read_pairs([(MinimalRead('chr1', 10, '+'), MinimalRead('chr2', 10, '+'))], threads=1)
+
+    def teardown_method(self, method):
+        self.pairs.close()
+
+    def test_biases_empty(self):
+        dists, inward, outward, sizes = self.pairs.get_ligation_structure_biases()
+        assert len(dists) == len(inward) == len(outward) == len(sizes) == 0
+
+    def test_auto_threshold_reports(self):
+        with pytest.raises(Exception, match='Could not automatically detect'):
+            self.pairs.filter_inward()
+
+
+def test_gzipped_fragment_info_file(tmpdir):
+    # AUDIT PAIRS-17
+    file_name = str(tmpdir.join('info.txt.gz'))
+    with gzip.open(file_name, 'wt') as f:
+        f.write('0\t10\t1\t0\t0\t1\t1000\t0\t2500\t-1\t2\t0\t2001\t3000\n')
+    pairs = _small_read_pairs()
+    try:
+        pairs.load_read_pairs_fragment_info_file(file_name)
+        pairs.flush()
+        assert len(pairs) == 1
+        assert (pairs[0].right.position, pairs[0].right.strand) == (2500, -1)
+    finally:
+        pairs.close()
+
+
+@pytest.mark.parametrize('read_filter', [QualityFilter(30), BwaMemQualityFilter(0.9)],
+                         ids=['mapq', 'alignment-score'])
+def test_sam_read_filters_on_text_reads(read_filter):
+    # AUDIT PAIRS-18: clear error instead of AttributeError
+    with pytest.raises(ValueError, match='SAM/BAM'):
+        read_filter.valid_read(MinimalRead('chr1', 10, '+'))

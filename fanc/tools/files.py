@@ -417,7 +417,13 @@ def split_sam_pairs(sam_file_1, sam_file_2, output_prefix,
                 # alignments of a single mate would be paired with each other
                 if len(reads1) > 0 and len(reads2) > 0:
                     total += 1
-                    for read in reads1 + reads2:
+                    # mates are mapped separately, so mark which mate each
+                    # alignment belongs to (needed to resolve chimeric reads)
+                    for read in reads1:
+                        read.flag = (read.flag | 0x40) & ~0x80
+                        output_file.write(read.to_string() + '\n')
+                    for read in reads2:
+                        read.flag = (read.flag | 0x80) & ~0x40
                         output_file.write(read.to_string() + '\n')
                 else:
                     unmappable += 1
@@ -457,7 +463,9 @@ def split_sam_pairs(sam_file_1, sam_file_2, output_prefix,
         pass
     finally:
         output_file.close()
-        yield output_file_name, total, unmappable
+    # not in 'finally': yielding there breaks closing the generator early and
+    # would hand out the last chunk even after an error
+    yield output_file_name, total, unmappable
 
 
 def write_bed(file_name, regions, mode='w', **kwargs):

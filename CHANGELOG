@@ -29,6 +29,22 @@ Unreleased
 - The peak filter for minimum observed values (RaoPeakInfo.filter_observed) now records its
   mask as 'observed' instead of 'fdr', so its statistics are no longer merged with the FDR
   filter
+- Fixed fanc pairs (and fanc auto) occasionally losing read pairs without an error: the
+  last batch of pairs, or all pairs for small inputs, could be dropped when the input
+  finished being read at an unlucky moment
+- Fixed chimeric reads (e.g. from BWA mem) being paired with their own supplementary
+  alignment instead of the other mate in fanc pairs/fanc auto (about 40% of chimeric pairs
+  in a test data set). Such pairs had the second read on the wrong strand, which affected
+  the restriction site distance filter and inward/outward classification. Both SAM loaders
+  now use the same rules, with a same-locus distance of 500bp (the two-file
+  SamBamReadPairGenerator used 100bp)
+- fanc pairs no longer hangs when a worker process fails or when it is interrupted; the
+  error is reported instead
+- Reads on the same restriction fragment are now classified as inward/outward by their
+  position. Previously they were classified in mate order, so about half of them were
+  counted under the wrong ligation error (inward vs. outward filter statistics), and using
+  only one of the inward/outward filters missed some of them. Existing pairs files are
+  classified correctly without being recreated
 - Fixed fanc hic / Hic.merge losing all contacts when the inputs could not use the fast
   merge (different edge table partitioning, or Cooler/Juicer inputs): every merged contact
   was stored with weight 0. Merging objects with a different number of regions now raises
