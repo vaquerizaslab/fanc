@@ -29,6 +29,39 @@ Unreleased
 - The peak filter for minimum observed values (RaoPeakInfo.filter_observed) now records its
   mask as 'observed' instead of 'fdr', so its statistics are no longer merged with the FDR
   filter
+- Fixed fanc hic / Hic.merge losing all contacts when the inputs could not use the fast
+  merge (different edge table partitioning, or Cooler/Juicer inputs): every merged contact
+  was stored with weight 0. Merging objects with a different number of regions now raises
+  an error instead of producing contacts beyond the last region
+- Fixed per-chromosome expected values (fanc expected --chromosome, plot_expected):
+  stored values were returned without the two largest distances, and recalculated
+  values (--recalculate) were returned as an empty result
+- Fixed stored expected values becoming outdated after filtering (e.g. fanc hic
+  --filter-low-coverage without balancing): uncorrected expected values kept their
+  pre-filter values, and corrected expected values still counted regions as mappable that
+  the filter had just made unmappable. Calculating uncorrected expected values no longer
+  unmasks regions removed by matrix balancing
+- Expected-value marginals now count each diagonal contact once
+- Fixed fanc downsample returning fewer contacts than requested (the sampled contacts of
+  the last sampled matrix entry were dropped)
+- Fixed fanc subset storing contacts in the wrong orientation when regions are given in
+  reverse genomic order, and Hic.subset failing with a norm argument (norm=True now stores
+  normalised weights with unit biases)
+- Fixed RegionPairsTable.merge failing whenever the fast merge could not be used, and
+  dropping custom edge fields; downsampled RegionPairsTable objects keep their edge fields
+- Hic.marginals now takes the matrix key as first argument, and returns the row sums of
+  the selected (sub-)matrix; non-square keys previously gave wrong sums
+- Fixed Hic.matrix() for a non-contiguous list of regions (values of other regions were
+  used), for (index, slice) keys when a region is unmappable (IndexError), and for log
+  O/E matrices, where zero values became 1 instead of 0
+- Fixed RegionMatrix (Hic.matrix() results) losing its regions on copies, transposes and
+  arithmetic, region-based indexing of sub-matrices and of single rows/columns, and
+  pickling
+- Edges added without a weight (e.g. add_edge([source, sink])) now count as one contact
+  instead of zero; add_edge no longer stores an edge that fails the region index check,
+  and works before the regions are flushed
+- Fixed edges() missing contacts when selecting row and column region lists that span the
+  same chromosomes with different regions
 
 0.9.28
 
