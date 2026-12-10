@@ -78,6 +78,24 @@ Unreleased
   and works before the regions are flushed
 - Fixed edges() missing contacts when selecting row and column region lists that span the
   same chromosomes with different regions
+- Fixed vanilla coverage normalisation of the whole matrix (fanc hic -n vc -w, and
+  --only-inter): it applied square-root vanilla coverage (VC-SQRT) instead
+- Fixed binning (fanc hic -b, Hic.bin) silently dropping all contacts with non-integer
+  weights; these are now split evenly between bins
+- Matrix balancing (KR, ICE, VC) and the low coverage filter no longer depend on region
+  flags left by an earlier balancing: re-balancing a matrix previously excluded regions
+  that had been removed by the earlier method, even though they have contacts
+- Fixed ICE balancing of the whole matrix with restore_coverage (fanc hic -n ice -w -c)
+  not restoring the total coverage when some regions have no contacts
+- Fixed Hic.load_from_hic into an empty Hic object normalising the copied contacts twice,
+  and binning failing for in-memory matrices, files opened for writing, and Cooler/Juicer
+  or other non-FAN-C matrices (these are now binned in a single process)
+- Fixed kr_balancing(inter_chromosomal=False) raising an error, per-chromosome ICE failing
+  for chromosomes with only zero-weight contacts, binning into regions that do not start
+  at the beginning of a chromosome, LowCoverageFilter ignoring a threshold of 0 when both
+  thresholds are given, and custom HicEdgeFilter classes created without a Hic object
+- Fixed LegacyHic (old FAN-C files) failing without stored biases, returning cached
+  expected values for the wrong normalisation, and binning into the old file format
 
 0.9.28
 

@@ -1,24 +1,38 @@
 from .config import config
 from .regions import Chromosome, Genome
-from .matrix import RegionMatrixTable, RegionMatrixContainer, Edge, LazyEdge
+from .matrix import RegionMatrixTable, RegionMatrixContainer, LazyEdge
 from abc import abstractmethod, ABCMeta
-from future.utils import with_metaclass, string_types, viewitems
+from future.utils import with_metaclass
 from .tools.load import load
-from .tools.general import distribute_integer, RareUpdateProgressBar
+from .tools.general import RareUpdateProgressBar
 from .tools.matrix import restore_sparse_rows, remove_sparse_rows
-from .general import MaskFilter, MaskedTableView
+from .general import MaskFilter
 from collections import defaultdict
 import multiprocessing as mp
-import threading
-import queue
 import numpy as np
+import os
+import random
+import tables
 import warnings
 import logging
 import msgpack
-import copy
 
 logger = logging.getLogger(__name__)
-fanc_access_lock = threading.Lock()
+
+
+def _split_weight(weight, n):
+    """
+    Split a contact weight into n parts.
+
+    Integer weights are split into integers (as evenly as possible, with the
+    remainder assigned to random parts), other weights into n equal parts.
+    """
+    if float(weight).is_integer():
+        quotient, remainder = divmod(int(weight), n)
+        parts = [quotient + 1] * remainder + [quotient] * (n - remainder)
+        random.shuffle(parts)
+        return parts
+    return [weight / n] * n
 
 
 def _edge_overlap_split_rao(original_edge, overlap_map):
@@ -55,15 +69,8 @@ def _edge_overlap_split_rao(original_edge, overlap_map):
             else:
                 edges[(new_sink, new_source)] = 0
 
-    edges_list = []
-    try:
-        weights = distribute_integer(original_weight, len(edges))
-        for i, key_pair in enumerate(edges):
-            edges_list.append([key_pair[0], key_pair[1], weights[i]])
-    except IndexError:
-        pass
-
-    return edges_list
+    weights = _split_weight(original_weight, len(edges))
+    return [[key_pair[0], key_pair[1], weights[i]] for i, key_pair in enumerate(edges)]
 
 
 def _get_overlap_map(old_regions, new_regions):
@@ -78,8 +85,11 @@ def _get_overlap_map(old_regions, new_regions):
         overlap = min(old_region[1], new_region[1]) - max(old_region[0], new_region[0]) + 1
         return max(0, overlap / new_region_length)
 
+    # old and new regions are sorted by position within each chromosome:
+    # current_ix is the first new region that does not end before the
+    # current old region, the overlapping new regions follow from there
     old_to_new = {}
-    current_chromosome = ''
+    current_chromosome = None
     current_ix = 0
     for i, old_region in enumerate(old_regions):
         old_to_new[i] = []
@@ -87,24 +97,21 @@ def _get_overlap_map(old_regions, new_regions):
             current_ix = 0
             current_chromosome = old_region.chromosome
 
-        if current_chromosome not in new_region_map:
+        new_chromosome_regions = new_region_map.get(current_chromosome)
+        if new_chromosome_regions is None:
             continue
 
-        found_overlap = True
-        while found_overlap:
-            found_overlap = False
-            if current_ix < len(new_region_map[current_chromosome]):
-                new_region = new_region_map[current_chromosome][current_ix]
-                overlap = _get_overlap(new_region, [old_region.start, old_region.end, i])
-                if overlap > 0:
-                    old_to_new[i].append([new_region[2], overlap])
-                    current_ix += 1
-                    found_overlap = True
-                elif old_region.start > new_region[1]:
-                    current_ix += 1
-                    found_overlap = True
+        while current_ix < len(new_chromosome_regions) and \
+                new_chromosome_regions[current_ix][1] < old_region.start:
+            current_ix += 1
 
-        current_ix -= 1
+        ix = current_ix
+        while ix < len(new_chromosome_regions) and new_chromosome_regions[ix][0] <= old_region.end:
+            new_region = new_chromosome_regions[ix]
+            overlap = _get_overlap(new_region, [old_region.start, old_region.end, i])
+            if overlap > 0:
+                old_to_new[i].append([new_region[2], overlap])
+            ix += 1
 
     return old_to_new
 
@@ -149,11 +156,24 @@ def _bin_hic_partition_worker(hic_file, qin, qout,
                         if new_weight != 0:
                             edges[(new_source, new_sink)] += new_weight
                 except KeyError:
-                    warnings.warn("key".format(old_source, old_sink))
+                    warnings.warn("Edge {}-{} could not be binned".format(old_source, old_sink))
 
             qout.put(msgpack.dumps(edges))
     except Exception as e:
         qout.put(e)
+
+
+def _readable_by_worker_processes(hic):
+    """
+    True if worker processes can open the file of this matrix themselves:
+    a FAN-C matrix in a file on disk that is opened read-only (HDF5 does not
+    allow other processes to read a file that is open for writing).
+    """
+    if not isinstance(hic, RegionMatrixTable):
+        return False
+    hdf5_file = hic.file
+    in_memory = getattr(hdf5_file, 'params', {}).get('DRIVER') == 'H5FD_CORE'
+    return hdf5_file.mode == 'r' and not in_memory and os.path.exists(hdf5_file.filename)
 
 
 class Hic(RegionMatrixTable):
@@ -208,8 +228,9 @@ class Hic(RegionMatrixTable):
         """
         # if we do not have any nodes in this Hi-C object...
         if len(self.regions) == 0:
+            # copy regions (with their biases) and raw contacts
             self.add_regions(hic.regions, preserve_attributes=True)
-            self.add_edges(hic.edges(lazy=True))
+            self.add_edges(hic.edges(lazy=True, norm=False, check_valid=False))
 
         # if already have nodes in this HiC object...
         else:
@@ -218,103 +239,116 @@ class Hic(RegionMatrixTable):
             # create region "overlap map"
             overlap_map = _get_overlap_map(hic.regions(lazy=False), self.regions(lazy=False))
 
-            file_name = hic.file.filename
-            m = mp.Manager()
-            access_lock = m.Lock()
-            qout = m.Queue()
-            qin = m.Queue()
-
-            if not isinstance(hic, RegionMatrixTable):
-                edge_counter = 0
-                with RareUpdateProgressBar(max_value=len(hic.edges), silent=config.hide_progressbars,
-                                           prefix="Binning") as pb:
-                    if chromosomes is None:
-                        chromosomes = hic.chromosomes()
-                    for i in range(len(chromosomes)):
-                        for j in range(i, len(chromosomes)):
-                            logger.debug("Chromosomes: {}-{}".format(chromosomes[i], chromosomes[j]))
-                            edges = defaultdict(int)
-                            for edge in hic.edges_dict((chromosomes[i], chromosomes[j]), lazy=True, norm=False):
-                                old_source, old_sink = edge['source'], edge['sink']
-                                try:
-                                    old_weight = edge[hic._default_score_field]
-                                except KeyError:
-                                    old_weight = edge['weight']
-
-                                for new_source, new_sink, new_weight in _edges_by_overlap_method(
-                                        [old_source, old_sink, old_weight], overlap_map):
-                                    if new_weight != 0:
-                                        edges[(new_source, new_sink)] += new_weight
-
-                                edge_counter += 1
-                                pb.update(edge_counter)
-                            logger.debug("Adding edges {}/{} ({})".format(i, j, len(edges)))
-                            for (source, sink), weight in edges.items():
-                                self.add_edge_simple(source, sink, weight=weight)
+            if _readable_by_worker_processes(hic):
+                self._bin_with_worker_processes(hic, overlap_map, threads,
+                                                _edges_by_overlap_method, _regions_soft_max)
             else:
-                pool = None
-                try:
-                    logger.info("Launching processes")
-                    with mp.get_context("spawn").Pool(threads, _bin_hic_partition_worker,
-                                                      (file_name,
-                                                       qin, qout,
-                                                       msgpack.dumps(overlap_map),
-                                                       _edges_by_overlap_method,
-                                                       access_lock)) as pool:
+                logger.info("Binning in this process (the matrix is not a FAN-C file "
+                            "opened read-only on disk)")
+                self._bin_in_process(hic, overlap_map, chromosomes, _edges_by_overlap_method)
 
-                        n_fragments = len(hic.regions)
-                        thread_max = min(int(n_fragments/threads), _regions_soft_max)
-                        partitions = [[0, 0]]
-                        previous_chromosome = None
-                        for i, region in enumerate(hic.regions(lazy=True)):
-                            if previous_chromosome is not None and (region.chromosome != previous_chromosome
-                                                                    or i == n_fragments - 1):
-                                partition_size = partitions[-1][1] - partitions[-1][0]
-                                current_size = i - partitions[-1][1]
-                                partition_empty = thread_max - partition_size
-
-                                if partition_size == 0 or partition_empty > current_size/2:
-                                    partitions[-1][1] = i
-                                else:
-                                    partitions.append([partitions[-1][1], i])
-                            previous_chromosome = region.chromosome
-                        partitions[-1][1] = n_fragments
-
-                        logger.info("Submitting partitions")
-
-                        # submit intra-chromosomal first to distribute
-                        # load among workers more evenly
-                        n_chunks = 0
-                        for partition in partitions:
-                            qin.put((partition, partition))
-                            n_chunks += 1
-
-                        # then submit inter-chromosomal partitions
-                        for cix1, partition1 in enumerate(partitions):
-                            for cix2 in range(cix1 + 1, len(partitions)):
-                                partition2 = partitions[cix2]
-                                qin.put((partition1, partition2))
-                                n_chunks += 1
-
-                        self._disable_edge_indexes()
-                        logger.info("Collecting results")
-                        with RareUpdateProgressBar(max_value=n_chunks, prefix="Binning") as pb:
-                            for i in range(n_chunks):
-                                out = qout.get(block=True)
-                                if isinstance(out, Exception):
-                                    raise out
-                                edges = msgpack.loads(out, use_list=False, strict_map_key=False)
-                                for (source, sink), weight in edges.items():
-                                    self.add_edge_simple(source, sink, weight=weight)
-                                pb.update(i)
-                finally:
-                    for i in range(threads):
-                        qin.put(None)
-
-                    if pool is not None:
-                        pool.terminate()
             logger.debug("Final flush")
             self.flush()
+
+    def _bin_in_process(self, hic, overlap_map, chromosomes, _edges_by_overlap_method):
+        weight_field = getattr(hic, '_default_score_field', None) or 'weight'
+        edge_counter = 0
+        with RareUpdateProgressBar(max_value=len(hic.edges), silent=config.hide_progressbars,
+                                   prefix="Binning") as pb:
+            if chromosomes is None:
+                chromosomes = hic.chromosomes()
+            for i in range(len(chromosomes)):
+                for j in range(i, len(chromosomes)):
+                    logger.debug("Chromosomes: {}-{}".format(chromosomes[i], chromosomes[j]))
+                    edges = defaultdict(int)
+                    for edge in hic.edges_dict((chromosomes[i], chromosomes[j]), lazy=True,
+                                               norm=False, check_valid=False):
+                        old_source, old_sink = edge['source'], edge['sink']
+                        try:
+                            old_weight = edge[weight_field]
+                        except KeyError:
+                            old_weight = edge['weight']
+
+                        for new_source, new_sink, new_weight in _edges_by_overlap_method(
+                                [old_source, old_sink, old_weight], overlap_map):
+                            if new_weight != 0:
+                                edges[(new_source, new_sink)] += new_weight
+
+                        edge_counter += 1
+                        pb.update(edge_counter)
+                    logger.debug("Adding edges {}/{} ({})".format(i, j, len(edges)))
+                    for (source, sink), weight in edges.items():
+                        self.add_edge_simple(source, sink, weight=weight)
+
+    def _bin_with_worker_processes(self, hic, overlap_map, threads,
+                                   _edges_by_overlap_method, _regions_soft_max):
+        file_name = hic.file.filename
+        m = mp.Manager()
+        access_lock = m.Lock()
+        qout = m.Queue()
+        qin = m.Queue()
+
+        pool = None
+        try:
+            logger.info("Launching processes")
+            with mp.get_context("spawn").Pool(threads, _bin_hic_partition_worker,
+                                              (file_name,
+                                               qin, qout,
+                                               msgpack.dumps(overlap_map),
+                                               _edges_by_overlap_method,
+                                               access_lock)) as pool:
+
+                n_fragments = len(hic.regions)
+                thread_max = min(int(n_fragments/threads), _regions_soft_max)
+                partitions = [[0, 0]]
+                previous_chromosome = None
+                for i, region in enumerate(hic.regions(lazy=True)):
+                    if previous_chromosome is not None and (region.chromosome != previous_chromosome
+                                                            or i == n_fragments - 1):
+                        partition_size = partitions[-1][1] - partitions[-1][0]
+                        current_size = i - partitions[-1][1]
+                        partition_empty = thread_max - partition_size
+
+                        if partition_size == 0 or partition_empty > current_size/2:
+                            partitions[-1][1] = i
+                        else:
+                            partitions.append([partitions[-1][1], i])
+                    previous_chromosome = region.chromosome
+                partitions[-1][1] = n_fragments
+
+                logger.info("Submitting partitions")
+
+                # submit intra-chromosomal first to distribute
+                # load among workers more evenly
+                n_chunks = 0
+                for partition in partitions:
+                    qin.put((partition, partition))
+                    n_chunks += 1
+
+                # then submit inter-chromosomal partitions
+                for cix1, partition1 in enumerate(partitions):
+                    for cix2 in range(cix1 + 1, len(partitions)):
+                        partition2 = partitions[cix2]
+                        qin.put((partition1, partition2))
+                        n_chunks += 1
+
+                self._disable_edge_indexes()
+                logger.info("Collecting results")
+                with RareUpdateProgressBar(max_value=n_chunks, prefix="Binning") as pb:
+                    for i in range(n_chunks):
+                        out = qout.get(block=True)
+                        if isinstance(out, Exception):
+                            raise out
+                        edges = msgpack.loads(out, use_list=False, strict_map_key=False)
+                        for (source, sink), weight in edges.items():
+                            self.add_edge_simple(source, sink, weight=weight)
+                        pb.update(i)
+        finally:
+            for i in range(threads):
+                qin.put(None)
+
+            if pool is not None:
+                pool.terminate()
 
     def bin(self, bin_size, threads=1, chromosomes=None, *args, **kwargs):
         """
@@ -328,12 +362,6 @@ class Hic(RegionMatrixTable):
         logger.info("Constructing binned genome...")
         if chromosomes is None:
             chromosomes = self.chromosomes()
-        chromosome_sizes = {chromosome: 0 for chromosome in chromosomes}
-        for region in self.regions():
-            if region.chromosome not in chromosome_sizes:
-                continue
-            if chromosome_sizes[region.chromosome] < region.end:
-                chromosome_sizes[region.chromosome] = region.end
 
         chromosome_list = []
         for chromosome in chromosomes:
@@ -346,7 +374,9 @@ class Hic(RegionMatrixTable):
         logger.info("Binning edges...")
         if 'mode' not in kwargs:
             kwargs['mode'] = 'w'
-        hic = self.__class__(*args, **kwargs)
+        # binned legacy matrices are stored in the current format
+        cls = Hic if isinstance(self, LegacyHic) else self.__class__
+        hic = cls(*args, **kwargs)
         hic.add_regions(regions.regions(lazy=True), preserve_attributes=False)
         regions.close()
         hic.load_from_hic(self, threads=threads, chromosomes=chromosomes)
@@ -412,7 +442,7 @@ class Hic(RegionMatrixTable):
         mask = self.add_mask_description('low_coverage',
                                          'Mask low coverage regions in the Hic matrix '
                                          '(absolute cutoff {:.4}, relative '
-                                         'cutoff {:.1%}'.format(float(cutoff) if cutoff else 0.,
+                                         'cutoff {:.1%})'.format(float(cutoff) if cutoff else 0.,
                                                                 float(rel_cutoff) if rel_cutoff else 0.))
 
         low_coverage_filter = LowCoverageFilter(self, rel_cutoff=rel_cutoff, cutoff=cutoff, mask=mask)
@@ -454,66 +484,47 @@ class LegacyHic(Hic):
                                    _table_name_regions=_table_name_regions,
                                    _table_name_edges=_table_name_edges,
                                    _edge_buffer_size=_edge_buffer_size)
-        self._expected_value_cache = None
+        self._expected_value_cache = {}
 
     def expected_values(self, selected_chromosome=None, norm=True,
                         force=False, *args, **kwargs):
-        if not force and self._expected_value_cache is not None:
-            intra_expected, chromosome_intra_expected, inter_expected = self._expected_value_cache
-        else:
-            intra_expected, chromosome_intra_expected, \
-                inter_expected = RegionMatrixContainer.expected_values(self, norm=norm)
-            self._expected_value_cache = intra_expected, chromosome_intra_expected, inter_expected
+        if force or norm not in self._expected_value_cache:
+            self._expected_value_cache[norm] = RegionMatrixContainer.expected_values(self, norm=norm,
+                                                                                     force=force)
+        intra_expected, chromosome_intra_expected, inter_expected = self._expected_value_cache[norm]
 
         if selected_chromosome is not None:
             return chromosome_intra_expected[selected_chromosome]
 
         return intra_expected, chromosome_intra_expected, inter_expected
 
-    def marginals(self, masked=True, *args, **kwargs):
+    def marginals(self, key=None, masked=True, *args, **kwargs):
         """
         Get the marginals vector of this Hic matrix.
 
-        Sums up all contacts for each bin of the Hi-C matrix.
-        Unmappable regoins will be masked in the returned vector unless
-        the :code:`masked` parameter is set to :code:`False`.
+        Like :func:`~RegionMatrixContainer.marginals`, but masks regions
+        without contacts rather than regions marked as unmappable.
 
-        By default, corrected matrix entries are summed up.
-        To get uncorrected matrix marginals use :code:`norm=False`.
-        Generally, all parameters accepted by :func:`~RegionMatrixContainer.edges`
-        are supported.
-
+        :param key: Matrix selector, see :func:`~RegionMatrixContainer.matrix`
         :param masked: Use a numpy masked array to mask entries
-                       corresponding to unmappable regions
+                       of regions without contacts
         :param kwargs: Keyword arguments passed to :func:`~RegionPairsContainer.edges`
         """
-        kwargs.setdefault('lazy', True)
-        row_regions, col_regions, edges_iter = self.regions_and_matrix_entries(*args, **kwargs)
-        min_ix = min(row_regions[0].ix, col_regions[0].ix)
-        max_ix = max(row_regions[-1].ix, col_regions[-1].ix)
-
-        marginals = np.zeros(max_ix - min_ix + 1)
-
-        logger.debug("Calculating marginals...")
-        for i, (source, sink, weight) in enumerate(edges_iter):
-            if source <= sink:
-                marginals[source] += weight
-            if source < sink:
-                marginals[sink] += weight
-
+        marginals = RegionMatrixContainer.marginals(self, key, False, *args, **kwargs)
         if masked:
-            mask = np.zeros(len(marginals), dtype=bool)
-            for i in range(len(marginals)):
-                mask[i] = marginals[i] == 0
-            marginals = np.ma.masked_where(mask, marginals)
-
+            marginals = np.ma.masked_where(marginals == 0, marginals)
         return marginals
 
-    def mappable(self):
-        return self.marginals() > 0
+    def mappable(self, region=None):
+        return np.asarray(self.marginals(key=region, masked=False) > 0)
 
     def bias_vector(self):
-        bias = [row['bias'] for row in self.file.get_node('/', 'node_annot').iterrows()]
+        try:
+            node_annot = self.file.get_node('/', 'node_annot')
+        except tables.NoSuchNodeError:
+            return np.repeat(1., len(self.regions))
+
+        bias = [row['bias'] for row in node_annot.iterrows()]
         if len(bias) == len(self.regions):
             return np.array(bias)
         else:
@@ -587,7 +598,11 @@ class HicEdgeFilter(with_metaclass(ABCMeta, MaskFilter)):
         :param row: A pytables Table row.
         :return: The boolean value returned by valid_edge.
         """
-        edge = self._hic._row_to_edge(row, lazy_edge=self._lazy_edge)
+        if self._hic is not None:
+            edge = self._hic._row_to_edge(row, lazy_edge=self._lazy_edge)
+        else:
+            self._lazy_edge._row = row
+            edge = self._lazy_edge
         return self.valid_edge(edge)
 
 
@@ -637,7 +652,7 @@ class LowCoverageFilter(HicEdgeFilter):
     cutoff.
 
     If the cutoff is not provided, it is automatically
-    chosen at 10% of the mean contact count of all regions.
+    chosen at 10% of the median contact count of all regions.
     """
     def __init__(self, hic_object, cutoff=None, rel_cutoff=None, mask=None):
         """
@@ -663,14 +678,14 @@ class LowCoverageFilter(HicEdgeFilter):
         HicEdgeFilter.__init__(self, mask=mask)
         self.set_hic_object(hic_object)
 
-        self._marginals = hic_object.marginals(norm=False, masked=False)
+        # raw coverage, independent of region flags (e.g. from an earlier balancing)
+        self._marginals = hic_object.marginals(norm=False, masked=False, check_valid=False)
         if cutoff is None and rel_cutoff is None:
             rel_cutoff = 0.1
             logger.info("Using default 10 percent relative coverage as cutoff")
 
         if cutoff is not None and rel_cutoff is not None:
-            cutoff = min(cutoff if cutoff else float("inf"),
-                         self.calculate_cutoffs(rel_cutoff)[0] if rel_cutoff else float("inf"))
+            cutoff = min(cutoff, self.calculate_cutoffs(rel_cutoff)[0])
         elif rel_cutoff is not None:
             cutoff = self.calculate_cutoffs(rel_cutoff)[0]
         logger.info("Final absolute cutoff threshold is {:.4}".format(float(cutoff)))
@@ -721,73 +736,27 @@ def ice_balancing(hic, tolerance=1e-2, max_iterations=500, whole_matrix=True,
     """
     logger.info("Starting ICE matrix balancing")
 
+    # Stored region flags (e.g. from an earlier balancing) are not used:
+    # all unmasked raw contacts take part, and regions without contacts get bias 0.
     if not whole_matrix:
         bias_vectors = []
         for chromosome in hic.chromosomes():
             logger.debug("Chromosome {}".format(chromosome))
             region_converter = dict()
-            bias_vector = []
-            n_regions = 0
             for i, region in enumerate(hic.regions(chromosome)):
                 region_converter[region.ix] = i
-                bias_vector.append(1)
-                if region.valid:
-                    n_regions += 1
-            bias_vector = np.array(bias_vector, dtype='float64')
 
-            marginal_error = tolerance + 1
-            current_iteration = 0
-
-            total_weight = 0
             edges = []
             for e in hic.edges_dict((chromosome, chromosome), lazy=True, norm=False):
                 source, sink, weight = e['source'], e['sink'], e['weight']
-                edges.append([source, sink, weight])
-                total_weight += weight
-                if source != sink:
-                    total_weight += weight
+                edges.append([region_converter[source], region_converter[sink], weight])
 
-            if len(edges) > 0:
-                while (marginal_error > tolerance and
-                       current_iteration < max_iterations):
-                    m = np.zeros(len(bias_vector), dtype='float64')
-                    for source, sink, weight in edges:
-                        source_sub = region_converter[source]
-                        sink_sub = region_converter[sink]
-                        m[source_sub] += weight
-                        if source != sink:
-                            m[sink_sub] += weight
-
-                    try:
-                        marginal_error = _marginal_error(m)
-                    except Exception as e:
-                        print(e)
-                        print(edges)
-                        raise
-
-                    if sqrt:
-                        m = np.sqrt(m)
-                    else:
-                        # multiply with constant factor so marginals are 1
-                        bias_mean = np.mean(m[m != 0])
-                        marginal_mean = np.sqrt(np.sum(m) / n_regions)
-                        m = m * marginal_mean / bias_mean
-
-                    bias_vector *= m
-
-                    for i in range(len(edges)):
-                        source = region_converter[edges[i][0]]
-                        sink = region_converter[edges[i][1]]
-                        edges[i][2] = 0 if m[sink] == 0 else edges[i][2] / m[source] / m[sink]
-
-                    current_iteration += 1
-                    logger.debug("Iteration: %d, error: %lf" % (current_iteration, marginal_error))
-
-                if restore_coverage:
-                    bias_vector = bias_vector / np.sqrt(total_weight / n_regions)
-            else:
+            bias_vector = _ice_bias_vector(edges, len(region_converter), tolerance=tolerance,
+                                           max_iterations=max_iterations, sqrt=sqrt,
+                                           restore_coverage=restore_coverage)
+            if bias_vector is None:
                 warnings.warn("Chromosome {} has no valid edges, skipping normalisation!".format(chromosome))
-
+                bias_vector = np.ones(len(region_converter))
             bias_vectors.append(bias_vector)
         logger.info("Done.")
         logger.info("Adding bias vector...")
@@ -795,51 +764,87 @@ def ice_balancing(hic, tolerance=1e-2, max_iterations=500, whole_matrix=True,
 
         logger.info("Done.")
     else:
-        bias_vector = np.ones(len(hic.regions), float)
-        marginal_error = tolerance + 1
-        current_iteration = 0
         logger.info("Collecting edges")
-
-        total_weight = 0
         edges = []
-        for e in hic.edges(norm=False, lazy=True,
+        for e in hic.edges(norm=False, lazy=True, check_valid=False,
                            intra_chromosomal=intra_chromosomal,
                            inter_chromosomal=inter_chromosomal):
-            source, sink, weight = e.source, e.sink, e.weight
-            edges.append([source, sink, weight])
-            total_weight += weight
-            if source != sink:
-                total_weight += weight
+            edges.append([e.source, e.sink, e.weight])
 
         logger.info("Starting iterations")
-        while (marginal_error > tolerance and
-               current_iteration < max_iterations):
-            m = np.zeros(len(bias_vector), dtype='float64')
-            for i in range(len(edges)):
-                source = edges[i][0]
-                sink = edges[i][1]
-                m[source] += edges[i][2]
-                if source != sink:
-                    m[sink] += edges[i][2]
-
-            bias_vector *= np.sqrt(m)
-            marginal_error = _marginal_error(m)
-            for i in range(len(edges)):
-                source = edges[i][0]
-                sink = edges[i][1]
-                edges[i][2] = 0 if m[sink] == 0 else edges[i][2]/np.sqrt(m[source])/np.sqrt(m[sink])
-
-            current_iteration += 1
-            logger.debug("Iteration: %d, error: %lf" % (current_iteration, marginal_error))
-
-        if restore_coverage:
-            bias_vector = bias_vector / np.sqrt(total_weight / len(hic.regions))
+        bias_vector = _ice_bias_vector(edges, len(hic.regions), tolerance=tolerance,
+                                       max_iterations=max_iterations, sqrt=sqrt,
+                                       restore_coverage=restore_coverage)
+        if bias_vector is None:
+            warnings.warn("Matrix has no valid edges, skipping normalisation!")
+            bias_vector = np.ones(len(hic.regions))
 
     with np.errstate(divide='ignore'):
         bias_vector = 1/bias_vector
     bias_vector[~np.isfinite(bias_vector)] = 0
 
     hic.region_data('bias', bias_vector)
+    return bias_vector
+
+
+def _ice_bias_vector(edges, n, tolerance=1e-2, max_iterations=500, sqrt=True,
+                     restore_coverage=False):
+    """
+    Iterative correction of a list of [source, sink, weight] edges with
+    region indices 0..n-1.
+
+    :param sqrt: If True, divide by the square root of the marginals in each
+                 iteration (ICE), otherwise by the marginals scaled to the mean
+                 marginal (vanilla coverage)
+    :return: the product of the correction factors per region (the inverse of
+             the bias), or None if the edges have no non-zero weight
+    """
+    edges = [list(edge) for edge in edges]
+    marginals = np.zeros(n, dtype='float64')
+    for source, sink, weight in edges:
+        marginals[source] += weight
+        if source != sink:
+            marginals[sink] += weight
+
+    total_weight = np.sum(marginals)
+    n_regions = np.count_nonzero(marginals)
+    if n_regions == 0:
+        return None
+
+    bias_vector = np.ones(n, dtype='float64')
+    marginal_error = tolerance + 1
+    current_iteration = 0
+    while marginal_error > tolerance and current_iteration < max_iterations:
+        m = np.zeros(n, dtype='float64')
+        for source, sink, weight in edges:
+            m[source] += weight
+            if source != sink:
+                m[sink] += weight
+
+        marginal_error = _marginal_error(m)
+
+        if sqrt:
+            factors = np.sqrt(m)
+        else:
+            # multiply with constant factor so marginals are 1
+            factors = m * np.sqrt(np.sum(m) / n_regions) / np.mean(m[m != 0])
+
+        bias_vector *= factors
+
+        for edge in edges:
+            source, sink = edge[0], edge[1]
+            if factors[source] == 0 or factors[sink] == 0:
+                edge[2] = 0
+            else:
+                edge[2] = edge[2] / factors[source] / factors[sink]
+
+        current_iteration += 1
+        logger.debug("Iteration: %d, error: %lf" % (current_iteration, marginal_error))
+
+    if restore_coverage:
+        # the corrected matrix has n_regions rows summing to 1
+        bias_vector = bias_vector / np.sqrt(total_weight / n_regions)
+
     return bias_vector
 
 
@@ -881,22 +886,24 @@ def sqrt_vanilla_coverage_norm(*args, **kwargs):
 def kr_balancing(hic, whole_matrix=True, intra_chromosomal=True, inter_chromosomal=True,
                  restore_coverage=False):
 
+    # Stored region flags (e.g. from an earlier balancing) are not used:
+    # all unmasked raw contacts take part, and sparse rows are removed by correct_matrix.
     if not whole_matrix:
         bias_vectors = []
         for chromosome in hic.chromosomes():
-            m = hic.matrix((chromosome, chromosome), norm=False)
+            m = np.array(hic.matrix((chromosome, chromosome), norm=False, mask=False, check_valid=False))
             m_corrected, bias_vector_chromosome = correct_matrix(m, restore_coverage=restore_coverage)
             bias_vectors.append(bias_vector_chromosome)
         bias_vector = np.concatenate(bias_vectors)
     else:
         logger.debug("Fetching whole genome matrix")
-        m = hic.matrix(norm=False)
+        m = np.array(hic.matrix(norm=False, mask=False, check_valid=False))
         cb = hic.chromosome_bins
         if not intra_chromosomal:
             for chromosome, bins in cb.items():
                 m[bins[0]:bins[1], bins[0]:bins[1]] = 0
         if not inter_chromosomal:
-            for chromosome, bins in cb:
+            for chromosome, bins in cb.items():
                 m[0:bins[0], bins[0]:bins[1]] = 0
                 m[bins[1]:, bins[0]:bins[1]] = 0
 
@@ -975,7 +982,7 @@ def get_bias_vector(A, x0=None, tol=1e-06, delta=0.1, Delta=3, fl=0, high_precis
             except AttributeError:
                 e = np.ones(n)
 
-            if not x0:
+            if x0 is None:
                 try:
                     if high_precision:
                         x0 = np.ones(n, np.float128)
@@ -1078,7 +1085,7 @@ def get_bias_vector(A, x0=None, tol=1e-06, delta=0.1, Delta=3, fl=0, high_precis
                     eta = max(eta, g * eta_o ** 2)
                 eta = max(min(eta, etamax), stop_tol / res_norm)
                 if fl == 1:
-                    res = np.array([[res], [res_norm]])
+                    res = np.append(res, res_norm)
 
             logger.debug("Matrix-vector products = %d\n" % MVP)
             logger.debug("Outer iterations: %d" % n_iterations_outer)
