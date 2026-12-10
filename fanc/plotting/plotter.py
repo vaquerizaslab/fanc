@@ -1154,7 +1154,7 @@ class BigWigPlot(ScalarDataPlot):
         suitable for plotting.
         """
         bin_coords = np.r_[slice(region.start, region.end, self.bin_size), region.end]
-        interval_records = np.core.records.fromrecords(intervals, names=["start", "end", "value"])
+        interval_records = np.rec.fromrecords(intervals, names=["start", "end", "value"])
         out_values = np.full(len(bin_coords) - 1, np.nan, dtype=np.float64)
         start_overlap = np.searchsorted(interval_records["end"], bin_coords[:-1], side="right")
         end_overlap = np.searchsorted(interval_records["start"], bin_coords[1:], side="left")
