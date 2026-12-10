@@ -115,6 +115,33 @@ Unreleased
   checks, and errors for unknown restriction enzymes, invalid bin sizes and digestion of
   genomes without sequences are fixed. Genome.get_regions(file_name=...) overwrites an
   existing file instead of appending to it
+- Fixed iterative mapping (fanc map, fanc auto) silently losing reads that only map after
+  trimming. Trimmed reads waiting to be resubmitted were deleted unless all mapping
+  workers happened to be idle at the right moment, so depending on timing anything from a
+  few reads to all reads needing trimming were missing from the output. Reads of different
+  lengths (e.g. adapter-trimmed FASTQ files, or reads split at ligation junctions with
+  fanc map -r) were affected further: once a read could not be trimmed any more, all
+  following reads of its batch were dropped. Iterative mapping also no longer stops collecting alignments too early,
+  and no longer hangs when the input is empty or at the end of some runs
+- Fixed iterative mapping with BWA outputting every read several times if its FASTQ name
+  ends in /1 or /2 (BWA removes the suffix, so mapped reads were not recognised and were
+  resubmitted in every round)
+- Fixed bowtie2 and BWA mapping hanging when the mapper writes a lot of warnings
+- A failed conversion of the mapping output to BAM now raises an error, and the
+  alignments are kept in a SAM file next to the requested output. Previously the error was
+  only logged and the alignments were deleted
+- Iterative mapping now decides by the primary alignment whether a read is valid or
+  resubmitted, and keeps or discards all of its alignments (including supplementary
+  alignments) together
+- Fixed ligation part tags (ZL) for reads split into more than 10 parts at ligation
+  junctions, and the bowtie2 path from the config file being ignored for non-iterative
+  mapping (fanc map --no-iterative) and for mappers created after changing the config
+- Mapper API: fixed low-quality reads not being resubmitted with
+  resubmit_unmappable=False, unmapped reads reported by the mapper not being resubmitted
+  with min_quality=0 (the BwaMapper default), and Mapper.map leaving a temporary folder
+  behind. BwaMapper(memory_map=True) uses the configured BWA binary and loads the index once
+  per process. An incomplete last FASTQ record is reported with a warning, and empty reads
+  are handled
 
 0.9.28
 
