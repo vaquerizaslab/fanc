@@ -44,12 +44,12 @@ in silico digestion and genome binning.
     genome.add_chromosome(chromosome2)
 
     # in silico digestion
-    restriction_fragments = genome.get_regions('MboI')  # cuts 'GATC'
+    restriction_fragments = genome.get_regions('MboI')  # cuts before 'GATC'
     for r in restriction_fragments.regions:
-        print(r)  # chr1:1-15, chr1:16-33, chr2:1-6, chr2:7-18
+        print(r)  # chr1:1-14, chr1:15-33, chr2:1-5, chr2:6-18
 
     # binning
-    bins = genome.get_regions(10)  # cuts 'GATC'
+    bins = genome.get_regions(10)  # bins of 10bp
     for r in bins.regions:
         print(r)  # chr1:1-10, chr1:11-20, chr1:21-30, chr1:31-33, chr2:1-10, chr2:11-18
 
@@ -61,6 +61,8 @@ in silico digestion and genome binning.
 
 from __future__ import division, print_function
 
+import copy
+import numbers
 import os.path
 import gzip
 
@@ -84,6 +86,18 @@ logger = logging.getLogger(__name__)
 
 
 __all__ = ['Chromosome', 'Genome', 'RegionsTable', 'LazyGenomicRegion', 'genome_regions']
+
+
+def _restriction_enzyme(name):
+    """
+    The Biopython restriction enzyme with this name, or None if there is none.
+    """
+    if not isinstance(name, string_types):
+        return None
+    enzyme = getattr(Restriction, name, None)
+    if isinstance(enzyme, Restriction.Restriction.RestrictionType):
+        return enzyme
+    return None
 
 
 def genome_regions(re_or_file, restriction_enzyme=None):
@@ -150,8 +164,6 @@ class Chromosome(object):
         self.sequence = sequence.decode() if isinstance(sequence, bytes) else sequence
         if length is None and sequence is not None:
             self.length = len(sequence)
-        if sequence is None and length is not None:
-            self.length = length
 
     def __repr__(self):
         return "Name: %s\nLength: %d\nSequence: %s" % (self.name if self.name else '',
@@ -160,9 +172,9 @@ class Chromosome(object):
 
     def __len__(self):
         """
-        Get length of the chromosome.
+        Get length of the chromosome (0 if unknown).
         """
-        return self.length
+        return self.length if self.length is not None else 0
 
     def __getitem__(self, key):
         """
@@ -186,7 +198,8 @@ class Chromosome(object):
 
         :param file_name: Path to the FASTA file
         :param name: Chromosome name. If None (default), will be read
-                     from the FASTA file header
+                     from the FASTA file header. Can only be used for
+                     FASTA files with a single sequence
         :param include_sequence: If True (default), stores the chromosome
                                  sequence in memory. Else, the sequence
                                  attribute will be set to None.
@@ -210,6 +223,9 @@ class Chromosome(object):
 
         if len(chromosomes) == 0:
             raise ValueError("File {} does not appear to be a FASTA file".format(file_name))
+        if name is not None and len(chromosomes) > 1:
+            raise ValueError("Cannot give the name {} to the {} sequences in {}".format(
+                name, len(chromosomes), file_name))
         if len(chromosomes) == 1:
             return chromosomes[0]
         return chromosomes
@@ -222,14 +238,12 @@ class Chromosome(object):
 
         :param restriction_enzyme: The name of the restriction enzyme
                                    (e.g. HindIII)
-        :return: List of RE sites in base-pairs (1-based)
+        :return: List of RE sites in base-pairs (1-based): the position of
+                 the first base after each cut
         """
         logger.debug("Calculating RE sites")
-        try:
-            re = getattr(Restriction, restriction_enzyme)
-        except SyntaxError:
-            raise ValueError("restriction_enzyme must be a string")
-        except AttributeError:
+        re = _restriction_enzyme(restriction_enzyme)
+        if re is None:
             raise ValueError("restriction_enzyme string is not recognized: %s" % restriction_enzyme)
 
         return re.search(Seq.Seq(self.sequence))
@@ -263,12 +277,14 @@ class LazyGenomicRegion(GenomicRegion):
         self._auto_update = auto_update
 
     def __getattr__(self, item):
+        if item in ('_row', '_static_ix', '_auto_update'):
+            # not set yet: never read these from the row (avoids recursion)
+            raise AttributeError("No such attribute: {}".format(item))
         try:
             value = self._row[item]
-            value = value.decode() if isinstance(value, bytes) else value
-            return value
-        except KeyError:
+        except (KeyError, TypeError):  # no such column / no row
             raise AttributeError("No such attribute: {}".format(item))
+        return value.decode() if isinstance(value, bytes) else value
 
     def __setattr__(self, key, value):
         if not key.startswith('_'):
@@ -286,13 +302,14 @@ class LazyGenomicRegion(GenomicRegion):
         """
         Strand this region is located on as int.
 
-        :return: 1: forward strand, -1 reverse strand, 0 or
+        :return: 1: forward strand, -1 reverse strand,
                  None: unknown.
         """
         try:
-            return self._row["strand"]
-        except KeyError:
+            strand = self._row["strand"]
+        except (KeyError, TypeError):
             return None
+        return int(strand) if strand != 0 else None
 
     @property
     def ix(self):
@@ -442,7 +459,10 @@ class RegionsTable(RegionBasedWithBins, FileGroup):
         name = t.StringCol(100, pos=1)
         start_bin = t.Int32Col(pos=2)
         end_bin = t.Int32Col(pos=3)
-        size = t.Int32Col(pos=4)
+        size = t.Int64Col(pos=4)
+
+    # columns of RegionDescription, which are not passed as extra region attributes
+    _region_description_fields = frozenset(RegionDescription.columns.keys())
 
     def __init__(self, file_name=None, mode='a', tmpdir=None,
                  additional_fields=None, _table_name_regions='regions'):
@@ -482,13 +502,14 @@ class RegionsTable(RegionBasedWithBins, FileGroup):
             except t.NoSuchNodeError:
                 self._chromosomes_info = None
         else:
+            # column positions are assigned below: work on copies of the definitions
             basic_fields = dict()
             hidden_fields = dict()
-            for field, description in RegionsTable.RegionDescription().columns.copy().items():
+            for field, description in RegionsTable.RegionDescription.columns.items():
                 if field.startswith('_'):
-                    hidden_fields[field] = description
+                    hidden_fields[field] = copy.copy(description)
                 else:
-                    basic_fields[field] = description
+                    basic_fields[field] = copy.copy(description)
 
             current = len(basic_fields)
             if additional_fields is not None:
@@ -496,6 +517,7 @@ class RegionsTable(RegionBasedWithBins, FileGroup):
                         issubclass(additional_fields, t.IsDescription)):
                     # IsDescription subclass case
                     additional_fields = additional_fields.columns
+                additional_fields = {key: copy.copy(value) for key, value in additional_fields.items()}
 
                 # add additional user-defined fields
                 for key, value in sorted(additional_fields.items(),
@@ -543,8 +565,13 @@ class RegionsTable(RegionBasedWithBins, FileGroup):
                 return
 
             chromosomes_info = []
+            seen = set()
             for row in self._regions.iterrows():
                 if len(chromosomes_info) == 0 or row['chromosome'] != chromosomes_info[-1][1]:
+                    if row['chromosome'] in seen:
+                        raise ValueError("The regions of chromosome {} are not consecutive: regions "
+                                         "must be grouped by chromosome".format(row['chromosome'].decode()))
+                    seen.add(row['chromosome'])
                     chromosomes_info.append([len(chromosomes_info), row['chromosome'],
                                              row['ix'], row['ix'], row['end']])
                 else:
@@ -567,8 +594,10 @@ class RegionsTable(RegionBasedWithBins, FileGroup):
         """
         if self._regions_dirty:
             self._regions.flush()
-            self._update_chromosomes_info()
+            # not dirty before updating the chromosome information, which may raise
+            # an error for invalid regions (the file must still be closable)
             self._regions_dirty = False
+            self._update_chromosomes_info()
 
     def flush(self):
         """
@@ -621,6 +650,7 @@ class RegionsTable(RegionBasedWithBins, FileGroup):
         List all chromosomes in this regions table.
         :return: list of chromosome names.
         """
+        self._flush_regions()
         if self._chromosomes_info is not None:
             return [name.decode() for name in self._chromosomes_info.col("name")]
 
@@ -634,15 +664,19 @@ class RegionsTable(RegionBasedWithBins, FileGroup):
 
     @property
     def chromosome_lengths(self):
+        self._flush_regions()
         if self._chromosomes_info is not None:
+            # the end of the last region of each chromosome, read from the regions
+            # table (older files store the size as 32 bit integer, which overflows)
             cr = {}
             for row in self._chromosomes_info.iterrows():
-                cr[row['name'].decode()] = row['size']
+                cr[row['name'].decode()] = int(self._regions[row['end_bin']]['end'])
             return cr
         else:
             return super(RegionsTable, self).chromosome_lengths
 
     def _chromosome_bins(self, *args, **kwargs):
+        self._flush_regions()
         if self._chromosomes_info is not None:
             cb = {}
             for row in self._chromosomes_info.iterrows():
@@ -676,7 +710,13 @@ class RegionsTable(RegionBasedWithBins, FileGroup):
         if key not in self._regions.colnames:
             raise KeyError("{} is unknown region attribute".format(key))
 
+        self._flush_regions()
         if value is not None:
+            if not hasattr(value, '__len__'):
+                value = list(value)
+            if len(value) != len(self._regions):
+                raise ValueError("Number of values ({}) does not match number of "
+                                 "regions ({})".format(len(value), len(self._regions)))
             for i, row in enumerate(self._regions):
                 row[key] = value[i]
                 row.update()
@@ -688,9 +728,11 @@ class RegionsTable(RegionBasedWithBins, FileGroup):
         """
         Get index from other region properties (chromosome, start, end)
         """
-        condition = "(start == %d) & (end == %d) & (chromosome == b'%s')"
-        condition %= region.start, region.end, region.chromosome
-        for res in self._regions.where(condition):
+        self._flush_regions()
+        condition = "(start == region_start) & (end == region_end) & (chromosome == region_chromosome)"
+        condvars = {'region_start': region.start, 'region_end': region.end,
+                    'region_chromosome': region.chromosome.encode()}
+        for res in self._regions.where(condition, condvars=condvars):
             return res["ix"]
         return None
 
@@ -709,7 +751,7 @@ class RegionsTable(RegionBasedWithBins, FileGroup):
 
         kwargs = {}
         for name in self._regions.colnames:
-            if name not in RegionsTable.RegionDescription().columns.keys():
+            if name not in RegionsTable._region_description_fields:
                 value = row[name]
                 value = value.decode() if isinstance(value, bytes) else value
                 kwargs[name] = value
@@ -719,13 +761,16 @@ class RegionsTable(RegionBasedWithBins, FileGroup):
         except (KeyError, ValueError):
             mask_ix = 0
 
+        strand = int(row["strand"])
         return GenomicRegion(chromosome=row["chromosome"].decode(), start=row["start"],
-                             end=row["end"], ix=row["ix"], _mask_ix=mask_ix, **kwargs)
+                             end=row["end"], ix=row["ix"], strand=strand if strand != 0 else None,
+                             _mask_ix=mask_ix, **kwargs)
 
     def _region_iter(self, lazy=False, auto_update=True, *args, **kwargs):
         """
         Iterate over all genomic regions.
         """
+        self._flush_regions()
         if lazy:
             lazy_region = LazyGenomicRegion(row=None, auto_update=auto_update)
         else:
@@ -738,6 +783,7 @@ class RegionsTable(RegionBasedWithBins, FileGroup):
         """
         Iterate over a range of genomic regions.
         """
+        self._flush_regions()
         if lazy:
             lazy_region = LazyGenomicRegion(row=None, auto_update=auto_update)
         else:
@@ -751,6 +797,7 @@ class RegionsTable(RegionBasedWithBins, FileGroup):
         """
         Get specific regions by key.
         """
+        self._flush_regions()
         res = self._regions[key]
 
         if isinstance(res, np.ndarray):
@@ -765,54 +812,44 @@ class RegionsTable(RegionBasedWithBins, FileGroup):
         """
         Get the number of regions in this object.
         """
+        self._flush_regions()
         return len(self._regions)
 
     def _subset_rows(self, key):
         """
-        Iterate over a subset of regions given the specified key.
+        Iterate over the rows of regions overlapping the specified region(s).
 
-        :param key: A :class:`~GenomicRegion` object,
-                    or a list of the former. Also accepts slices and integers
+        :param key: A :class:`~GenomicRegion` object or region string,
+                    or a list of the former
         :return: Iterator over the specified subset of regions
         """
-        if isinstance(key, slice):
-            for row in self._regions.where("(ix >= {}) & (ix < {})".format(key.start, key.stop)):
-                yield row
-        elif isinstance(key, int):
-            yield self._regions[key]
-        elif isinstance(key, list) and len(key) > 0 and isinstance(key[0], int):
-            for ix in key:
-                yield self._regions[ix]
+        if isinstance(key, (string_types, GenomicRegion)):
+            keys = [key]
         else:
-            if isinstance(key, string_types):
-                key = GenomicRegion.from_string(key)
+            keys = key
 
-            if isinstance(key, GenomicRegion):
-                keys = [key]
+        for k in keys:
+            if isinstance(k, string_types):
+                k = GenomicRegion.from_string(k)
+
+            conditions = []
+            condvars = {}
+            if k.chromosome is not None:
+                conditions.append("(chromosome == query_chromosome)")
+                condvars['query_chromosome'] = k.chromosome.encode()
+            if k.end is not None:
+                conditions.append("(start <= query_end)")
+                condvars['query_end'] = k.end
+            if k.start is not None:
+                conditions.append("(end >= query_start)")
+                condvars['query_start'] = k.start
+
+            if len(conditions) == 0:
+                for row in self._regions:
+                    yield row
             else:
-                keys = key
-
-            for k in keys:
-                if isinstance(k, string_types):
-                    k = GenomicRegion.from_string(k)
-
-                query = '('
-                if k.chromosome is not None:
-                    query += "(chromosome == b'%s') & " % k.chromosome
-                if k.end is not None:
-                    query += "(start <= %d) & " % k.end
-                if k.start is not None:
-                    query += "(end >= %d) & " % k.start
-                if query.endswith(' & '):
-                    query = query[:-3]
-                query += ')'
-
-                if len(query) == 2:
-                    for row in self._regions:
-                        yield row
-                else:
-                    for row in self._regions.where(query):
-                        yield row
+                for row in self._regions.where(" & ".join(conditions), condvars=condvars):
+                    yield row
 
 
 class Genome(FileGroup):
@@ -882,21 +919,6 @@ class Genome(FileGroup):
             return [row['name'].decode() if isinstance(row['name'], bytes) else row['name']
                     for row in self._chromosome_table]
 
-    @_names.setter
-    def _names(self, names):
-        if self._chromosome_table is None:
-            self.meta['chromosome_names'] = names
-        else:
-            counter = 0
-            for i, row in enumerate(self._chromosome_table):
-                row['name'] = names[i]
-                row.update()
-                counter += 1
-            for i in range(counter, len(names)):
-                self._chromosome_table.row['name'] = names[i]
-                self._chromosome_table.row.append()
-        self._chromosome_table.flush()
-
     @property
     def _lengths(self):
         if self._chromosome_table is None:
@@ -906,22 +928,6 @@ class Genome(FileGroup):
                 return []
         else:
             return [row['length'] for row in self._chromosome_table]
-
-    @_lengths.setter
-    def _lengths(self, lengths):
-        if self._chromosome_table is None:
-            self.meta['chromosome_lengths'] = lengths
-        else:
-            counter = 0
-            for i, row in enumerate(self._chromosome_table):
-                row['length'] = lengths[i]
-                row.update()
-                counter += 1
-            for i in range(counter, len(lengths)):
-                self._chromosome_table.row['length'] = lengths[i]
-                self._chromosome_table.row.append()
-        self._chromosome_table.flush()
-        self.meta['chromosome_lengths'] = lengths
 
     @classmethod
     def from_folder(cls, folder_name, file_name=None, exclude=None,
@@ -941,15 +947,19 @@ class Genome(FileGroup):
         folder_name = os.path.expanduser(folder_name)
         for f in os.listdir(folder_name):
             try:
-                chromosome = Chromosome.from_fasta(folder_name + "/" + f,
-                                                   include_sequence=include_sequence)
-                logger.info("Adding chromosome %s" % chromosome.name)
-                if exclude is None:
-                    chromosomes.append(chromosome)
-                elif chromosome.name not in exclude:
-                    chromosomes.append(chromosome)
+                file_chromosomes = Chromosome.from_fasta(folder_name + "/" + f,
+                                                         include_sequence=include_sequence)
             except (ValueError, IOError):
-                pass
+                continue
+
+            # a FASTA file can hold several chromosomes
+            if isinstance(file_chromosomes, Chromosome):
+                file_chromosomes = [file_chromosomes]
+            for chromosome in file_chromosomes:
+                if exclude is not None and chromosome.name in exclude:
+                    continue
+                logger.info("Adding chromosome %s" % chromosome.name)
+                chromosomes.append(chromosome)
 
         return cls(chromosomes=chromosomes, file_name=file_name, tmpdir=tmpdir)
 
@@ -979,8 +989,11 @@ class Genome(FileGroup):
             chromosome_files = genome_string.split(',')
             chromosomes = []
             for chromosome_file in chromosome_files:
-                chromosome = Chromosome.from_fasta(os.path.expanduser(chromosome_file))
-                chromosomes.append(chromosome)
+                file_chromosomes = Chromosome.from_fasta(os.path.expanduser(chromosome_file))
+                if isinstance(file_chromosomes, Chromosome):
+                    chromosomes.append(file_chromosomes)
+                else:
+                    chromosomes += file_chromosomes
             genome = cls(chromosomes=chromosomes, file_name=file_name, tmpdir=tmpdir)
 
         return genome
@@ -996,29 +1009,18 @@ class Genome(FileGroup):
         names = self._names
         lengths = self._lengths
 
-        if isinstance(key, string_types):
-            key = names.index(key)
+        def chromosome(i):
+            if isinstance(i, string_types):
+                i = names.index(i)
+            i = int(i)
+            return Chromosome(name=names[i], length=lengths[i], sequence=self._sequences[i])
 
-        if isinstance(key, int):
-            return Chromosome(name=names[key], length=lengths[key], sequence=self._sequences[key])
+        if isinstance(key, (string_types, numbers.Integral)):
+            return chromosome(key)
         elif isinstance(key, slice):
-            l = []
-            start = key.start if key.start is not None else 0
-            stop = key.stop if key.stop is not None else len(names)
-            step = key.step if key.step is None else 1
-
-            for i in range(start, stop, step):
-                c = Chromosome(name=names[i], length=lengths[i], sequence=self._sequences[i])
-                l.append(c)
-            return l
+            return [chromosome(i) for i in range(*key.indices(len(names)))]
         else:
-            l = []
-            for i in key:
-                if isinstance(i, string_types):
-                    i = names.index(i)
-                c = Chromosome(name=names[i], length=lengths[i], sequence=self._sequences[i])
-                l.append(c)
-            return l
+            return [chromosome(i) for i in key]
 
     def __len__(self):
         return len(self._names)
@@ -1052,7 +1054,7 @@ class Genome(FileGroup):
         Will choose suitable defaults for missing attributes.
 
         :param chromosome: :class:`~Chromosome` object or similar
-                           object (e.g. dict) with the same fields
+                           object with name, length and sequence attributes
         """
         i = len(self._names)
 
@@ -1099,30 +1101,42 @@ class Genome(FileGroup):
         :param chromosomes: List of chromosome names to include. Default: all
         :return: :class:`~GenomicRegions`
         """
-
-        regions = RegionsTable(file_name=file_name)
-
-        if isinstance(split, string_types) or isinstance(split, int):
+        if isinstance(split, (string_types, numbers.Integral)):
             splits = [split]
-        else:
+        elif isinstance(split, (list, tuple)):
             splits = split
+        else:
+            raise ValueError("split argument {} not supported".format(split))
+
+        for s in splits:
+            if not isinstance(s, (string_types, numbers.Integral)):
+                raise ValueError("split argument {} not supported".format(s))
+
+        regions = RegionsTable(file_name=file_name, mode='w')
 
         region_list = []
         for chromosome in self:
             if chromosomes is not None and chromosome.name not in chromosomes:
                 continue
+            # region end positions
             split_locations = []
             for split in splits:
-                if isinstance(split, string_types) and hasattr(Restriction, split):
-                    split_locations += chromosome.get_restriction_sites(split)
-                elif isinstance(split, int) or isinstance(split, string_types):
-                    split = str_to_int(split)
+                if _restriction_enzyme(split) is not None:
+                    if not chromosome.sequence:
+                        raise ValueError("Chromosome {} has no sequence, cannot find {} "
+                                         "restriction sites".format(chromosome.name, split))
+                    # sites are the first base after each cut: fragments end before it
+                    split_locations += [site - 1 for site in chromosome.get_restriction_sites(split)]
+                else:
+                    try:
+                        split = str_to_int(split)
+                    except ValueError:
+                        raise ValueError("split argument {} is neither a restriction enzyme "
+                                         "nor a bin size".format(split))
                     for i in range(split, len(chromosome) - 1, split):
                         split_locations.append(i)
-                else:
-                    raise ValueError("split argument {} not supported".format(split))
 
-            split_locations = sorted(set(split_locations))
+            split_locations = sorted(set(i for i in split_locations if 0 < i < len(chromosome)))
 
             for i in range(0, len(split_locations)):
                 if i == 0:
@@ -1150,12 +1164,15 @@ class Genome(FileGroup):
         Extract the chromosome DNA sequence between start and end.
 
         :param chromosome: Name of chromosome
-        :param start: start position in bp (1-based, inclusive)
-        :param end: end position in bp (1-based, inclusive)
+        :param start: start position in bp (1-based, inclusive). If only start is
+                      given, a single base is returned
+        :param end: end position in bp (1-based, inclusive). If only end is given,
+                    the sequence starts at the beginning of the chromosome
         :return: str
         """
-        if start is not None:
-            selection_region = GenomicRegion(chromosome=chromosome, start=start, end=end)
+        if start is not None or end is not None:
+            selection_region = GenomicRegion(chromosome=chromosome, start=start if start is not None else 1,
+                                             end=end)
         elif isinstance(chromosome, GenomicRegion):
             selection_region = chromosome
         else:

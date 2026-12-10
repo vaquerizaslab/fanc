@@ -173,10 +173,11 @@ class TestReadPairs:
 
         x, i, o, b = pairs.get_ligation_structure_biases(sampling=200, skip_self_ligations=False)
         assert len(x) == len(i) == len(o) == len(b) == 3
-        assert x.tolist() == [470, 4489, 19259]
-        assert i.tolist() == [2.8756218905472637, 0.8059701492537313, 0.6368159203980099]
-        assert o.tolist() == [0.2537313432835821, 0.24875621890547264, 0.46766169154228854]
-        assert b.tolist() == [830, 413, 423]
+        # fragments end before the cut site (A^AGCTT), reads at the cut start the next fragment
+        assert x.tolist() == [494, 4487, 19399]
+        assert i.tolist() == [2.616915422885572, 0.8059701492537313, 0.6417910447761194]
+        assert o.tolist() == [0.2537313432835821, 0.24378109452736318, 0.46766169154228854]
+        assert b.tolist() == [778, 412, 424]
         pairs.close()
 
     def test_re_dist(self):

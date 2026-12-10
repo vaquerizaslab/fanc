@@ -96,6 +96,25 @@ Unreleased
   thresholds are given, and custom HicEdgeFilter classes created without a Hic object
 - Fixed LegacyHic (old FAN-C files) failing without stored biases, returning cached
   expected values for the wrong normalisation, and binning into the old file format
+- Restriction fragments from in silico digestion (fanc fragments, fanc pairs/auto with a
+  FASTA genome, Genome.get_regions) now end before the cut site. Previously every fragment
+  included the first base after the cut, which belongs to the next fragment, so reads
+  starting at the cut site (common in Hi-C) were assigned to the wrong fragment. Fragment
+  boundaries of newly digested genomes shift by 1bp compared to earlier versions
+- Fixed chromosome lengths of chromosomes longer than 2^31 bp (e.g. some amphibian or
+  plant genomes) overflowing, which broke binning (fanc hic -b) for such genomes. Existing
+  files are read correctly
+- Fixed Genome.from_folder and comma-separated genome inputs failing when a FASTA file
+  contains several sequences
+- Regions read from FAN-C files now keep their strand; an unknown strand is None for all
+  region types
+- Regions of a chromosome that are not consecutive now raise an error instead of producing
+  wrong chromosome information
+- Regions added one by one with add_region are available without calling flush; slicing
+  Genome objects, region queries for chromosome names with quotes, region_data length
+  checks, and errors for unknown restriction enzymes, invalid bin sizes and digestion of
+  genomes without sequences are fixed. Genome.get_regions(file_name=...) overwrites an
+  existing file instead of appending to it
 
 0.9.28
 
