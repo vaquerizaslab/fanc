@@ -324,6 +324,7 @@ def pca_plot(pca_res, variance=None, eigenvectors=(0, 1),
     if variance is not None:
         if isinstance(variance, PCA):
             variance = variance.explained_variance_ratio_
+        variance = np.asarray(variance, dtype=float)
         xlabel += ' (%d%%)' % int(variance[eigenvectors[0]]*100)
         ylabel += ' (%d%%)' % int(variance[eigenvectors[1]]*100)
 

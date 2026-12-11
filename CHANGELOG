@@ -1,5 +1,34 @@
 Unreleased
 
+- Matrix comparisons (fanc compare, FoldChangeMatrix/DifferenceMatrix.from_matrices) and
+  fanc pca / hic_pca: scaling to sequencing depth was inverted (the second matrix was scaled
+  away from the first one's depth, e.g. fold-changes off by the squared depth ratio), and used
+  normalised contacts also for uncorrected comparisons (-u, norm=False). O/E values are no
+  longer depth-scaled in PCA
+- Matrix comparisons: the matrices must have identical regions (ValueError otherwise); pixels
+  of regions unmappable in either matrix are not compared and the regions are unmappable in
+  the comparison (they were compared as zero contacts). Ignored pixels (-Z, -I) are NaN and
+  masked instead of reading as 0; pixels without contacts in both matrices read as 0 in
+  difference matrices and NaN (masked) in fold-change matrices or with -Z. Fold-changes x/0
+  are inf. fanc compare --log-matrix now works (log_matrix=True)
+- Region comparisons (fanc compare on BED/GFF/..., ComparisonRegions.from_regions) matched
+  scores to regions by position, so files with regions in a different order got wrong
+  scores; regions are now matched by coordinates and must be the same in both files.
+  score_field works, fold-changes with a zero score no longer raise ZeroDivisionError (also
+  for insulation/multi-score comparisons), and region kwargs apply to both inputs.
+  fanc boundaries works on comparison scores without -w
+- fanc pca / hic_pca: -Z or -e together with --min/--max-distance no longer crash; -e
+  requires at least (not more than) one sample above the cutoff and uses O/E of unscaled
+  contacts; -b uses its value as enrichment over each sample's inter-chromosomal background
+  (background_enrichment); regions unmappable in any sample are not used; distance filters
+  treat inter-chromosomal contacts as infinitely far apart; passthrough returns sample_size
+  contacts (not one more); new --pseudocount for the fold-change strategy and log=True
+  (without it, log ignores zero pixels instead of crashing); -v and -p work (pandas 3);
+  overlapping -r regions no longer crash; a list of matrices and unknown strategies are
+  handled
+- SplitMatrix (fancplot split, SplitMatrixPlot): the scaling factor is added in log space and
+  not applied to O/E, each half keeps the mask of its own matrix, and blocks below the
+  diagonal come from the bottom matrix
 - O/E matrices (matrix(oe=True), fancplot -e, fanc dump -e): pixels without contacts now have
   O/E 0 (observed 0) instead of 1, so the mean O/E at each distance is 1 as the expected value
   implies. In log O/E matrices they are -inf and masked (shown in the colour for missing data);

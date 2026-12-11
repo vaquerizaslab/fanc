@@ -2468,7 +2468,7 @@ def pca_parser():
         '-b', '--background-filter', dest='background_filter',
         type=float,
         help='Minimum fold-enrichment over average inter-chromosomal '
-             'contacts. Default: no filter.'
+             'contacts (of each sample) in at least one sample. Default: no filter.'
     )
 
     parser.add_argument(
@@ -2517,8 +2517,17 @@ def pca_parser():
     parser.add_argument(
         '-v', '--eigenvectors', dest='eigenvectors',
         nargs=2,
+        type=int,
         default=[1, 2],
         help='Which eigenvectors to plot. Default: 1 2'
+    )
+
+    parser.add_argument(
+        '--pseudocount', dest='pseudocount',
+        type=float,
+        help='Pseudocount added to contact strengths for the fold-change '
+             'strategy. Without it, pixels with no contacts in any sample '
+             'cannot be ranked by fold-change and are not used. Default: none'
     )
 
     parser.add_argument(
@@ -2578,6 +2587,7 @@ def pca(argv, **kwargs):
     colors = args.colors
     markers = args.markers
     eigenvectors = args.eigenvectors
+    pseudocount = args.pseudocount
     scale = args.scaling
     force = args.force_overwrite
     tmp = args.tmp
@@ -2622,7 +2632,10 @@ def pca(argv, **kwargs):
             pca_info, pca_res = hic_pca(*matrices, sample_size=sample_size, region=sub_region,
                                         strategy=strategy, ignore_zeros=ignore_zeros,
                                         oe_enrichment=expected_filter,
-                                        background_ligation=background_filter,
+                                        background_ligation=background_filter is not None,
+                                        background_enrichment=background_filter
+                                        if background_filter is not None else 1.0,
+                                        pseudocount=pseudocount,
                                         min_distance=min_distance, max_distance=max_distance,
                                         min_libraries_above_background=1,
                                         inter_chromosomal=inter_chromosomal,
@@ -2643,8 +2656,8 @@ def pca(argv, **kwargs):
             import pandas
             import numpy as np
             pca_info = pandas.read_csv(pca_res_file, sep="\t")
-            pca_res = pca_info.iloc[:-1, 1:]
-            variance = pca_info.iloc[-1, 1:]
+            pca_res = np.array(pca_info.iloc[:-1, 1:], dtype=float)
+            variance = np.array(pca_info.iloc[-1, 1:], dtype=float)
 
             if argument_sample_names is None:
                 sample_names = pca_info.iloc[:-1, 0]
@@ -2652,7 +2665,7 @@ def pca(argv, **kwargs):
             import matplotlib
             matplotlib.use("agg")
             from fanc.plotting.statistics import pca_plot
-            fig, ax = pca_plot(np.array(pca_res), variance=variance, names=sample_names,
+            fig, ax = pca_plot(pca_res, variance=variance, names=sample_names,
                                markers=args.markers, colors=args.colors,
                                eigenvectors=eigenvectors)
             ax.set_title("PCA sample size {}".format(sample_size))
@@ -3486,14 +3499,25 @@ def compare(argv, **kwargs):
     tmp = args.tmp
 
     import fanc
-    from fanc.architecture.comparisons import FoldChangeMatrix, DifferenceMatrix, NonzeroFilter, \
+
+    matrix1 = fanc.load(input_file1, mode='r')
+    matrix2 = fanc.load(input_file2, mode='r')
+    try:
+        _compare(parser, matrix1, matrix2, output_file, scale, comparison, filter_zero,
+                 filter_infinite, output_format, norm, oe, log, log_matrix, tmp)
+    finally:
+        for m in (matrix1, matrix2):
+            if hasattr(m, 'close'):
+                m.close()
+
+
+def _compare(parser, matrix1, matrix2, output_file, scale, comparison, filter_zero,
+             filter_infinite, output_format, norm, oe, log, log_matrix, tmp):
+    from fanc.architecture.comparisons import FoldChangeMatrix, DifferenceMatrix, \
         FoldChangeScores, DifferenceScores, FoldChangeRegions, DifferenceRegions
     from fanc.matrix import RegionMatrixContainer
     from fanc.architecture.domains import RegionScoreParameterTable
     from genomic_regions import RegionBased
-
-    matrix1 = fanc.load(input_file1, mode='r')
-    matrix2 = fanc.load(input_file2, mode='r')
 
     if isinstance(matrix1, RegionMatrixContainer) and isinstance(matrix2, RegionMatrixContainer):
         if filter_zero:
@@ -3513,7 +3537,8 @@ def compare(argv, **kwargs):
                                              log_cmp=log,
                                              ignore_infinite=filter_infinite,
                                              ignore_zeros=filter_zero,
-                                             oe=oe, norm=norm, log=log_matrix)
+                                             log_matrix=log_matrix,
+                                             oe=oe, norm=norm)
         cmp.close()
     elif isinstance(matrix1, RegionScoreParameterTable) and isinstance(matrix2, RegionScoreParameterTable):
         ComparisonScores = None
@@ -3525,7 +3550,7 @@ def compare(argv, **kwargs):
             parser.error("Comparison type -c {} not recognised!".format(comparison))
 
         cmp = ComparisonScores.from_scores(matrix1, matrix2, file_name=output_file,
-                                           tmpdir=tmp, mode='w', log=log)
+                                           tmpdir=tmp, log=log)
         cmp.close()
     elif isinstance(matrix1, RegionBased) and isinstance(matrix2, RegionBased):
         ComparisonRegions = None
@@ -3542,7 +3567,7 @@ def compare(argv, **kwargs):
             output_format = output_format.lower()
             comparison_output = None
         cmp = ComparisonRegions.from_regions(matrix1, matrix2, file_name=comparison_output,
-                                             tmpdir=tmp, mode='w', log=log)
+                                             tmpdir=tmp, log=log)
 
         if output_format == 'bed':
             from fanc.tools.files import write_bed

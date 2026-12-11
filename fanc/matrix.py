@@ -1385,16 +1385,18 @@ class RegionMatrixContainer(RegionPairsContainer, RegionBasedWithBins):
 
         return marginals
 
-    def scaling_factor(self, matrix, weight_column=None):
+    def scaling_factor(self, matrix, weight_column=None, norm=True):
         """
         Compute the scaling factor to another matrix.
 
         Calculates the ratio between the number of contacts in
         this Hic object to the number of contacts in another
-        Hic object.
+        Hic object. Multiply the other matrix by this factor to
+        scale it to the sequencing depth of this one.
 
         :param matrix: A :class:`~Hic` object
         :param weight_column: Name of the column to calculate the scaling factor on
+        :param norm: If False, use unnormalised contacts
         :return: float
         """
         if weight_column is None:
@@ -1402,12 +1404,12 @@ class RegionMatrixContainer(RegionPairsContainer, RegionBasedWithBins):
 
         logger.info("Calculating scaling factor...")
         m1_sum = 0
-        for v1 in self.edge_data(weight_column, lazy=True):
+        for v1 in self.edge_data(weight_column, lazy=True, norm=norm):
             if np.isfinite(v1):
                 m1_sum += v1
 
         m2_sum = 0
-        for v2 in matrix.edge_data(weight_column, lazy=True):
+        for v2 in matrix.edge_data(weight_column, lazy=True, norm=norm):
             if np.isfinite(v2):
                 m2_sum += v2
 

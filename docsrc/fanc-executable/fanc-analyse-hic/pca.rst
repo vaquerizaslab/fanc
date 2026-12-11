@@ -53,13 +53,19 @@ using ``-s 100000``. The type of contacts in the sample are chose according to t
 ``--strategy`` option. By default, the contacts with the largest variability across
 the genome are chosen, but you can also use ``--strategy fold-change`` to choose
 contacts with the largest fold-change or ``--strategy passthrough`` to make no
-prior selection of contacts.
+prior selection of contacts. Contacts with no signal in one of the samples have an
+infinite fold-change and are only ranked with a ``--pseudocount``, which is added to
+all contact strengths before the fold-change is calculated.
+
+Contacts of regions that are unmappable in any of the samples are never used. Unless
+``-S`` is set, all matrices are scaled to the sequencing depth of the first matrix.
 
 If you only want to include contacts up to (or above a) a certain distance, you can
 specify that distance using the ``--max-distance`` (or ``min-distance``) option.
 
 Finally, ``fanc pca`` offers two filters designed to remove uninformative contacts
 before PCA. The first, ``--expected-filter <f>``, removes all contacts in which all
-samples have a signal below *f* x *E(d)*, where E is the expected value function depending
-on the distance d. The second, ``--background-filter <f>`` removes contacts in which
-all samples have an *f* -fold enrichment over the expected inter-chromosomal contacts.
+samples have a signal of at most *f* x *E(d)*, where E is the expected value function
+(of each sample) depending on the distance d. The second, ``--background-filter <f>``
+removes contacts in which all samples have less than an *f* -fold enrichment over their
+average inter-chromosomal contact strength.

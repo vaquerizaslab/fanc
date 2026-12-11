@@ -245,7 +245,8 @@ class BufferedCombinedMatrix(BufferedMatrix):
         if top_matrix.bin_size != bottom_matrix.bin_size:
             raise ValueError("Can only combine matrices with equal binning!")
 
-        scaling_factor = top_matrix.scaling_factor(bottom_matrix) if scale_matrices else 1.
+        scaling_factor = top_matrix.scaling_factor(bottom_matrix, norm=kwargs.get('norm', True)) \
+            if scale_matrices else 1.
         self.data = SplitMatrix(top_matrix, bottom_matrix, scaling_factor=scaling_factor)
 
 
