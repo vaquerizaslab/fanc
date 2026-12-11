@@ -227,8 +227,12 @@ class TestPeakInfoLazy:
         self.peaks.to_bedpe(bedpe)
         with open(bedpe) as f:
             first = f.readline().split('\t')
-        # region 1 is chr1:1001-2000, widened by the radius of 2 bins (2000bp)
-        assert first[:3] == ['chr1', str(1001 - 2000), str(2000 + 2000)]
+            second = f.readline().split('\t')
+        # region 1 is chr1:1001-2000, widened by the radius of 2 bins (2000bp);
+        # BEDPE starts are 0-based and cannot be negative (DOM-20)
+        assert first[:3] == ['chr1', '0', str(2000 + 2000)]
+        # region 2 is chr1:2001-3000, widened by 500bp: 0-based start 1500
+        assert second[:3] == ['chr1', str(2001 - 500 - 1), str(3000 + 500)]
 
 
 class TestRaoPeakInfoFilterMasks:

@@ -68,7 +68,8 @@ def delta_window(x, window, ignore_mask=False, mask_thresh=.5):
     n = len(x)
     delta = np.empty(n)
     for i in range(n):
-        if i < window or n - i <= window - 1:
+        # need a full window on both sides
+        if i < window or i + window >= n:
             delta[i] = np.nan
             continue
         down_slice = slice(i + 1, i + window + 1)
@@ -76,6 +77,7 @@ def delta_window(x, window, ignore_mask=False, mask_thresh=.5):
         if not ignore_mask and (np.sum(x.mask[down_slice]) > window*mask_thresh or
                 np.sum(x.mask[up_slice]) > window*mask_thresh):
             delta[i] = np.nan
+            continue
         delta[i] = np.ma.mean(x[down_slice] - x[i]) - np.ma.mean(x[up_slice] - x[i])
     return delta
 

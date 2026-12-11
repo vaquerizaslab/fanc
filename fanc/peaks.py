@@ -197,9 +197,10 @@ class PeakInfo(RegionMatrixTable):
                     start2 = r2.start
                     end2 = r2.end
 
+                # FAN-C regions are 1-based, BEDPE is 0-based
                 f.write("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n".format(
-                    r1.chromosome, int(start1), int(end1),
-                    r2.chromosome, int(start2), int(end2),
+                    r1.chromosome, max(0, int(start1) - 1), int(end1),
+                    r2.chromosome, max(0, int(start2) - 1), int(end2),
                     name, score
                 ))
 

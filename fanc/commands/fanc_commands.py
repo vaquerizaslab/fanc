@@ -3330,6 +3330,16 @@ def boundaries(argv, **kwargs):
     from fanc.architecture.domains import InsulationScores, InsulationScore, Boundaries
     from fanc.architecture.comparisons import ComparisonScores
 
+    def _write_boundaries(regions, file_name):
+        b = Boundaries.from_insulation_score(regions, min_score=min_score,
+                                             delta_window=delta,
+                                             sub_bin_precision=sub_bin_precision,
+                                             log=log, call_maxima=maxima)
+        try:
+            b.to_bed(file_name)
+        finally:
+            b.close()
+
     insulation = None
     try:
         insulation = fanc.load(input_file, mode='r')
@@ -3339,39 +3349,19 @@ def boundaries(argv, **kwargs):
             else:
                 windows = [str_to_int(window) for window in windows.split(",")]
 
-            if len(windows) > 1:
-                for window in windows:
-                    regions = insulation.score_regions(window)
-                    try:
-                        b = Boundaries.from_insulation_score(regions, min_score=min_score,
-                                                            delta_window=delta,
-                                                            sub_bin_precision=sub_bin_precision,
-                                                            log=log, call_maxima=maxima)
-                        regions.close()
-                        b.to_bed('{}_{}b.bed'.format(output_path, human_format(window, lowercase=True)))
-                    finally:
-                        b.close()
-            else:
-                regions = insulation.score_regions(windows[0])
+            for window in windows:
+                if len(windows) > 1:
+                    file_name = '{}_{}b.bed'.format(output_path, human_format(window, lowercase=True))
+                else:
+                    file_name = output_path
+                regions = insulation.score_regions(window)
                 try:
-                    b = Boundaries.from_insulation_score(regions, min_score=min_score,
-                                                        delta_window=delta,
-                                                        sub_bin_precision=sub_bin_precision,
-                                                        log=log, call_maxima=maxima)
-                    b.to_bed(output_path)
+                    _write_boundaries(regions, file_name)
                 finally:
-                    b.close()
+                    regions.close()
 
         elif isinstance(insulation, InsulationScore) or isinstance(insulation, gr.RegionBased):
-            regions = insulation.regions
-            try:
-                b = Boundaries.from_insulation_score(regions, min_score=min_score,
-                                                    delta_window=delta,
-                                                    sub_bin_precision=sub_bin_precision,
-                                                    log=log, call_maxima=maxima)
-                b.to_bed(output_path)
-            finally:
-                b.close()
+            _write_boundaries(insulation.regions, output_path)
         else:
             parser.error("Cannot recognise input file format!")
     finally:
@@ -3742,9 +3732,10 @@ def insulation_parser():
         '-s', '--subtract-mean', dest='subtract',
         action='store_true',
         default=False,
-        help='Subtract mean instead of dividing by it when "-n" is enabled. '
+        help='Subtract mean instead of dividing by it when normalising. '
              'You probably do not want this, unless you are working with '
-             'log-transformed matrices (e.g. fold-change matrices)'
+             'log-transformed matrices (e.g. fold-change matrices). '
+             'Requires --no-log (-L).'
     )
 
     parser.add_argument(
@@ -3800,6 +3791,10 @@ def insulation(argv, **kwargs):
 
     if output_format.lower() not in ['insulation_score', 'bed', 'gff', 'bigwig', 'bw']:
         parser.error("Output format must be one of insulation_score, bed, gff, or bigwig!")
+
+    if subtract_mean and normalise and log:
+        parser.error("--subtract-mean (-s) cannot be combined with log-transformation: "
+                     "scores below the mean would become NaN. Add --no-log (-L).")
 
     _domain_scores(parser, input_file, output_file, output_format,
                    'insulation_score', InsulationScores,
@@ -3882,7 +3877,7 @@ def _domain_scores(parser, input_file, output_file, output_format, default_outpu
                 parser.error("Output file cannot be empty when "
                              "choosing default output format!")
             sub_scores = score_class(
-                parameter_prefix='insulation_',
+                parameter_prefix=scores._parameter_prefix,
                 parameter_values=window_sizes,
                 file_name=sub_output_file, 
                 mode='w',

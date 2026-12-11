@@ -142,6 +142,38 @@ Unreleased
   behind. BwaMapper(memory_map=True) uses the configured BWA binary and loads the index once
   per process. An incomplete last FASTQ record is reported with a warning, and empty reads
   are handled
+- Fixed fanc boundaries (Boundaries.from_insulation_score) failing for every input with
+  recent SciPy versions ("array must not contain infs or NaNs")
+- Fixed imputed insulation scores (fanc insulation --impute): with several window sizes
+  only the first was imputed completely, and windows of 6 bins or more missed imputed
+  values for pixels further than a few bins from an unmappable region
+- Directionality index: windows near chromosome ends are now shortened symmetrically and
+  corrected on both sides (previously values near the ends of the genome were strongly
+  biased), mappability windows no longer extend into neighbouring chromosomes, the
+  downstream window is bins i+1..i+w (was i..i+w-1), and unmappable bins are NaN instead
+  of 0. Values change near chromosome ends and next to unmappable regions
+- Boundaries are now called per chromosome, so chromosome junctions are no longer
+  reported as boundaries. Sub-bin boundaries (fanc boundaries -x) were shifted half a bin
+  upstream. Boundary scores no longer use a maximum from the end of the genome when there
+  is none upstream (such boundaries now have no score), and --min-score drops boundaries
+  without a score
+- The delta vector used for boundary calling ignores windows that are more than half
+  missing, and requires full windows at both ends of the vector
+- fanc insulation -s / subtract_mean=True now requires -L / log=False: log-transforming
+  after subtracting the mean made all scores below the mean NaN
+- Insulation and directionality window sizes smaller than two bins, and negative insulation
+  window offsets, now raise an error (previously ZeroDivisionError or all-NaN scores)
+- Insulation scores with geometric_mean=True keep zero scores (they were set to NaN); zeros
+  are only left out of the geometric mean
+- Fixed DirectionalityIndex.from_hic (AttributeError), creating empty InsulationScores and
+  DirectionalityIndexes objects, and fanc directionality -r writing insulation_ score
+  fields. Score tables' scores() return lists, as documented
+- BED, BEDPE and GFF exports of FAN-C regions (fanc fragments, insulation/directionality
+  BED and GFF output, fanc boundaries, fanc compartments, fanc compare, loop BEDPE files,
+  to_bed/to_gff of FAN-C objects) now use the correct coordinates: FAN-C regions are
+  1-based, and BED starts were written without converting to 0-based (GFF starts were
+  1 too large). Every interval was missing its first base. Negative BEDPE starts are
+  clipped to 0
 
 0.9.28
 

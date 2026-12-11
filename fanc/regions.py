@@ -339,6 +339,33 @@ class RegionBasedWithBins(RegionBased):
     def __init__(self):
         super(RegionBasedWithBins, self).__init__()
 
+    def to_bed(self, file_name, subset=None, **kwargs):
+        """
+        Export regions as BED file.
+
+        FAN-C regions are 1-based, so starts are converted to the 0-based
+        BED convention.
+
+        :param file_name: Path of file to write regions to
+        :param subset: optional :class:`~GenomicRegion` or str to
+                       write only regions overlapping this region
+        :param kwargs: Passed to :func:`~fanc.tools.files.write_bed`
+        """
+        from .tools.files import write_bed
+        return write_bed(file_name, self.regions(subset, lazy=True), **kwargs)
+
+    def to_gff(self, file_name, subset=None, **kwargs):
+        """
+        Export regions as GFF file.
+
+        :param file_name: Path of file to write regions to
+        :param subset: optional :class:`~GenomicRegion` or str to
+                       write only regions overlapping this region
+        :param kwargs: Passed to :func:`~fanc.tools.files.write_gff`
+        """
+        from .tools.files import write_gff
+        return write_gff(file_name, self.regions(subset, lazy=True), **kwargs)
+
     @property
     def chromosome_bins(self):
         """

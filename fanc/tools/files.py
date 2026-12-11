@@ -468,7 +468,32 @@ def split_sam_pairs(sam_file_1, sam_file_2, output_prefix,
     yield output_file_name, total, unmappable
 
 
+def _bed_line(region, **kwargs):
+    # FAN-C regions are 1-based and closed, BED is 0-based and half-open
+    # (GenomicRegion.as_bed_line writes the start unchanged)
+    fields = region.as_bed_line(**kwargs).split('\t')
+    fields[1] = str(int(region.start) - 1)
+    return '\t'.join(fields)
+
+
+def _gff_line(region, **kwargs):
+    # FAN-C regions and GFF are both 1-based and closed
+    # (GenomicRegion.as_gff_line writes start + 1)
+    fields = region.as_gff_line(**kwargs).split('\t')
+    fields[3] = str(int(region.start))
+    return '\t'.join(fields)
+
+
 def write_bed(file_name, regions, mode='w', **kwargs):
+    """
+    Write FAN-C regions (1-based, closed intervals) to a BED file
+    (0-based, half-open intervals).
+
+    :param file_name: Output path, '-' for stdout, or an open file
+    :param regions: iterable of :class:`~genomic_regions.GenomicRegion`
+    :param mode: File mode
+    :param kwargs: Passed to :func:`~genomic_regions.GenomicRegion.as_bed_line`
+    """
     if file_name == '-':
         bed_file = sys.stdout
         must_close = False
@@ -481,7 +506,7 @@ def write_bed(file_name, regions, mode='w', **kwargs):
 
     try:
         for region in regions:
-            bed_file.write(region.as_bed_line(**kwargs) + '\n')
+            bed_file.write(_bed_line(region, **kwargs) + '\n')
     finally:
         if must_close:
             bed_file.close()
@@ -492,6 +517,14 @@ def write_bed(file_name, regions, mode='w', **kwargs):
 
 
 def write_gff(file_name, regions, mode='w', **kwargs):
+    """
+    Write FAN-C regions (1-based, closed intervals) to a GFF file.
+
+    :param file_name: Output path, '-' for stdout, or an open file
+    :param regions: iterable of :class:`~genomic_regions.GenomicRegion`
+    :param mode: File mode
+    :param kwargs: Passed to :func:`~genomic_regions.GenomicRegion.as_gff_line`
+    """
     if file_name == '-':
         gff_file = sys.stdout
         must_close = False
@@ -504,7 +537,7 @@ def write_gff(file_name, regions, mode='w', **kwargs):
 
     try:
         for region in regions:
-            gff_file.write(region.as_gff_line(**kwargs) + '\n')
+            gff_file.write(_gff_line(region, **kwargs) + '\n')
     finally:
         if must_close:
             gff_file.close()

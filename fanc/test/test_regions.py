@@ -724,3 +724,79 @@ class TestRegionsAuditRegressions:
                 genome.get_regions(['MboI', 2.5])
         finally:
             genome.close()
+
+
+class TestRegionExportCoordinates:
+    """DOM-20: FAN-C regions are 1-based and closed; BED/BEDPE are 0-based
+    and half-open, GFF is 1-based. Exports must convert the start."""
+
+    @staticmethod
+    def _regions():
+        return [GenomicRegion(chromosome='chr1', start=1, end=100, score=1.5, name='a', strand=1),
+                GenomicRegion(chromosome='chr1', start=101, end=200, score=2., name='b'),
+                GenomicRegion(chromosome='chr2', start=1, end=50, score=-1.)]
+
+    @staticmethod
+    def _read(file_name):
+        with open(file_name) as f:
+            return [line.split('\t') for line in f.read().splitlines()]
+
+    def test_write_bed(self, tmpdir):
+        from fanc.tools.files import write_bed
+        file_name = str(tmpdir.join('r.bed'))
+        write_bed(file_name, self._regions())
+        lines = self._read(file_name)
+        assert [l[:3] for l in lines] == [['chr1', '0', '100'], ['chr1', '100', '200'],
+                                          ['chr2', '0', '50']]
+        assert [l[3] for l in lines] == ['a', 'b', '.']
+        assert [float(l[4]) for l in lines] == [1.5, 2., -1.]
+        assert lines[0][5] == '+'
+
+    def test_write_bed_file_object(self, tmpdir):
+        from fanc.tools.files import write_bed
+        file_name = str(tmpdir.join('r.bed'))
+        with open(file_name, 'w') as f:
+            write_bed(f, self._regions()[:1])
+        assert self._read(file_name)[0][:3] == ['chr1', '0', '100']
+
+    def test_write_gff(self, tmpdir):
+        from fanc.tools.files import write_gff
+        file_name = str(tmpdir.join('r.gff'))
+        write_gff(file_name, self._regions())
+        lines = self._read(file_name)
+        assert [(l[0], l[3], l[4]) for l in lines] == [('chr1', '1', '100'),
+                                                      ('chr1', '101', '200'),
+                                                      ('chr2', '1', '50')]
+        assert [float(l[5]) for l in lines] == [1.5, 2., -1.]
+
+    def test_regions_table_to_bed_gff(self, tmpdir):
+        regions = RegionsTable()
+        regions.add_regions(self._regions())
+        bed = str(tmpdir.join('t.bed'))
+        gff = str(tmpdir.join('t.gff'))
+        regions.to_bed(bed)
+        regions.to_gff(gff, subset='chr2')
+        assert [l[:3] for l in self._read(bed)] == [['chr1', '0', '100'], ['chr1', '100', '200'],
+                                                    ['chr2', '0', '50']]
+        assert [(l[0], l[3], l[4]) for l in self._read(gff)] == [('chr2', '1', '50')]
+        regions.close()
+
+    def test_hic_to_bed_matches_bigwig(self, tmpdir):
+        import pyBigWig
+        from fanc.hic import Hic
+        hic = Hic()
+        hic.add_regions([GenomicRegion(chromosome='chr1', start=i * 100 + 1, end=(i + 1) * 100)
+                         for i in range(3)])
+        bed = str(tmpdir.join('h.bed'))
+        bw = str(tmpdir.join('h.bw'))
+        hic.to_bed(bed)
+        hic.to_bigwig(bw, score_field='ix')
+        bed_intervals = [(int(l[1]), int(l[2])) for l in self._read(bed)]
+        f = pyBigWig.open(bw)
+        try:
+            bw_intervals = [(start, end) for start, end, _ in f.intervals('chr1')]
+        finally:
+            f.close()
+        assert bed_intervals == bw_intervals == [(0, 100), (100, 200), (200, 300)]
+        hic.close()
+

@@ -5,6 +5,38 @@ import logging
 logger = logging.getLogger(__name__)
 
 
+def nan_savgol_filter(x, window_length, polyorder, deriv=0):
+    """
+    Savitzky-Golay filter that propagates NaN instead of failing on it.
+
+    Every output value that depends on a non-finite input value is NaN:
+    interior values depend on the window centred on them, the first and last
+    ``window_length // 2`` values on the first and last ``window_length`` inputs
+    (SciPy's ``mode='interp'`` edge fit). This is how :func:`savgol_filter`
+    behaved before SciPy started rejecting non-finite input.
+    If ``x`` is shorter than ``window_length``, all values are NaN.
+    """
+    x = np.asarray(x, dtype=float)
+    n = len(x)
+    if n < window_length:
+        return np.full(n, np.nan)
+
+    bad = ~np.isfinite(x)
+    y = savgol_filter(np.where(bad, 0., x), window_length=window_length,
+                      polyorder=polyorder, deriv=deriv)
+    if not bad.any():
+        return y
+
+    half = window_length // 2
+    # number of bad values in the window centred on each position
+    bad_in_window = np.convolve(bad.astype(int), np.ones(window_length, dtype=int), mode='same')
+    tainted = bad_in_window > 0
+    tainted[:half] = bad[:window_length].any()
+    tainted[n - half:] = bad[n - window_length:].any()
+    y[tainted] = np.nan
+    return y
+
+
 def find_zero_crossing(x, sub_bin_precision=False):
     diff = np.diff(np.signbit(x))
     # make sure diff is not caused by nan
@@ -23,7 +55,8 @@ def getitem_interpolated(array, idx):
     if issubclass(idx.dtype.type, np.floating):
         idx_int = idx.astype(np.int_)
         frac = np.remainder(idx, 1)
-        vals_left, vals_right = array[idx_int], array[idx_int + 1]
+        # an index exactly on the last element has frac == 0
+        vals_left, vals_right = array[idx_int], array[np.minimum(idx_int + 1, len(array) - 1)]
         return vals_left + frac*(vals_right - vals_left)
     return array[idx]
 
@@ -59,7 +92,7 @@ class MaximaCallerMatrix(BaseMaximaCaller):
 
     def _call_peaks(self):
         self.delta = delta_window(self.x[:, self.seed_delta_ix], self.seed_delta_window)
-        self.delta_d1 = savgol_filter(self.delta, window_length=self.seed_delta_window, polyorder=2, deriv=1)
+        self.delta_d1 = nan_savgol_filter(self.delta, window_length=self.seed_delta_window, polyorder=2, deriv=1)
         # Figure out which delta zero crossings are minima in x
         self._peaks = np.nonzero(np.diff(np.signbit(self.delta)))[0]
         self._min_mask = self.delta_d1[self._peaks] > 0
@@ -91,9 +124,9 @@ class MaximaCallerDelta(BaseMaximaCaller):
         self.delta = delta_window(self.x, self.window_size)
         self._peaks = find_zero_crossing(self.delta, sub_bin_precision=self.sub_bin_precision)
         logger.info("Found {} raw peaks".format(len(self._peaks)))
-        self.delta_d1 = savgol_filter(self.delta, window_length=2*self.window_size + 1, polyorder=2, deriv=1)
+        self.delta_d1 = nan_savgol_filter(self.delta, window_length=2*self.window_size + 1, polyorder=2, deriv=1)
         self._delta_peaks = find_zero_crossing(self.delta_d1, sub_bin_precision=self.sub_bin_precision)
-        self.delta_d2 = savgol_filter(self.delta, window_length=2*self.window_size + 1, polyorder=2, deriv=2)
+        self.delta_d2 = nan_savgol_filter(self.delta, window_length=2*self.window_size + 1, polyorder=2, deriv=2)
         # Figure out which delta zero crossings are minima in x
         self._min_mask = getitem_interpolated(self.delta_d1, self._peaks) > 0
         # Figure out which delta peaks are minima, have d2 > 0
@@ -102,15 +135,16 @@ class MaximaCallerDelta(BaseMaximaCaller):
         self._left_value = np.full(self._peaks.shape, np.nan)
         self._right_value = np.full(self._peaks.shape, np.nan)
         self._right_ix = np.searchsorted(self._delta_peaks, self._peaks, side="right")
+        n_delta_peaks = len(self._delta_peaks)
         for i, p in enumerate(self._peaks):
-            try:
-                self._left_value[i] = getitem_interpolated(self.delta, self._delta_peaks[self._right_ix[i] - 1])
-            except IndexError:
-                pass
-            try:
-                self._right_value[i] = getitem_interpolated(self.delta,self._delta_peaks[self._right_ix[i]])
-            except IndexError:
-                pass
+            # no delta extremum upstream / downstream: leave the value NaN
+            # (a negative index would wrap around to the end of the vector)
+            left_ix = self._right_ix[i] - 1
+            right_ix = self._right_ix[i]
+            if 0 <= left_ix < n_delta_peaks:
+                self._left_value[i] = getitem_interpolated(self.delta, self._delta_peaks[left_ix])
+            if 0 <= right_ix < n_delta_peaks:
+                self._right_value[i] = getitem_interpolated(self.delta, self._delta_peaks[right_ix])
         # Score
         self._scores = np.abs(self._left_value - self._right_value)
         self._peak_mask = np.full(self._peaks.shape, True, dtype=np.bool_)
