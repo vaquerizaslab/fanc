@@ -73,8 +73,10 @@ You can optionally supply a ``file_name`` to save the aggregate matrix and all i
 to disk.
 
 The ``window`` parameter is crucial here and sets the window around the center of each region
-that should be extracted. If the window lies outside the chromosome boundaries, the region is
-declared as "invalid" and not used for the aggregate matrix. Despite being named ``from_center``,
+that should be extracted. The window is centred on the bin containing the region center and
+extends by ``int(window / 2 / bin_size)`` whole bins on either side, so the aggregate matrix is
+always an odd number of bins wide. If the window lies outside the chromosome boundaries, the
+region is declared as "invalid" and not used for the aggregate matrix. Despite being named ``from_center``,
 it is possible to use another point in each region as relative window center with ``region_viewpoint``.
 You can set this to any of ``start``, ``end``, ``five-prime``, and ``three_prime`` and the window
 will be centred on that part of each region. For example, use ``five_prime`` to aggregate the
@@ -146,7 +148,7 @@ Region pairs
 ************
 
 So far, we have only aggregated regions along the diagonal.
-:func:`~fanc.architecture.aggregate.AggregateMatrix.from_region_pairs` allows us to aggregate
+:func:`~fanc.architecture.aggregate.AggregateMatrix.from_center_pairs` allows us to aggregate
 arbitrary region pairs, albeit without extrapolation of differently-sized regions - only fixed
 window sizes are supported. You can either supply a ``window``, as with fixed-size regions
 along the diagonal, or a number of ``pixels``/bins, which is set to ``16`` by default.

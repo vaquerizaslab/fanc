@@ -4514,12 +4514,14 @@ def aggregate_parser():
     parser.add_argument(
         '--loop-strength', dest='loop_strength_file',
         help='Calculate loop strengths and save to file. Only works when providing BEDPE file, '
-             'and Hi-C matrix.'
+             'and Hi-C matrix. Uses a window of --pixels bins (16 by default). '
+             'Loops without a valid window or control get NaN.'
     )
 
     parser.add_argument(
         '--tad-strength', dest='tad_strength_file',
-        help='Calculate tad strengths and save to file. Only works with --tads preset'
+        help='Calculate tad strengths and save to file. Only works with --tads preset. '
+             'TADs whose flanks (one TAD length on either side) leave the chromosome get NaN.'
     )
 
     parser.add_argument(
@@ -4820,7 +4822,11 @@ def aggregate(argv, **kwargs):
                                   '+{}b'.format(human_format(right * b))]
 
                     if loop_strength_file is not None:
-                        loop_strengths = loop_strength_by_region_pair(matrix, region_pairs)
+                        # one line per loop (NaN if invalid); 16 pixels unless set explicitly
+                        loop_strength_pixels = args.pixels if args.pixels is not None else 16
+                        loop_strengths = loop_strength_by_region_pair(matrix, region_pairs,
+                                                                      pixels=loop_strength_pixels,
+                                                                      keep_invalid=True)
                         # BEDPE starts are 0-based; region starts are 1-based
                         with open(loop_strength_file, 'w') as o:
                             for (r1, r2), s in loop_strengths:
@@ -4842,14 +4848,14 @@ def aggregate(argv, **kwargs):
                                                                        cache=cache,
                                                                        region_viewpoint=region_viewpoint)
 
+                        # the window extends by whole bins on either side of the viewpoint bin
+                        half_bins = int(window / 2 / b)
                         if labels is None:
-                            wh = int(window / 2)
-                            labels = ['-{}b'.format(human_format(-wh)), '',
+                            wh = half_bins * b
+                            labels = ['-{}b'.format(human_format(wh)), '',
                                       '+{}b'.format(human_format(wh))]
 
-                        pixels = int(window/b)
-                        if pixels % 2 == 0:
-                            pixels += 1
+                        pixels = 2 * half_bins + 1
                     else:
                         logger.info("Creating aggregate matrix from differently-sized regions")
                         aggregate_matrix = AggregateMatrix.from_regions(matrix, regions.regions,
@@ -4867,7 +4873,8 @@ def aggregate(argv, **kwargs):
 
                         if tad_strength_file is not None:
                             logger.info("Calculating TAD strength")
-                            tad_strengths = tad_strength(matrix, regions.regions)
+                            # one value per region, NaN if its flanks leave the chromosome
+                            tad_strengths = tad_strength(matrix, regions.regions, keep_invalid=True)
                             # BED starts are 0-based; region starts are 1-based
                             with open(tad_strength_file, 'w') as o:
                                 for s, r in zip(tad_strengths, regions.regions):

@@ -1,7 +1,7 @@
 from genomic_regions import GenomicRegion, Bedpe
 from collections import defaultdict
 import numpy as np
-from ..tools.general import RareUpdateProgressBar
+from ..tools.general import RareUpdateProgressBar, str_to_int
 from ..general import FileGroup
 from skimage.transform import resize
 import warnings
@@ -95,16 +95,18 @@ class AggregateMatrix(FileGroup):
 
             row = pairs_table.row
             for r1, r2 in pairs:
-                row['chromosome1'] = r1.chromosome
-                row['start1'] = r1.start
-                row['end1'] = r1.end
-                row['strand1'] = r1.strand if r1.strand is not None else 0
-
-                row['chromosome2'] = r2.chromosome
-                row['start2'] = r2.start
-                row['end2'] = r2.end
-                row['strand2'] = r2.strand if r2.strand is not None else 0
-
+                for suffix, r in (('1', r1), ('2', r2)):
+                    # invalid regions (None) are stored with an empty chromosome name
+                    if r is None:
+                        row['chromosome' + suffix] = ''
+                        row['start' + suffix] = 0
+                        row['end' + suffix] = 0
+                        row['strand' + suffix] = 0
+                    else:
+                        row['chromosome' + suffix] = r.chromosome
+                        row['start' + suffix] = r.start
+                        row['end' + suffix] = r.end
+                        row['strand' + suffix] = r.strand if r.strand is not None else 0
                 row.append()
 
             pairs_table.flush()
@@ -112,11 +114,15 @@ class AggregateMatrix(FileGroup):
         pairs = []
         pairs_table = self.file.get_node(self._group, 'region_pairs')
         for row in pairs_table.iterrows():
-            r1 = GenomicRegion(chromosome=row['chromosome1'], start=row['start1'],
-                               end=row['end1'], strand=row['strand1'])
-            r2 = GenomicRegion(chromosome=row['chromosome2'], start=row['start2'],
-                               end=row['end2'], strand=row['strand2'])
-            pairs.append((r1, r2))
+            pair = []
+            for suffix in ('1', '2'):
+                chromosome = row['chromosome' + suffix]
+                if chromosome == b'':
+                    pair.append(None)
+                else:
+                    pair.append(GenomicRegion(chromosome=chromosome, start=row['start' + suffix],
+                                              end=row['end' + suffix], strand=row['strand' + suffix]))
+            pairs.append(tuple(pair))
         return pairs
 
     def components(self, components=None):
@@ -133,13 +139,18 @@ class AggregateMatrix(FileGroup):
                 pass
 
             component_group = self.file.create_group(self._group, 'components')
+            # invalid components are marked with a node attribute. Files without
+            # this group attribute store them as a single NaN
+            component_group._v_attrs.invalid_marker = True
 
             for i, m in enumerate(components):
-                if m is None:
+                invalid = m is None
+                if invalid:
                     m = np.array([np.nan])
                 cm = self.file.create_carray(component_group, 'component_{}'.format(i),
                                              tables.Float32Atom(), m.shape)
                 cm[:] = m
+                cm._v_attrs.invalid = invalid
 
                 if hasattr(m, 'mask'):
                     mm = self.file.create_carray(component_group, 'mask_{}'.format(i),
@@ -151,6 +162,7 @@ class AggregateMatrix(FileGroup):
         masks = dict()
         components = dict()
         component_group = self.file.get_node(self._group, 'components')
+        has_marker = 'invalid_marker' in component_group._v_attrs
         for node in self.file.iter_nodes(component_group):
             if node.name.startswith('mask_'):
                 ix = int(node.name[5:])
@@ -159,7 +171,11 @@ class AggregateMatrix(FileGroup):
             elif node.name.startswith('component_'):
                 ix = int(node.name[10:])
                 m = node[:]
-                if m.shape == (1,) and np.isnan(m[0]):
+                if has_marker:
+                    invalid = bool(node._v_attrs.invalid)
+                else:
+                    invalid = m.shape == (1,) and np.isnan(m[0])
+                if invalid:
                     components[ix] = None
                 else:
                     components[ix] = m
@@ -190,8 +206,10 @@ class AggregateMatrix(FileGroup):
         the diagonal with a fixed window size.
 
         By default, the submatrix that is extracted from :code:`matrix` is
-        centred on the region centre and has a window size specified by
-        :code:`window`. You can change where the window will be centered using
+        centred on the bin containing the region centre and extends by
+        :code:`int(window / 2 / bin_size)` bins on either side, so it is
+        always an odd number of bins wide (:code:`window / bin_size + 1`
+        if :code:`window` is a multiple of twice the bin size). You can change where the window will be centered using
         :code:`region_viewpoint`, which can be any of "center", "start", "end",
         "five_prime", or "three_prime". The latter two may be particularly useful
         for genomic features such as genes.
@@ -227,45 +245,29 @@ class AggregateMatrix(FileGroup):
                                  "five_prime", or "three_prime"
         :param kwargs: Keyword arguments passed to :func:`extract_submatrices`
         :return: aggregate matrix
+        :raises ValueError: if no region yields a valid submatrix
         """
         kwargs.setdefault('oe', True)
         kwargs.setdefault('keep_invalid', False)
         kwargs.setdefault('log', True)
 
+        # the window is centred on the bin containing the viewpoint and
+        # extends by the same number of whole bins on either side
+        bin_size = matrix.bin_size
+        half_bins = int(str_to_int(window) / 2 / bin_size)
         region_pairs = []
+        bin_locator = _BinLocator(matrix)
         for region in regions:
-            new_start = int(getattr(region, region_viewpoint) - int(window / 2))
-            new_end = int(getattr(region, region_viewpoint) + int(window / 2))
-            new_region = GenomicRegion(chromosome=region.chromosome, start=new_start, end=new_end,
-                                       strand=region.strand)
-            region_pairs.append((new_region, new_region))
+            r = _viewpoint_window(bin_locator, region, region_viewpoint, half_bins, half_bins, bin_size)
+            region_pairs.append((r, r))
 
-        component_regions = []
-        component_matrices = []
-        counter_matrix = None
-        matrix_sum = None
-        for (r1, r2), m in extract_submatrices(matrix, region_pairs, **kwargs):
-            if counter_matrix is None:
-                shape = m.shape
-                counter_matrix = np.zeros(shape)
-                matrix_sum = np.zeros(shape)
-
-            if hasattr(m, 'mask'):
-                inverted_mask = ~m.mask
-                counter_matrix += inverted_mask.astype('int')
-            else:
-                counter_matrix += np.ones(counter_matrix.shape)
-
-            matrix_sum += m
-
-            component_regions.append((r1, r2))
-            if keep_components:
-                component_matrices.append(m)
-
-        am = matrix_sum / counter_matrix
+        shape = (2 * half_bins + 1, 2 * half_bins + 1)
+        am, component_regions, component_matrices = _aggregate(
+            extract_submatrices(matrix, region_pairs, **kwargs), shape,
+            keep_components=keep_components)
 
         if rescale:
-            am = _rescale_oe_matrix(am, matrix.bin_size, scaling_exponent=scaling_exponent)
+            am = _rescale_oe_matrix(am, bin_size, scaling_exponent=scaling_exponent)
 
         aggregate_object = cls(file_name=file_name, mode='w', tmpdir=tmpdir)
         aggregate_object.matrix(am)
@@ -318,12 +320,16 @@ class AggregateMatrix(FileGroup):
         :param boundary_mode: Points outside the boundaries of the input are filled
                               according to the given mode. Options are constant, edge,
                               symmetrix, reflect, and warp. Affects submatrix interpolation.
-        :param keep_mask: If True (default) maksed Hi-C regions will also be interpolated.
+        :param keep_mask: If True (default) the mask of each submatrix is interpolated
+                          as well, and output pixels that are mostly masked are not
+                          used. If False, every output pixel with any unmasked
+                          contribution is used. Masked values never enter the
+                          interpolation.
         :param absolute_extension: Absolute number of base pairs by which to expand each
-                                   region
-        :param absolute_extension: Amount by which to expand each region as a fraction
-                                   of each region. Values smaller than 1 lead to region
-                                   shrinking
+                                   region on either side
+        :param relative_extension: Amount by which to expand each region on either side
+                                   as a fraction of its length. Regions whose expanded
+                                   window leaves the chromosome are invalid
         :param keep_components: If True (default) will store each submatrix used
                                 to generate the aggregate matrix in the
                                 :class:`AggregateMatrix` object, which can be retrieved
@@ -333,40 +339,29 @@ class AggregateMatrix(FileGroup):
         :param kwargs: Keyword argumnts passed to :func:`extract_submatrices`
 
         :return: aggregate matrix
+        :raises ValueError: if no region yields a valid submatrix
         """
         kwargs.setdefault('oe', True)
         kwargs.setdefault('keep_invalid', False)
         kwargs.setdefault('log', True)
 
-        component_regions = []
-        component_matrices = []
         shape = (pixels, pixels)
-        counter_matrix = np.zeros(shape)
-        matrix_sum = np.zeros(shape)
-        for (r1, r2), m in _tad_matrix_iterator(hic, tad_regions,
+
+        def resized():
+            for pair, m in _tad_matrix_iterator(hic, tad_regions,
                                                 absolute_extension=absolute_extension,
                                                 relative_extension=relative_extension,
                                                 **kwargs):
-            if m is not None:
-                ms = resize(m, shape, mode=boundary_mode, anti_aliasing=anti_aliasing,
-                            preserve_range=False, clip=False, order=interpolation)
-
-                if keep_mask and hasattr(ms, 'mask'):
-                    mask = resize(m.mask, shape, mode=boundary_mode, anti_aliasing=anti_aliasing,
-                                  preserve_range=False, clip=False, order=interpolation).astype('bool')
-                    ms = np.ma.masked_where(mask, ms)
-                    inverted_mask = ~mask
-                    counter_matrix += inverted_mask.astype('int')
+                if m is None:
+                    yield pair, m, None
                 else:
-                    counter_matrix += np.ones(shape)
+                    yield pair, m, _resize_component(m, shape, order=interpolation,
+                                                     mode=boundary_mode,
+                                                     anti_aliasing=anti_aliasing,
+                                                     keep_mask=keep_mask)
 
-                matrix_sum += ms
-
-            component_regions.append((r1, r2))
-            if keep_components:
-                component_matrices.append(m)
-
-        am = matrix_sum/counter_matrix
+        am, component_regions, component_matrices = _aggregate(
+            resized(), shape, keep_components=keep_components)
 
         if rescale:
             am = _rescale_oe_matrix(am, hic.bin_size, scaling_exponent=scaling_exponent)
@@ -407,34 +402,13 @@ class AggregateMatrix(FileGroup):
         kwargs.setdefault('log', True)
 
         if window is not None:
-            bin_size = hic.bin_size
-            pixels = np.round(window/bin_size)
+            pixels = int(np.round(str_to_int(window) / hic.bin_size))
 
-        component_regions = []
-        component_matrices = []
         shape = (pixels, pixels)
-        counter_matrix = np.zeros(shape)
-        matrix_sum = np.zeros(shape)
-        for (r1, r2), m in _loop_matrix_iterator(hic, pair_regions, pixels=pixels,
-                                                 region_viewpoint=region_viewpoint,
-                                                 **kwargs):
-            try:
-                if hasattr(m, 'mask'):
-                    inverted_mask = ~m.mask
-                    counter_matrix += inverted_mask.astype('int')
-                else:
-                    counter_matrix += np.ones(shape)
-                matrix_sum += m
-            except ValueError:
-                warnings.warn("Regions {} vs {} did not produce a valid matrix for aggregation!"
-                              .format(r1, r2))
-                continue
-
-            component_regions.append((r1, r2))
-            if keep_components:
-                component_matrices.append(m)
-
-        am = matrix_sum/counter_matrix
+        am, component_regions, component_matrices = _aggregate(
+            _loop_matrix_iterator(hic, pair_regions, pixels=pixels,
+                                  region_viewpoint=region_viewpoint, **kwargs),
+            shape, keep_components=keep_components)
 
         aggregate_object = cls(file_name=file_name, mode='w', tmpdir=tmpdir)
         aggregate_object.matrix(am)
@@ -444,15 +418,171 @@ class AggregateMatrix(FileGroup):
         return aggregate_object
 
 
+def _add_component(matrix_sum, counter_matrix, m, valid=None):
+    """
+    Add a submatrix to a running aggregate sum.
+
+    Masked and non-finite pixels neither contribute to the sum nor to the
+    count. Masked arrays keep arbitrary data under their mask (e.g. 1.0 for
+    log O/E pixels without contacts), so this must not be added.
+    """
+    data = np.asarray(np.ma.getdata(m), dtype=float)
+    if valid is None:
+        valid = ~np.ma.getmaskarray(m)
+    valid = valid & np.isfinite(data)
+    matrix_sum += np.where(valid, data, 0.)
+    counter_matrix += valid
+
+
+def _aggregate(components, shape, keep_components=True):
+    """
+    Average (pair, matrix) or (pair, matrix, (values, valid)) tuples.
+
+    :return: aggregate matrix (NaN where no component has a valid pixel),
+             list of region pairs, list of kept components
+    """
+    counter_matrix = np.zeros(shape)
+    matrix_sum = np.zeros(shape)
+    component_regions = []
+    component_matrices = []
+    n_valid = 0
+    for item in components:
+        if len(item) == 3:
+            (r1, r2), m, resized = item
+        else:
+            (r1, r2), m = item
+            resized = None if m is None else (m, None)
+
+        if resized is not None:
+            values, valid = resized
+            try:
+                _add_component(matrix_sum, counter_matrix, values, valid=valid)
+            except ValueError:
+                warnings.warn("Regions {} vs {} did not produce a valid matrix for aggregation!"
+                              .format(r1, r2))
+                continue
+            n_valid += 1
+
+        component_regions.append((r1, r2))
+        if keep_components:
+            component_matrices.append(m)
+
+    if n_valid == 0:
+        raise ValueError("None of the regions produced a valid matrix for aggregation. "
+                         "Check that region chromosomes are in the matrix and that the "
+                         "windows do not extend past chromosome ends.")
+
+    with np.errstate(divide='ignore', invalid='ignore'):
+        am = matrix_sum / counter_matrix
+    return am, component_regions, component_matrices
+
+
+def _resize_component(m, shape, order=0, mode='reflect', anti_aliasing=True, keep_mask=True):
+    """
+    Interpolate a (masked) submatrix to a fixed shape.
+
+    Masked values are left out of the interpolation (normalised
+    convolution: the zero-filled data and the valid-pixel weights are
+    resized alike, and divided).
+
+    :return: interpolated values, boolean array of usable pixels
+    """
+    data = np.asarray(np.ma.getdata(m), dtype=float)
+    weights = (~np.ma.getmaskarray(m) & np.isfinite(data)).astype(float)
+    resize_kwargs = dict(mode=mode, anti_aliasing=anti_aliasing, preserve_range=True,
+                         clip=False, order=order)
+    data_resized = resize(np.where(weights > 0, data, 0.), shape, **resize_kwargs)
+    weights_resized = resize(weights, shape, **resize_kwargs)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        values = data_resized / weights_resized
+    if keep_mask:
+        valid = weights_resized >= 0.5
+    else:
+        valid = weights_resized > 1e-6
+    return values, valid & np.isfinite(values)
+
+
+class _BinLocator(object):
+    """
+    Find the bin containing a position, reading the bins of each
+    chromosome once (instead of one region query per position).
+    """
+    def __init__(self, hic):
+        self._hic = hic
+        self._chromosome_names = set(hic.chromosomes())
+        self._chromosomes = {}
+
+    def _bins(self, chromosome):
+        if chromosome not in self._chromosomes:
+            bins = list(self._hic.regions(chromosome)) if chromosome in self._chromosome_names else []
+            starts = np.array([int(b.start) for b in bins], dtype=np.int64)
+            ends = np.array([int(b.end) for b in bins], dtype=np.int64)
+            self._chromosomes[chromosome] = (bins, starts, ends)
+        return self._chromosomes[chromosome]
+
+    def window(self, chromosome, position, left, right, bin_size):
+        """
+        (start, end, ix) of the window from `left` bins before to `right`
+        bins after the bin containing position, or None if no bin contains
+        it. Windows that leave the chromosome extend past its ends by
+        whole bin sizes, so that they are recognised as invalid.
+        """
+        bins, starts, ends = self._bins(chromosome)
+        k = int(np.searchsorted(starts, position, side='right')) - 1
+        if k < 0 or position > ends[k]:
+            return None
+        first, last = k - left, k + right
+        start = starts[first] if first >= 0 else starts[k] - left * bin_size
+        end = ends[last] if last < len(bins) else ends[k] + right * bin_size
+        return int(start), int(end), bins[k].ix
+
+
+def _viewpoint_window(bin_locator, region, region_viewpoint, left, right, bin_size):
+    """
+    Region spanning `left` bins before and `right` bins after the bin that
+    contains the viewpoint of `region`, or None if no bin contains it.
+    The window keeps the strand of `region`.
+    """
+    position = int(getattr(region, region_viewpoint))
+    window = bin_locator.window(region.chromosome, position, left, right, bin_size)
+    if window is None:
+        return None
+    start, end, ix = window
+    return GenomicRegion(chromosome=region.chromosome, start=start, end=end,
+                         strand=region.strand, ix=ix)
+
+
 def _aggregate_region_bins(hic, region, offset=0):
     region_slice = hic.region_bins(region)
     return region_slice.start-offset, region_slice.stop-offset
 
 
 def extract_submatrices(matrix, region_pairs, oe=False,
-                        log=True, cache=True, mask_inf=True,
+                        log=False, cache=True, mask_inf=True,
                         keep_invalid=False, orient_strand=False,
                         **kwargs):
+    """
+    Extract the submatrices spanned by pairs of regions.
+
+    A region pair is invalid if either region is None, lies on a chromosome
+    that is not in the matrix, or extends past a chromosome end.
+
+    :param matrix: A :class:`~fanc.matrix.RegionMatrixContainer`
+    :param region_pairs: List of (row region, column region) tuples
+    :param oe: If True, divide by the expected values of the matrix
+               (calculated with the same ``norm`` setting as the matrix)
+    :param log: If True, log2-transform the (O/E) values
+    :param cache: If True, load the matrix of each chromosome pair once
+    :param mask_inf: Mask infinite values (e.g. log2 of 0)
+    :param keep_invalid: If True, return None for invalid region pairs,
+                         otherwise leave them out
+    :param orient_strand: If both regions are on the reverse strand, flip
+                          the submatrix along both axes
+    :param kwargs: Keyword arguments passed to
+                   :func:`~fanc.matrix.RegionMatrixContainer.matrix`
+    :return: iterator over ((region1, region2), matrix) tuples, in the
+             order of region_pairs
+    """
     cl = matrix.chromosome_lengths
     cb = matrix.chromosome_bins
 
@@ -479,7 +609,7 @@ def extract_submatrices(matrix, region_pairs, oe=False,
     intra_expected, inter_expected = dict(), None
     if oe:
         logger.debug("Calculating expected values...")
-        _, intra_expected, inter_expected = matrix.expected_values()
+        _, intra_expected, inter_expected = matrix.expected_values(norm=kwargs.get('norm', True))
 
     order = []
     matrices = []
@@ -496,6 +626,10 @@ def extract_submatrices(matrix, region_pairs, oe=False,
                 offset1 = 0
                 offset2 = 0
 
+            chromosome_expected = None
+            if oe and chromosome1 == chromosome2:
+                chromosome_expected = np.asarray(intra_expected[chromosome1], dtype=float)
+
             for (region_ix, region1, region2) in regions_pairs_by_chromosome:
                 final_regions.append((region1, region2))
                 current_matrix += 1
@@ -511,22 +645,24 @@ def extract_submatrices(matrix, region_pairs, oe=False,
                     s2 = slice(region2_bins[0], region2_bins[1])
                     m = matrix.matrix((s1, s2), **kwargs)
 
-                if oe:
-                    e = np.ones(m.shape)
-                    if chromosome1 != chromosome2:
-                        e.fill(inter_expected)
-                    else:
-                        for i, row in enumerate(range(region1_bins[0], region1_bins[1])):
-                            for j, col in enumerate(range(region2_bins[0], region2_bins[1])):
-                                ix = abs(col - row)
-                                e[i, j] = intra_expected[chromosome1][ix]
+                with np.errstate(divide='ignore', invalid='ignore'):
+                    if oe:
+                        if chromosome1 != chromosome2:
+                            e = np.full(m.shape, inter_expected, dtype=float)
+                        else:
+                            # bin indices are both chromosome-local or both global
+                            rows = np.arange(region1_bins[0], region1_bins[1])
+                            cols = np.arange(region2_bins[0], region2_bins[1])
+                            e = chromosome_expected[np.abs(np.subtract.outer(rows, cols))]
 
-                    if log:
-                        m = np.log2(m/e)
-                        m[np.isnan(m)] = 0.
-                    else:
-                        m = m/e
-                        m[np.isnan(m)] = 1
+                        if log:
+                            m = np.log2(m/e)
+                            m[np.isnan(m)] = 0.
+                        else:
+                            m = m/e
+                            m[np.isnan(m)] = 1
+                    elif log:
+                        m = np.log2(m)
 
                 if mask_inf:
                     m_mask = np.isinf(m)
@@ -572,49 +708,52 @@ def _rescale_oe_matrix(matrix, bin_size, scaling_exponent=-0.25):
     return rm
 
 
+def _deprecated(name, replacement):
+    warnings.warn("{} is deprecated and will be removed in a future version. "
+                  "Use {} instead.".format(name, replacement),
+                  DeprecationWarning, stacklevel=3)
+
+
+def _aggregate_matrix_values(aggregate_object):
+    try:
+        return aggregate_object.matrix()
+    finally:
+        aggregate_object.close()
+
+
 def aggregate_boundaries(hic, boundary_regions, window=200000,
                          rescale=False, scaling_exponent=-0.25,
                          **kwargs):
-    kwargs.setdefault('norm', True)
-    kwargs.setdefault('keep_invalid', False)
-    kwargs.setdefault('log', True)
+    """
+    Deprecated: use :func:`AggregateMatrix.from_center`.
 
-    region_pairs = []
-    for region in boundary_regions:
-        new_start = int(region.center - int(window / 2))
-        new_end = int(region.center + int(window / 2))
-        new_region = GenomicRegion(chromosome=region.chromosome, start=new_start, end=new_end,
-                                   strand=region.strand)
-        region_pairs.append((new_region, new_region))
-
-    counter_matrix = None
-    matrix_sum = None
-    for m in extract_submatrices(hic, region_pairs, **kwargs):
-        if counter_matrix is None:
-            shape = m.shape
-            counter_matrix = np.zeros(shape)
-            matrix_sum = np.zeros(shape)
-
-        if hasattr(m, 'mask'):
-            inverted_mask = ~m.mask
-            counter_matrix += inverted_mask.astype('int')
-        else:
-            counter_matrix += np.ones(counter_matrix.shape)
-
-        matrix_sum += m
-
-    am = matrix_sum / counter_matrix
-
-    if rescale:
-        am = _rescale_oe_matrix(am, hic.bin_size, scaling_exponent=scaling_exponent)
-
-    return am
+    Unlike :func:`AggregateMatrix.from_center`, aggregates the plain
+    (not O/E, not log) matrix by default.
+    """
+    _deprecated('aggregate_boundaries', 'AggregateMatrix.from_center')
+    kwargs.setdefault('oe', False)
+    kwargs.setdefault('log', False)
+    kwargs.setdefault('keep_components', False)
+    return _aggregate_matrix_values(AggregateMatrix.from_center(
+        hic, boundary_regions, window=window, rescale=rescale,
+        scaling_exponent=scaling_exponent, **kwargs))
 
 
 def _tad_matrix_iterator(hic, tad_regions, absolute_extension=0, relative_extension=1., **kwargs):
+    """
+    Submatrices of regions expanded on either side by an absolute amount
+    plus a fraction of their length. Expanded regions are not clipped at
+    chromosome boundaries, so ones that leave a chromosome are invalid.
+    """
+    absolute_extension = str_to_int(absolute_extension) if absolute_extension is not None else 0
+    relative_extension = relative_extension if relative_extension is not None else 0.
     region_pairs = []
     for region in tad_regions:
-        new_region = region.expand(absolute=absolute_extension, relative=relative_extension)
+        extension = absolute_extension + int(relative_extension * (region.end - region.start + 1))
+        new_region = GenomicRegion(chromosome=region.chromosome,
+                                   start=int(region.start) - extension,
+                                   end=int(region.end) + extension,
+                                   strand=region.strand)
         region_pairs.append((new_region, new_region))
 
     for pair, m in extract_submatrices(hic, region_pairs, **kwargs):
@@ -626,81 +765,98 @@ def aggregate_tads(hic, tad_regions, pixels=90, rescale=False, scaling_exponent=
                    absolute_extension=0, relative_extension=1.0,
                    anti_aliasing=True,
                    **kwargs):
-    kwargs.setdefault('norm', True)
-    kwargs.setdefault('keep_invalid', False)
-    kwargs.setdefault('log', True)
+    """
+    Deprecated: use :func:`AggregateMatrix.from_regions`.
 
-    shape = (pixels, pixels)
-    counter_matrix = np.zeros(shape)
-    matrix_sum = np.zeros(shape)
-    for pair, m in _tad_matrix_iterator(hic, tad_regions,
-                                        absolute_extension=absolute_extension,
-                                        relative_extension=relative_extension, **kwargs):
+    Unlike :func:`AggregateMatrix.from_regions`, aggregates the plain
+    (not O/E, not log) matrix and uses bi-linear interpolation by default.
+    """
+    _deprecated('aggregate_tads', 'AggregateMatrix.from_regions')
+    kwargs.setdefault('oe', False)
+    kwargs.setdefault('log', False)
+    kwargs.setdefault('interpolation', 1)
+    kwargs.setdefault('keep_components', False)
+    return _aggregate_matrix_values(AggregateMatrix.from_regions(
+        hic, tad_regions, pixels=pixels, rescale=rescale, scaling_exponent=scaling_exponent,
+        boundary_mode=boundary_mode, keep_mask=keep_mask,
+        absolute_extension=absolute_extension, relative_extension=relative_extension,
+        anti_aliasing=anti_aliasing, **kwargs))
 
-        ms = resize(m, shape, mode=boundary_mode, anti_aliasing=anti_aliasing,
-                    preserve_range=False, clip=False)
-        if ms.shape != shape:
-            raise ValueError("Matrix shape not as expected ({}) vs ({}). "
-                             "This may be due to the recent replacement of 'imresize' with 'zoom'. "
-                             "Please contact Kai.")
 
-        if keep_mask and hasattr(ms, 'mask'):
-            # mask = imresize(m.mask, shape, interp='nearest').astype('bool')
-            mask = resize(m.mask, shape, mode=boundary_mode, anti_aliasing=anti_aliasing,
-                          preserve_range=False, clip=False).astype('bool')
-            ms = np.ma.masked_where(mask, ms)
-            inverted_mask = ~mask
-            counter_matrix += inverted_mask.astype('int')
-        else:
-            counter_matrix += np.ones(shape)
+def _masked_mean(m):
+    """Mean of the unmasked, finite values of m, NaN if there are none."""
+    m = np.ma.masked_invalid(np.ma.asarray(m, dtype=float))
+    if m.count() == 0:
+        return np.nan
+    return float(m.mean())
 
-        matrix_sum += ms
 
-    am = matrix_sum/counter_matrix
+def _tad_strength(m):
+    """
+    log2 ratio of the mean O/E inside the TAD (middle third of m) over the
+    mean O/E between the TAD and its up- and downstream flanks.
+    """
+    tl = int(m.shape[0] / 3)
+    upper_third = slice(0, tl)
+    middle_third = slice(tl, 2 * tl)
+    lower_third = slice(2 * tl, m.shape[0])
+    tad = _masked_mean(m[middle_third, middle_third])
+    upstream = _masked_mean(m[upper_third, middle_third])
+    downstream = _masked_mean(m[lower_third, middle_third])
+    flanks = (upstream + downstream) / 2
+    if not flanks > 0 or not np.isfinite(tad):
+        return np.nan
+    with np.errstate(divide='ignore'):
+        return float(np.log2(tad / flanks))
 
-    if rescale:
-        am = _rescale_oe_matrix(am, hic.bin_size, scaling_exponent=scaling_exponent)
 
-    return am
+# AggregateMatrix.from_regions arguments that tad_strength does not pass on
+_FROM_REGIONS_ONLY = ('pixels', 'rescale', 'scaling_exponent', 'interpolation',
+                      'boundary_mode', 'keep_mask', 'keep_components', 'anti_aliasing',
+                      'file_name', 'tmpdir', 'relative_extension', 'absolute_extension')
 
 
 def tad_strength(hic, tad_regions=None, **kwargs):
+    """
+    TAD strength of each region: the log2 ratio of the mean O/E inside the
+    region over the mean O/E between the region and its up- and downstream
+    flanks of the same size.
+
+    :param hic: A :class:`~fanc.matrix.RegionMatrixContainer`, or an
+                :class:`AggregateMatrix` created with
+                :func:`AggregateMatrix.from_regions` (relative extension 1,
+                linear O/E) whose components are used
+    :param tad_regions: List of regions (required for matrix input)
+    :param kwargs: ``keep_invalid`` (default True) returns NaN for regions
+                   whose flanks leave the chromosome, so that the result has
+                   one value per region; if False they are left out. Other
+                   keyword arguments are passed to :func:`extract_submatrices`
+    :return: list of TAD strengths
+    """
+    keep_invalid = kwargs.pop('keep_invalid', True)
     kwargs.setdefault('norm', True)
-    kwargs.setdefault('keep_invalid', False)
     kwargs.setdefault('log', False)
-    kwargs['relative_extension'] = 1.
-    kwargs['absolute_extension'] = 0
-    kwargs['keep_components'] = True
     kwargs['oe'] = True
 
     if isinstance(hic, AggregateMatrix):
-        aggregate_tads = hic
+        components = hic.components()
     else:
         if tad_regions is None:
             raise ValueError("tad_regions cannot be None when providing matrix as input!")
-        aggregate_tads = AggregateMatrix.from_regions(hic, tad_regions, **kwargs)
+        for key in _FROM_REGIONS_ONLY:
+            kwargs.pop(key, None)
+        components = [m for _, m in _tad_matrix_iterator(hic, tad_regions,
+                                                         absolute_extension=0,
+                                                         relative_extension=1.,
+                                                         keep_invalid=True, **kwargs)]
 
     tad_strengths = []
-    for m in aggregate_tads.components():
+    for m in components:
         if m is None:
-            if kwargs['keep_invalid']:
+            if keep_invalid:
                 tad_strengths.append(np.nan)
             continue
-
-        tl = int(m.shape[0]/3)
-        upper_third = slice(0, tl)
-        middle_third = slice(tl, 2*tl)
-        lower_third = slice(2*tl, m.shape[0])
-        tad_sum = np.nansum(m[middle_third, middle_third]) / np.nansum(np.logical_not(m.mask)[middle_third, middle_third])
-        upper_sum = np.nansum(m[upper_third, middle_third]) / np.nansum(np.logical_not(m.mask)[upper_third, middle_third])
-        lower_sum = np.nansum(m[lower_third, upper_third]) / np.nansum(np.logical_not(m.mask)[lower_third, upper_third])
-        try:
-            ts = float(tad_sum / ((upper_sum + lower_sum) / 2))
-        except ZeroDivisionError:
-            if kwargs['keep_invalid']:
-                tad_strengths.append(np.nan)
-            continue
-        tad_strengths.append(np.log2(ts))
+        tad_strengths.append(_tad_strength(m))
     return tad_strengths
 
 
@@ -724,29 +880,18 @@ def _loop_matrix_iterator(hic, loop_regions, pixels=16,
     bin_size = hic.bin_size
     region_pairs = []
     invalid = 0
+    bin_locator = _BinLocator(hic)
     for (anchor1, anchor2) in loop_regions:
-        a1 = GenomicRegion(chromosome=anchor1.chromosome,
-                           start=int(getattr(anchor1, region_viewpoint)),
-                           end=int(getattr(anchor1, region_viewpoint)))
-        a2 = GenomicRegion(chromosome=anchor2.chromosome,
-                           start=int(getattr(anchor2, region_viewpoint)),
-                           end=int(getattr(anchor2, region_viewpoint)))
+        r1 = _viewpoint_window(bin_locator, anchor1, region_viewpoint, left, right, bin_size)
+        r2 = _viewpoint_window(bin_locator, anchor2, region_viewpoint, left, right, bin_size)
 
-        try:
-            r1 = list(hic.regions(a1))[0].copy()
-            r2 = list(hic.regions(a2))[0].copy()
-            r1.start -= int(left * bin_size)
-            r1.end += int(right * bin_size)
-            r2.start -= int(left * bin_size)
-            r2.end += int(right * bin_size)
-            
-            if r1.ix <= r2.ix:
-                region_pairs.append((r1, r2))
-            else:
-                region_pairs.append((r2, r1))
-        except IndexError:
+        if r1 is None or r2 is None:
             invalid += 1
             region_pairs.append((None, None))
+        elif r1.ix <= r2.ix:
+            region_pairs.append((r1, r2))
+        else:
+            region_pairs.append((r2, r1))
 
     if invalid > 0:
         logger.warning("{} region pairs invalid, most likely due to missing chromosome data".format(invalid))
@@ -756,133 +901,139 @@ def _loop_matrix_iterator(hic, loop_regions, pixels=16,
 
 
 def aggregate_loops(hic, loop_regions, pixels=16, **kwargs):
-    kwargs.setdefault('norm', True)
-    kwargs.setdefault('keep_invalid', False)
-    kwargs.setdefault('log', True)
+    """
+    Deprecated: use :func:`AggregateMatrix.from_center_pairs`.
 
-    shape = (pixels, pixels)
-    counter_matrix = np.zeros(shape)
-    matrix_sum = np.zeros(shape)
-    for m in _loop_matrix_iterator(hic, loop_regions, pixels=pixels, **kwargs):
-        if hasattr(m, 'mask'):
-            inverted_mask = ~m.mask
-            counter_matrix += inverted_mask.astype('int')
-        else:
-            counter_matrix += np.ones(shape)
-        matrix_sum += m
-
-    return matrix_sum/counter_matrix
+    Unlike :func:`AggregateMatrix.from_center_pairs`, aggregates the plain
+    (not O/E, not log) matrix by default.
+    """
+    _deprecated('aggregate_loops', 'AggregateMatrix.from_center_pairs')
+    kwargs.setdefault('oe', False)
+    kwargs.setdefault('log', False)
+    kwargs.setdefault('keep_components', False)
+    return _aggregate_matrix_values(AggregateMatrix.from_center_pairs(
+        hic, loop_regions, pixels=pixels, **kwargs))
 
 
 def loop_strength_by_region_pair(hic, loop_regions, pixels=16, **kwargs):
+    """
+    Loop strength of each region pair: the log2 ratio of the mean O/E in a
+    window of ``pixels`` x ``pixels`` around the loop over the mean of the
+    same window at two control positions, shifted along the diagonal by the
+    loop size up- and downstream. If one control is invalid (outside the
+    chromosome) or has no data, the other is used.
+
+    :param hic: A :class:`~fanc.matrix.RegionMatrixContainer`
+    :param loop_regions: List of anchor pairs or :class:`~genomic_regions.Bedpe`
+    :param pixels: Window size in bins
+    :param kwargs: ``keep_invalid`` (default True) yields NaN for loops
+                   without a valid window or control, so that there is one
+                   value per loop; if False they are left out. Other keyword
+                   arguments are passed to :func:`extract_submatrices`
+    :return: iterator over ((anchor1, anchor2), strength) tuples
+    """
     kwargs.setdefault('log', False)
     kwargs.setdefault('norm', True)
     kwargs.setdefault('oe', True)
-
-    try:
-        include_nan = kwargs.pop('keep_invalid')
-    except KeyError:
-        include_nan = False
+    include_nan = kwargs.pop('keep_invalid', True)
 
     if isinstance(loop_regions, Bedpe):
         loop_regions = _loop_regions_from_bedpe(loop_regions)
-    
+
     # generating new regions
     new_region_pairs = []  # 0: original, 1: control left, 2: control right
     for (region1, region2) in loop_regions:
         d = int(abs(region1.center - region2.center))
         new_left = GenomicRegion(chromosome=region1.chromosome, start=region1.start - d, end=region1.end - d)
-        new_right = GenomicRegion(chromosome=region1.chromosome, start=region2.start + d, end=region2.end + d)
+        new_right = GenomicRegion(chromosome=region2.chromosome, start=region2.start + d, end=region2.end + d)
         new_region_pairs.append((region1, region2))
         new_region_pairs.append((new_left, region1))
         new_region_pairs.append((region2, new_right))
 
-    original_pairs = []
     original, left, right = [], [], []
     for i, (pair, m) in enumerate(_loop_matrix_iterator(hic, new_region_pairs, pixels=pixels,
                                                         keep_invalid=True, **kwargs)):
-        if m is not None:
-            value = float(np.nansum(m)/np.nansum(np.logical_not(m.mask)))
-        else:
-            value = None
+        value = np.nan if m is None else _masked_mean(m)
 
         if i % 3 == 0:
             original.append(value)
-            original_pairs.append(pair)
         elif i % 3 == 1:
             left.append(value)
         else:
             right.append(value)
-    
+
     for i in range(len(original)):
         pair = loop_regions[i]
+        controls = [v for v in (left[i], right[i]) if np.isfinite(v)]
+        control = np.mean(controls) if len(controls) > 0 else np.nan
 
-        if original[i] is None or (left[i] is None and right[i] is None):
+        if not np.isfinite(original[i]) or not control > 0:
             if include_nan:
                 yield pair, np.nan
             continue
 
-        try:
-            if left[i] is None:
-                r = original[i]/right[i]
-            elif right[i] is None:
-                r = original[i]/left[i]
-            else:
-                r = original[i]/((left[i]+right[i])/2)
-            yield pair, np.log2(r)
-        except ZeroDivisionError:
-            if include_nan:
-                yield pair, np.nan
-    
+        with np.errstate(divide='ignore'):
+            yield pair, float(np.log2(original[i] / control))
+
 
 def loop_strength(hic, loop_regions, pixels=16, **kwargs):
+    """
+    List of loop strengths, see :func:`loop_strength_by_region_pair`.
+    """
     loop_strengths = loop_strength_by_region_pair(hic, loop_regions, pixels=pixels, **kwargs)
     v = [x[1] for x in loop_strengths]
     return v
 
 
 def contact_directionality_bias(hic, regions, distance=1000000, region_anchor='center', **kwargs):
+    """
+    Deprecated.
+
+    Ratio of the average contacts downstream over upstream of each region
+    anchor, by distance, separately for forward and reverse strand regions.
+    Uses the plain (not O/E, not log) matrix by default.
+
+    :return: list of distances, list of forward ratios, list of reverse ratios
+    """
+    _deprecated('contact_directionality_bias', 'extract_submatrices')
+    kwargs.setdefault('log', False)
+    distance = str_to_int(distance)
+
     forward_region_pairs = []
     reverse_region_pairs = []
     for region in regions:
         pos = int(getattr(region, region_anchor))
         new_region = GenomicRegion(chromosome=region.chromosome, start=pos, end=pos, strand=region.strand)
+        window = GenomicRegion(chromosome=region.chromosome, start=pos - distance,
+                               end=pos + distance, strand=region.strand)
         if region.is_forward():
-            forward_region_pairs.append((new_region, new_region.expand(absolute=distance)))
+            forward_region_pairs.append((new_region, window))
         else:
-            reverse_region_pairs.append((new_region, new_region.expand(absolute=distance)))
+            reverse_region_pairs.append((new_region, window))
 
-    cumulative_forward = np.zeros(int(distance / hic.bin_size) * 2 + 1)
-    count_forward = np.zeros(int(distance / hic.bin_size) * 2 + 1)
-    for matrix in extract_submatrices(hic, forward_region_pairs, **kwargs):
-        cumulative_forward += matrix[0, :]
-        if hasattr(matrix, 'mask'):
-            inverted_mask = ~matrix.mask
-            count_forward += inverted_mask.astype('int')[0, :]
-        else:
-            count_forward += np.ones(count_forward.shape)
+    size = int(distance / hic.bin_size) * 2 + 1
 
-    cumulative_reverse = np.zeros(int(distance / hic.bin_size) * 2 + 1)
-    count_reverse = np.zeros(int(distance / hic.bin_size) * 2 + 1)
-    for matrix in extract_submatrices(hic, reverse_region_pairs, **kwargs):
-        cumulative_reverse += matrix[0, :]
-        if hasattr(matrix, 'mask'):
-            inverted_mask = ~matrix.mask
-            count_reverse += inverted_mask.astype('int')[0, :]
-        else:
-            count_reverse += np.ones(count_reverse.shape)
+    def average_profile(region_pairs):
+        total = np.zeros(size)
+        count = np.zeros(size)
+        for _, m in extract_submatrices(hic, region_pairs, **kwargs):
+            if m is not None:
+                _add_component(total, count, m[0, :])
+        with np.errstate(divide='ignore', invalid='ignore'):
+            return total / count
 
-    avg_forward = cumulative_forward / count_forward
-    avg_reverse = cumulative_reverse / count_reverse
+    avg_forward = average_profile(forward_region_pairs)
+    avg_reverse = average_profile(reverse_region_pairs)
 
     bin_size = hic.bin_size
     d = []
     ratio_forward = []
     ratio_reverse = []
     center = int(len(avg_forward)/2)
-    for ix in range(center + 1):
-        d.append(ix * bin_size)
-        ratio_forward.append(avg_forward[center + ix] / avg_forward[center - ix])
-        ratio_reverse.append(avg_reverse[center + ix] / avg_reverse[center - ix])
+    with np.errstate(divide='ignore', invalid='ignore'):
+        for ix in range(center + 1):
+            d.append(ix * bin_size)
+            ratio_forward.append(avg_forward[center + ix] / avg_forward[center - ix])
+            ratio_reverse.append(avg_reverse[center + ix] / avg_reverse[center - ix])
 
     return d, ratio_forward, ratio_reverse
