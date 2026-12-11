@@ -19,6 +19,14 @@ From: condaforge/miniforge3:latest
     Run the CLIs from the working copy:
         apptainer exec fanc.sif python bin/fanc --help
 
+%files
+    # Source archive of genomic_regions 0.1.0 (not on PyPI yet). Create it from
+    # the local checkout before building:
+    #   mkdir -p .tmp/container && git -C /path/to/genomic_regions archive \
+    #     --format=tar.gz --prefix=genomic_regions-0.1.0/ \
+    #     -o $PWD/.tmp/container/genomic_regions-0.1.0.tar.gz HEAD
+    .tmp/container/genomic_regions-0.1.0.tar.gz /opt/genomic_regions-0.1.0.tar.gz
+
 %environment
     export PATH=/opt/conda/envs/fanc/bin:/opt/conda/bin:$PATH
     export PYTHONNOUSERSITE=1
@@ -47,8 +55,14 @@ From: condaforge/miniforge3:latest
         git git-lfs
 
     # Packages that are only on PyPI
-    /opt/conda/envs/fanc/bin/pip install --no-cache-dir \
-        "genomic_regions>=0.0.10" "gridmap>=0.14.0"
+    /opt/conda/envs/fanc/bin/pip install --no-cache-dir "gridmap>=0.14.0"
+
+    # genomic_regions 0.1.0 (1-based coordinates in every backend) is not on
+    # PyPI yet. Until it is, install it from a source archive of the local
+    # checkout, copied in by %files (create it before building, see %files).
+    # Once released, replace this with: pip install "genomic_regions>=0.1.0"
+    /opt/conda/envs/fanc/bin/pip install --no-cache-dir /opt/genomic_regions-0.1.0.tar.gz
+    rm -f /opt/genomic_regions-0.1.0.tar.gz
 
     mamba clean -afy
 
@@ -58,7 +72,10 @@ From: condaforge/miniforge3:latest
 import numpy, scipy, pandas, matplotlib, pysam, Bio, msgpack, msgpack_numpy, sklearn
 import progressbar, pybedtools, pyBigWig, yaml, tables, seaborn, future, intervaltree
 import genomic_regions, skimage, cooler, h5py, deprecated, Cython, pytest, hypothesis
-print("python deps OK; numpy", numpy.__version__, "tables", tables.__version__)
+from importlib.metadata import version
+assert tuple(int(x) for x in version("genomic_regions").split(".")[:2]) >= (0, 1), version("genomic_regions")
+print("python deps OK; numpy", numpy.__version__, "tables", tables.__version__,
+      "genomic_regions", version("genomic_regions"))
 EOF
     for t in bowtie2 bwa bwa-mem2 samtools sambamba bedtools git-lfs x86_64-conda-linux-gnu-gcc; do
         command -v "$t" >/dev/null || { echo "missing: $t"; exit 1; }

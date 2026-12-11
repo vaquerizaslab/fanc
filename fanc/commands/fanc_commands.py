@@ -545,7 +545,7 @@ def fragments(argv, **kwargs):
     chromosomes = args.chromosomes
 
     from fanc.regions import genome_regions
-    regions = genome_regions(genome_file, re_or_bin_size)
+    regions = genome_regions_object = genome_regions(genome_file, re_or_bin_size)
 
     from fanc.tools.files import write_bed
     import warnings
@@ -563,10 +563,14 @@ def fragments(argv, **kwargs):
                 raise ValueError("Chromosome {} is not found in genome. Please check your chromosome list!")
             regions += chromosome_regions[chromosome]
 
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
 
-        write_bed(output_file, regions)
+            write_bed(output_file, regions)
+    finally:
+        if hasattr(genome_regions_object, 'close'):
+            genome_regions_object.close()
 
 
 def sort_sam_parser():
@@ -4817,11 +4821,12 @@ def aggregate(argv, **kwargs):
 
                     if loop_strength_file is not None:
                         loop_strengths = loop_strength_by_region_pair(matrix, region_pairs)
+                        # BEDPE starts are 0-based; region starts are 1-based
                         with open(loop_strength_file, 'w') as o:
                             for (r1, r2), s in loop_strengths:
                                 o.write("{}\t{}\t{}\t{}\t{}\t{}\t.\t{}\n".format(
-                                    r1.chromosome, r1.start, r1.end,
-                                    r2.chromosome, r2.start, r2.end,
+                                    r1.chromosome, r1.start - 1, r1.end,
+                                    r2.chromosome, r2.start - 1, r2.end,
                                     s
                                 ))
 
@@ -4863,10 +4868,11 @@ def aggregate(argv, **kwargs):
                         if tad_strength_file is not None:
                             logger.info("Calculating TAD strength")
                             tad_strengths = tad_strength(matrix, regions.regions)
+                            # BED starts are 0-based; region starts are 1-based
                             with open(tad_strength_file, 'w') as o:
                                 for s, r in zip(tad_strengths, regions.regions):
                                     o.write("{}\t{}\t{}\t.\t{}\n".format(
-                                        r.chromosome, r.start, r.end,
+                                        r.chromosome, r.start - 1, r.end,
                                         s
                                     ))
             else:

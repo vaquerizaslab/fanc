@@ -395,7 +395,10 @@ class RegionBasedWithBins(RegionBased):
 
         :return: int
         """
-        return len(self.regions[0]) + 1
+        # Regions are closed intervals. Computed explicitly, because
+        # GenomicRegion.__len__ returned end - start before genomic_regions 0.1.0
+        region = self.regions[0]
+        return int(region.end) - int(region.start) + 1
 
     def distance_to_bins(self, distance):
         """

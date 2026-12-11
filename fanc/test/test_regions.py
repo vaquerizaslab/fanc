@@ -654,7 +654,23 @@ class TestGenomeRegions:
             genome_regions(fasta)
         bed = tmpdir.join('r.bed')
         bed.write('chr1\t0\t10\nchr1\t10\t25\n')
-        assert len(genome_regions(str(bed)).regions) == 2
+        assert [(r.start, r.end) for r in genome_regions(str(bed)).regions] == [(1, 10), (11, 25)]
+
+    @pytest.mark.parametrize('re_or_bin_size', ['HindIII', '7'])
+    def test_fragments_bed_round_trip(self, tmpdir, re_or_bin_size):
+        # Fragments read back from the BED written by 'fanc fragments' must
+        # equal the fragments obtained from the FASTA directly
+        from fanc.commands import fanc_commands
+        fasta = write_fasta(tmpdir.join('g.fa'), [('chr1', 'CCAAGCTTGGAAAGCTTTT' * 3),
+                                                  ('chr2', 'GGGAAGCTTA')])
+        bed = str(tmpdir.join('f.bed'))
+        fanc_commands.fragments(['fanc', 'fragments', fasta, re_or_bin_size, bed])
+        rs = re_or_bin_size if re_or_bin_size == 'HindIII' else int(re_or_bin_size)
+        from_fasta = genome_regions(fasta, rs)
+        expected = [(r.chromosome, r.start, r.end) for r in from_fasta.regions]
+        from_fasta.close()
+        assert expected[0][1] == 1
+        assert [(r.chromosome, r.start, r.end) for r in genome_regions(bed).regions] == expected
 
 
 class TestRegionsAuditRegressions:
@@ -800,3 +816,45 @@ class TestRegionExportCoordinates:
         assert bed_intervals == bw_intervals == [(0, 100), (100, 200), (200, 300)]
         hic.close()
 
+    @staticmethod
+    def _hic_file(tmpdir, n=60, bin_size=1000):
+        from fanc.hic import Hic
+        from fanc.matrix import Edge
+        file_name = str(tmpdir.join('agg.hic'))
+        hic = Hic(file_name=file_name, mode='w')
+        hic.add_regions([GenomicRegion(chromosome='chr1', start=i * bin_size + 1,
+                                       end=(i + 1) * bin_size) for i in range(n)])
+        hic.add_edges([Edge(i, j, weight=100. / (1 + j - i))
+                       for i in range(n) for j in range(i, n)])
+        hic.close()
+        return file_name
+
+    def test_aggregate_tad_strength_keeps_bed_coordinates(self, tmpdir):
+        # Regions are read 1-based (genomic_regions >= 0.1.0) and written
+        # back as BED, so the start column must equal the input
+        from fanc.commands import fanc_commands
+        hic_file = self._hic_file(tmpdir)
+        bed = str(tmpdir.join('tads.bed'))
+        with open(bed, 'w') as f:
+            f.write('chr1\t10000\t20000\nchr1\t30000\t45000\n')
+        out = str(tmpdir.join('tad_strength.bed'))
+        fanc_commands.aggregate(['fanc', 'aggregate', hic_file, bed, str(tmpdir.join('t.agg')),
+                                 '--tads', '--pixels', '10', '--tad-strength', out])
+        assert [l[:3] for l in self._read(out)] == [['chr1', '10000', '20000'],
+                                                    ['chr1', '30000', '45000']]
+
+    def test_aggregate_loop_strength_keeps_bedpe_coordinates(self, tmpdir):
+        # Loops whose control regions fall outside the chromosome are dropped,
+        # so keep both loops away from the ends
+        from fanc.commands import fanc_commands
+        hic_file = self._hic_file(tmpdir, n=100)
+        bedpe = str(tmpdir.join('loops.bedpe'))
+        with open(bedpe, 'w') as f:
+            f.write('chr1\t10000\t11000\tchr1\t30000\t31000\n'
+                    'chr1\t20000\t21000\tchr1\t40000\t41000\n')
+        out = str(tmpdir.join('loop_strength.bedpe'))
+        fanc_commands.aggregate(['fanc', 'aggregate', hic_file, bedpe, str(tmpdir.join('l.agg')),
+                                 '--loops', '--pixels', '5', '--loop-strength', out])
+        assert [l[:6] for l in self._read(out)] == [
+            ['chr1', '10000', '11000', 'chr1', '30000', '31000'],
+            ['chr1', '20000', '21000', 'chr1', '40000', '41000']]

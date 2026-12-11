@@ -174,6 +174,12 @@ Unreleased
   1-based, and BED starts were written without converting to 0-based (GFF starts were
   1 too large). Every interval was missing its first base. Negative BEDPE starts are
   clipped to 0
+- Requires genomic_regions >= 0.1.0, which reads BED, BEDPE, GFF and Tabix files with
+  1-based starts like the rest of FAN-C (before, BED/BEDPE starts were 0-based, so regions
+  from BED files, e.g. restriction fragments given to fanc pairs/fanc auto with -g, started
+  1 bp early). fanc aggregate --tad-strength and --loop-strength write 0-based BED/BEDPE
+  starts. The example file examples/hg19_chr18_19_re_fragments.bed was regenerated in the
+  correct BED convention
 
 0.9.28
 
