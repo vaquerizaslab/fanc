@@ -81,6 +81,32 @@ class TestPlottingSmoke:
             plt.close(fig)
 
 
+class TestLogOEPlots:
+    """Log O/E matrices mask pixels without contacts (-inf); plots must keep
+    the mask (regression COMP-13 follow-up)."""
+
+    @pytest.mark.filterwarnings('error::RuntimeWarning')
+    @pytest.mark.parametrize('make_plot', [
+        lambda h: fancplot.TriangularMatrixPlot(h, oe=True, log=True, colormap='bwr'),
+        lambda h: fancplot.SquareMatrixPlot(h, oe=True, log=True, colormap='bwr'),
+        lambda h: fancplot.TriangularMatrixPlot(h, oe=True, log=True, smooth_sigma=1),
+    ], ids=['triangular', 'square', 'triangular-smooth'])
+    def test_draw(self, hic, make_plot):
+        import numpy as np
+        m = hic.matrix((REGION, REGION), oe=True, log=True)
+        assert (np.ma.getmaskarray(m) & np.isneginf(np.ma.getdata(m))).any()
+
+        plot = make_plot(hic)
+        fig, axes = _draw(plot)
+        assert np.isfinite(plot.vmin) and np.isfinite(plot.vmax)
+        if hasattr(plot, 'hm'):
+            hm = plot.hm
+            # no unmasked -inf (e.g. smeared by smoothing)
+            assert np.all(np.isfinite(np.ma.getdata(hm)[~np.ma.getmaskarray(hm)]))
+            assert np.all(np.isfinite(plot.get_color_matrix(hm)))
+        plt.close(fig)
+
+
 def test_fancplot_cli(tmpdir):
     out = str(tmpdir.join('triangular.png'))
     env = dict(os.environ, MPLBACKEND='Agg')

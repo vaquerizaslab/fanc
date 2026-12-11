@@ -1,5 +1,4 @@
 import numpy as np
-from bisect import bisect_left
 from collections import defaultdict
 import intervaltree
 from genomic_regions import GenomicRegion
@@ -11,125 +10,154 @@ def vector_enrichment_profile(matrix, vector, mappable=None, per_chromosome=True
                               symmetric_at=None, exclude_chromosomes=(),
                               intra_chromosomal=True, inter_chromosomal=False,
                               collapse_identical_breakpoints=False):
-    if len(exclude_chromosomes) > 0:
-        chromosome_bins = matrix.chromosome_bins
-        exclude_vector = []
-        for chromosome in matrix.chromosomes():
-            if chromosome not in exclude_chromosomes:
-                b = chromosome_bins[chromosome]
-                for v in vector[b[0]:b[1]]:
-                    exclude_vector.append(v)
-                # exclude_vector += vector[b[0]:b[1]]
-    else:
-        exclude_vector = vector
-    exclude_vector = np.array(exclude_vector)
+    """
+    Enrichment profile (saddle) of O/E contacts between regions binned by a vector.
 
-    if symmetric_at is not None:
-        lv = exclude_vector[exclude_vector <= symmetric_at]
-        gv = exclude_vector[exclude_vector > symmetric_at]
-        lv_cutoffs = np.nanpercentile(lv, percentiles)
-        gv_cutoffs = np.nanpercentile(gv, percentiles)
-        bin_cutoffs = np.concatenate((lv_cutoffs, gv_cutoffs))
-    else:
-        bin_cutoffs = np.nanpercentile(exclude_vector, percentiles)
+    Regions are put into categories by the percentiles of the vector
+    values. Each profile entry is the log2 of the mean O/E of all pixels
+    of the full (symmetric) matrix between regions of two categories.
+    Rows and columns go from the highest to the lowest category.
 
-    if collapse_identical_breakpoints:
-        new_bin_cutoffs = []
-        for i in range(1, len(bin_cutoffs)):
-            if not np.isclose(bin_cutoffs[i], bin_cutoffs[i-1]):
-                new_bin_cutoffs.append(bin_cutoffs[i])
-        bin_cutoffs = new_bin_cutoffs
+    Only mappable regions with finite vector values on chromosomes that
+    are not excluded are used, both for the percentiles and for the profile.
+    Regions with values above the highest cutoff (if the percentiles do not
+    end at 100) are not part of any category.
 
-    if isinstance(intra_chromosomal, bool):
-        if intra_chromosomal:
-            intra_chromosomal = 0
-        else:
-            intra_chromosomal = -1
-
-    bins = []
-    for value in vector:
-        bins.append(bisect_left(bin_cutoffs, value))
-
-    s = len(bin_cutoffs)
-    m = np.zeros((s, s))
-    c = np.zeros((s, s))
-
-    bin_size = matrix.bin_size
+    :param matrix: A :class:`~fanc.matrix.RegionMatrixContainer`
+    :param vector: One value per region of the matrix
+    :param mappable: Boolean mappability vector. Default: ``matrix.mappable()``
+    :param per_chromosome: Fetch the O/E matrix per chromosome (pair) instead of
+                           as a whole. Both give the same result; the whole
+                           matrix needs more memory.
+    :param percentiles: Percentiles of the vector values used as category cutoffs
+    :param symmetric_at: Split the values at this value and calculate the
+                         percentiles on each side separately
+    :param exclude_chromosomes: Chromosomes to leave out
+    :param intra_chromosomal: Include intra-chromosomal contacts (bool), or
+                              the minimum distance in base pairs of included
+                              intra-chromosomal contacts (int)
+    :param inter_chromosomal: Include inter-chromosomal contacts
+    :param collapse_identical_breakpoints: Merge identical cutoffs into one
+    :return: profile matrix (log2 mean O/E), cutoffs from high to low
+    """
+    vector = np.array(vector, dtype=float)
     if mappable is None:
         mappable = matrix.mappable()
+    mappable = np.array(mappable, dtype=bool)
+    exclude_chromosomes = set(exclude_chromosomes)
+
+    chromosomes = [c for c in matrix.chromosomes() if c not in exclude_chromosomes]
+    chromosome_bins = matrix.chromosome_bins
+    chromosome_ids = np.full(len(vector), -1, dtype=int)
+    for i, chromosome in enumerate(matrix.chromosomes()):
+        start, end = chromosome_bins[chromosome]
+        chromosome_ids[start:end] = i
+
+    used = np.zeros(len(vector), dtype=bool)
+    for chromosome in chromosomes:
+        start, end = chromosome_bins[chromosome]
+        used[start:end] = True
+    used &= mappable & np.isfinite(vector)
+    values = vector[used]
+    if len(values) == 0:
+        raise ValueError("No mappable region with a finite value to "
+                         "calculate an enrichment profile on.")
+
+    if symmetric_at is not None:
+        lv = values[values <= symmetric_at]
+        gv = values[values > symmetric_at]
+        if len(lv) == 0 or len(gv) == 0:
+            raise ValueError("symmetric_at={} does not split the values into two "
+                             "non-empty groups.".format(symmetric_at))
+        bin_cutoffs = np.concatenate((np.percentile(lv, percentiles),
+                                      np.percentile(gv, percentiles)))
+    else:
+        bin_cutoffs = np.percentile(values, percentiles)
+
+    if collapse_identical_breakpoints:
+        new_bin_cutoffs = [bin_cutoffs[0]]
+        for i in range(1, len(bin_cutoffs)):
+            if not np.isclose(bin_cutoffs[i], bin_cutoffs[i - 1]):
+                new_bin_cutoffs.append(bin_cutoffs[i])
+        bin_cutoffs = np.array(new_bin_cutoffs)
+
+    if isinstance(intra_chromosomal, (bool, np.bool_)):
+        include_intra = bool(intra_chromosomal)
+        min_distance = 0
+    else:
+        include_intra = True
+        min_distance = intra_chromosomal
+
+    s = len(bin_cutoffs)
+    categories = np.full(len(vector), -1, dtype=int)
+    bins = np.searchsorted(bin_cutoffs, vector[used], side='left')
+    categories[used] = np.where(bins < s, s - 1 - bins, -1)
+
+    total = np.zeros(s * s)
+    count = np.zeros(s * s)
+    bin_size = matrix.bin_size
+
+    def _add(oem, mirror):
+        """Add the pixels of an O/E matrix block (and its mirror image)."""
+        row_ix = np.array([r.ix for r in oem.row_regions], dtype=int)
+        col_ix = np.array([r.ix for r in oem.col_regions], dtype=int)
+        row_used = categories[row_ix] >= 0
+        col_used = categories[col_ix] >= 0
+        if not row_used.any() or not col_used.any():
+            return
+        data = np.array(oem.data, dtype=float)[np.ix_(row_used, col_used)]
+        row_ix = row_ix[row_used]
+        col_ix = col_ix[col_used]
+
+        same = chromosome_ids[row_ix][:, None] == chromosome_ids[col_ix][None, :]
+        if include_intra:
+            distance = np.abs(row_ix[:, None] - col_ix[None, :]) * bin_size
+            keep = np.where(same, distance >= min_distance, inter_chromosomal)
+        else:
+            keep = ~same & inter_chromosomal
+
+        row_categories = np.broadcast_to(categories[row_ix][:, None], data.shape)[keep]
+        col_categories = np.broadcast_to(categories[col_ix][None, :], data.shape)[keep]
+        pixel_values = data[keep]
+
+        for a, b in ((row_categories, col_categories), (col_categories, row_categories)):
+            flat = a * s + b
+            total[:] += np.bincount(flat, weights=pixel_values, minlength=s * s)
+            count[:] += np.bincount(flat, minlength=s * s)
+            if not mirror:
+                break
 
     if per_chromosome:
-        chromosomes = matrix.chromosomes()
         for chr1_ix in range(len(chromosomes)):
             chromosome1 = chromosomes[chr1_ix]
-            if chromosome1 in exclude_chromosomes:
-                continue
-
             for chr2_ix in range(chr1_ix, len(chromosomes)):
                 chromosome2 = chromosomes[chr2_ix]
-                if chromosome2 in exclude_chromosomes:
-                    continue
-
                 is_intra_chromosomal = chromosome1 == chromosome2
-
-                if not inter_chromosomal and not is_intra_chromosomal:
+                if is_intra_chromosomal and not include_intra:
+                    continue
+                if not is_intra_chromosomal and not inter_chromosomal:
                     continue
 
                 oem = matrix.matrix((chromosome1, chromosome2),
                                     oe=True, oe_per_chromosome=True)
-                for i, row_region in enumerate(oem.row_regions):
-                    if not mappable[row_region.ix]:
-                        continue
-                    i_bin = s - bins[row_region.ix] - 1
-                    for j, col_region in enumerate(oem.col_regions):
-                        if not mappable[col_region.ix]:
-                            continue
-
-                        if is_intra_chromosomal and abs(j - i) * bin_size < intra_chromosomal:
-                            continue
-
-                        j_bin = s - bins[col_region.ix] - 1
-                        value = oem[i, j]
-
-                        m[i_bin, j_bin] += value
-                        c[i_bin, j_bin] += 1
-                        m[j_bin, i_bin] += value
-                        c[j_bin, i_bin] += 1
+                # an intra-chromosomal block is the full symmetric matrix,
+                # an inter-chromosomal block also stands for its mirror image
+                _add(oem, mirror=not is_intra_chromosomal)
     else:
-        oem = matrix.matrix(oe=True)
-        for i in range(oem.shape[0]):
-            if not mappable[i]:
-                continue
-            i_bin = s - bins[i] - 1
-            for j in range(i, oem.shape[1]):
-                if not mappable[j]:
-                    continue
+        oem = matrix.matrix(oe=True, oe_per_chromosome=True)
+        _add(oem, mirror=False)
 
-                is_intra_chromosomal = oem.row_regions[i].chromosome == oem.col_regions[j].chromosome
+    with np.errstate(divide='ignore', invalid='ignore'):
+        m = (total / count).reshape((s, s))
 
-                if is_intra_chromosomal:
-                    if abs(j - i) * bin_size < intra_chromosomal:
-                        continue
-                elif not inter_chromosomal:
-                    continue
-
-                j_bin = s - bins[j] - 1
-                value = oem[i, j]
-
-                m[i_bin, j_bin] += value
-                c[i_bin, j_bin] += 1
-                m[j_bin, i_bin] += value
-                c[j_bin, i_bin] += 1
-
-    m /= c
-    # m[c == 0] = 0
     rev_cutoffs = bin_cutoffs[::-1]
     for i in range(len(rev_cutoffs) - 1, 0, -1):
         if np.isclose(rev_cutoffs[i - 1], rev_cutoffs[i]):
             m[:, i - 1] = m[:, i]
             m[i - 1, :] = m[i, :]
 
-    return np.log2(m), rev_cutoffs
+    with np.errstate(divide='ignore', invalid='ignore'):
+        return np.log2(m), rev_cutoffs
 
 
 class RegionScoreMatrix(np.ma.MaskedArray):

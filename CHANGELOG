@@ -1,5 +1,46 @@
 Unreleased
 
+- O/E matrices (matrix(oe=True), fancplot -e, fanc dump -e): pixels without contacts now have
+  O/E 0 (observed 0) instead of 1, so the mean O/E at each distance is 1 as the expected value
+  implies. In log O/E matrices they are -inf and masked (shown in the colour for missing data);
+  an explicit default_value is still used. Fixed triangular matrix plots dropping pixel masks
+  and smoothing (smooth_sigma) spreading non-finite values
+- The AB compartment correlation matrix (fanc compartments, ABCompartmentMatrix.from_hic) now
+  correlates each pair of regions only over pixels where both have contacts. Before, missing
+  pixels counted as O/E 1. Compartment calls change slightly, mostly in sparse regions
+- Fixed GC orientation of compartment eigenvectors (fanc compartments -g, eigenvector(genome=...)):
+  unmappable regions (assembly gaps) were counted as A with a GC content of 0, which could
+  orient whole chromosomes the wrong way round. Regions without sequence now have NaN GC
+  content, and GC content is a fraction (0-1) with every BioPython version
+- Compartment eigenvectors are now taken from the symmetric eigendecomposition sorted by
+  eigenvalue (-i 1 is always the largest); np.linalg.eig did not sort eigenvalues
+- Regions without a correlation profile (unmappable regions, excluded chromosomes, too small
+  chromosomes) now get NaN eigenvector values instead of 0 (or 1 for the first region of an
+  excluded chromosome) and are no longer labelled A; AB domains end at such regions.
+  exclude_chromosomes now excludes chromosomes from the eigenvector calculation, and from
+  from_hic and enrichment profiles also in whole-genome mode
+- The AB correlation matrix uses only mappable regions (unmappable columns entered every
+  correlation with an O/E of 1)
+- "chr" prefix differences between matrix and genome now work for GC orientation (orientation
+  was silently skipped) and for --only-gc (KeyError)
+- Enrichment profiles (saddle plots): percentile cutoffs and categories use mappable regions
+  with finite values only (unmappable regions shifted the cutoffs towards 0, NaN values went
+  into the lowest category); every pixel of the full matrix has the same weight in both
+  per-chromosome and whole-genome mode; intra_chromosomal=False is honoured;
+  collapse_identical_breakpoints keeps the first cutoff; values above the highest cutoff
+  are left out instead of being counted in the lowest category. Faster (vectorised)
+- fanc compartments --compartment-strength always uses the 20% percentile map: with -s it
+  read the wrong cells, and BB/AB left out the region with the lowest eigenvector value
+- fanc compartments: -d with -r no longer crashes; -v with -r no longer breaks -m/-e/
+  --compartment-strength; -G now uses GC content also when -v is given; -i is used for the
+  enrichment profile also without -v; using an AB matrix as the first argument with -e, -m or
+  --compartment-strength is a usage error instead of a crash; -s accepts floats
+- ABCompartmentMatrix: the eigenvector cache takes the genome and excluded chromosomes into
+  account, and eigenvector() no longer overwrites the matrix's per_chromosome and
+  oe_per_chromosome settings (the oe_per_chromosome argument of eigenvector() is ignored);
+  eigenvector scores are stored as Float64 in new files; enrichment_profile(only_gc=True)
+  closes the genome it opens; domains(sub_region=...) works
+- Faster ABCompartmentMatrix.from_hic
 - Fixed aggregate matrices (fanc aggregate, AggregateMatrix) in log O/E mode, the default:
   masked pixels (unmappable bins and pixels without contacts) added a value of 1 to the
   aggregate sum without being counted, which biased aggregate plots of sparse matrices

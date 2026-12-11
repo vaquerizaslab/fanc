@@ -596,10 +596,44 @@ class TestMatrix:
         np.testing.assert_allclose(m, [[dense()[i, j] / ex[abs(i - j)] for j in range(5, 8)] for i in range(5, 8)])
 
     def test_log_oe_zero(self):
+        # Regression COMP-13: a pixel without contacts has log O/E -inf (masked),
+        # not log2(1) = 0
         hic = make_matrix(w=lambda i, j: 0. if (i, j) == (0, 1) else weight(i, j))
         try:
-            value = hic.matrix(('chr1', 'chr1'), oe=True, log=True, norm=False)[0, 1]
-            assert value != 1.0
+            m = hic.matrix(('chr1', 'chr1'), oe=True, log=True, norm=False)
+            assert m.mask[0, 1] and m.mask[1, 0]
+            assert np.isneginf(m.data[0, 1])
+            assert not m.mask[0, 2] and np.isfinite(m[0, 2])
+            m = hic.matrix(('chr1', 'chr1'), oe=True, log=True, norm=False, mask=False)
+            assert np.isneginf(np.asarray(m)[0, 1]) and not np.ma.is_masked(m[0, 1])
+        finally:
+            hic.close()
+
+    def test_oe_zero(self):
+        # Regression COMP-13: a pixel without contacts has O/E 0 (observed 0),
+        # so the mean O/E at each distance is 1
+        hic = make_matrix(w=lambda i, j: 0. if (i, j) == (0, 1) else weight(i, j))
+        try:
+            m = hic.matrix(('chr1', 'chr1'), oe=True, norm=False)
+            assert m[0, 1] == 0 and m[1, 0] == 0
+            data = np.asarray(m)
+            for d in range(5):
+                assert np.isclose(np.mean(np.diagonal(data, d)), 1.0)
+        finally:
+            hic.close()
+
+    def test_oe_explicit_default_value(self):
+        # pixel (0, 1) has no edge at all
+        hic = Hic()
+        hic.add_regions(make_regions())
+        hic.add_edges([Edge(i, j, weight=weight(i, j)) for i, j in all_pairs() if (i, j) != (0, 1)])
+        try:
+            assert hic.matrix(('chr1', 'chr1'), oe=True, norm=False)[0, 1] == 0
+            assert hic.matrix(('chr1', 'chr1'), oe=True, log=True, norm=False).mask[0, 1]
+            m = hic.matrix(('chr1', 'chr1'), oe=True, norm=False, default_value=1.0)
+            assert m[0, 1] == 1.0
+            m = hic.matrix(('chr1', 'chr1'), oe=True, log=True, norm=False, default_value=1.0)
+            assert m[0, 1] == 0.0 and not np.ma.is_masked(m[0, 1])
         finally:
             hic.close()
 

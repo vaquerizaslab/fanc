@@ -1051,7 +1051,10 @@ class RegionMatrixContainer(RegionPairsContainer, RegionBasedWithBins):
         :param log_base: Base of the log transformation. Default: 2; only used when
                          log=True
         :param default_value: (optional) set the default value of matrix entries
-                              that have no associated edge/contact
+                              that have no associated edge/contact. Pixels without
+                              contacts have an observed count of 0, so their O/E
+                              (``oe=True``) is 0 by default. In log O/E matrices they
+                              are -inf and masked (unless ``mask=False``).
         :param mask: If False, do not mask unmappable regions
         :param args: Positional arguments passed to
                      :func:`~fanc.matrix.RegionMatrixContainer.regions_and_matrix_entries`
@@ -1059,12 +1062,12 @@ class RegionMatrixContainer(RegionPairsContainer, RegionBasedWithBins):
                        :func:`~fanc.matrix.RegionMatrixContainer.regions_and_matrix_entries`
         :return: :class:`~fanc.matrix.RegionMatrix`
         """
+        oe = kwargs.get('oe', False)
+        # observed zero in O/E: log O/E is -inf (masked), not the log of a default
+        mask_log_zero = log and oe and default_value is None
 
         if default_value is None:
-            default_value = self._default_value
-
-        if kwargs.get('oe', False):
-            default_value = 1.0
+            default_value = 0.0 if oe else self._default_value
 
         kwargs['lazy'] = True
         row_regions, col_regions, matrix_entries = self.regions_and_matrix_entries(key,
@@ -1076,15 +1079,23 @@ class RegionMatrixContainer(RegionPairsContainer, RegionBasedWithBins):
         for i, j, weight in matrix_entries:
             m[i, j] = weight
 
+        log_zero = None
         if log:
             with np.errstate(divide='ignore', invalid='ignore'):
                 m = np.log(m) / np.log(log_base)
-                # zero or missing entries get the log of the default value
-                # (0 for the O/E default of 1), or the default itself if that has no log
-                log_default = np.log(default_value) / np.log(log_base) if default_value > 0 else default_value
-            m[~np.isfinite(m)] = log_default
+            if mask_log_zero:
+                log_zero = np.isneginf(m)
+            else:
+                # zero or missing entries get the log of the default value,
+                # or the default itself if that has no log
+                with np.errstate(divide='ignore', invalid='ignore'):
+                    log_default = np.log(default_value) / np.log(log_base) \
+                        if default_value > 0 else default_value
+                m[~np.isfinite(m)] = log_default
 
         m = RegionMatrix(m, row_regions=row_regions, col_regions=col_regions, mask=mask)
+        if mask and log_zero is not None and log_zero.any():
+            m.mask = np.ma.getmaskarray(m) | log_zero
 
         if isinstance(key, tuple) and len(key) == 2:
             row_int, col_int = (_is_index(k) for k in key)

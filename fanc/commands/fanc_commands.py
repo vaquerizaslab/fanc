@@ -3993,8 +3993,8 @@ def compartments_parser():
         default=(20.0, 40.0, 60.0, 80.0, 100.0),
         help='Percentiles to use for calculation of the ' 
              'enrichment profile. By default uses '
-             '20, 40, 60, 80, 100. The 0 percentile is '
-             'included by default.'
+             '20, 40, 60, 80, 100. Each percentile is the '
+             'upper cutoff of one category.'
     )
 
     parser.add_argument(
@@ -4006,7 +4006,7 @@ def compartments_parser():
 
     parser.add_argument(
         '-s', '--enrichment-symmetric-at', dest='symmetric_at',
-        type=int,
+        type=float,
         help='Make enrichment profile plot symmetric around this value '
              '(e.g. use 0 to ensure that 0 is in the center of the plot).'
     )
@@ -4047,7 +4047,10 @@ def compartments_parser():
         '--compartment-strength', dest='compartment_strength_file',
         help='File for saving the compartment strength as defined by '
              'Flyamer, Gassler, and Imakaev et. al (2017) '
-             '(https://pubmed.ncbi.nlm.nih.gov/28355183).'
+             '(https://pubmed.ncbi.nlm.nih.gov/28355183): '
+             'log(AA * BB / AB^2), where AA, BB and AB are the mean O/E '
+             'between the top (A) and bottom (B) 20%% of eigenvector '
+             'values. Independent of -p and -s.'
     )
 
     parser.add_argument(
@@ -4123,12 +4126,15 @@ def compartments(argv, **kwargs):
             else:
                 parser.error("Output file {} already exists. Use -f to override!".format(eigenvector_file))
 
-    if matrix_file is not None or enrichment_file is not None:
+    if matrix_file is not None or enrichment_file is not None or compartment_strength_file is not None:
         if output_file is None:
-            parser.error("Need Input matrix for AB compartment profile!")
+            parser.error("The enrichment profile and compartment strength need the Hi-C matrix: "
+                         "pass the Hi-C matrix as first and the AB compartment matrix "
+                         "as second argument!")
 
     import fanc
     import warnings
+    import numpy as np
     from fanc.tools.files import write_bed
     from fanc.matrix import RegionMatrixContainer
     from fanc.architecture.compartments import ABCompartmentMatrix
@@ -4164,44 +4170,62 @@ def compartments(argv, **kwargs):
             matrix.close()
             matrix = None
             ab_matrix = fanc.load(input_file, mode='a', tmpdir=tmp)
+            if matrix_file is not None or enrichment_file is not None or \
+                    compartment_strength_file is not None:
+                parser.error("The enrichment profile and compartment strength need the Hi-C "
+                             "matrix: pass the Hi-C matrix as first and the AB compartment "
+                             "matrix as second argument!")
 
-        # calculate eigenvector
+        # calculate eigenvector (genome-wide; -r only restricts the output)
         ev = None
         if eigenvector_file is not None:
             if os.path.exists(eigenvector_file) and not force:
                 ev_regions = fanc.load(eigenvector_file)
                 ev = [r.score for r in ev_regions.regions]
+                if len(ev) != len(ab_matrix.regions):
+                    logger.warning("Existing eigenvector file {} does not cover all regions of "
+                                   "the matrix (written with -r?). Using the eigenvector of the AB "
+                                   "compartment matrix instead.".format(eigenvector_file))
+                    ev = None
             else:
-                ev = ab_matrix.eigenvector(sub_region=region_subset, genome=genome_file,
+                ev = ab_matrix.eigenvector(genome=genome_file,
                                            eigenvector=ev_index, force=recalculate,
                                            exclude_chromosomes=exclude)
                 regions = []
-                for i, region in enumerate(ab_matrix.regions(region_subset)):
+                for region in ab_matrix.regions(region_subset):
                     r = region.copy()
-                    r.score = ev[i]
-                    r.name = 'A' if ev[i] >= 0 else 'B'
+                    r.score = ev[region.ix]
+                    r.name = 'A' if ev[region.ix] >= 0 else 'B' if np.isfinite(ev[region.ix]) else '.'
                     regions.append(r)
                 write_bed(eigenvector_file, regions)
 
         # Calculate domains
         if domains_file is not None:
             domains = ab_matrix.domains(sub_region=region_subset, genome=genome_file,
-                                        eigenvector=ev_index, force=recalculate)
+                                        eigenvector=ev_index, force=recalculate,
+                                        exclude_chromosomes=exclude)
             write_bed(domains_file, domains)
 
+        # vector for the enrichment profile / compartment strength
+        profile_ev = None
+        if not only_gc and (compartment_strength_file is not None or
+                            matrix_file is not None or enrichment_file is not None):
+            profile_ev = ev if ev is not None else \
+                ab_matrix.eigenvector(genome=genome_file, eigenvector=ev_index,
+                                      exclude_chromosomes=exclude)
+
         if compartment_strength_file is not None:
-            import numpy as np
+            # top and bottom 20% of EV values, independent of -p and -s
             m, cutoffs = ab_matrix.enrichment_profile(matrix,
-                                                      percentiles=[0, 20, 40, 60, 80, 100],
+                                                      percentiles=[20, 40, 60, 80, 100],
                                                       per_chromosome=not whole_genome,
                                                       only_gc=only_gc,
-                                                      symmetric_at=symmetric_at,
                                                       exclude_chromosomes=exclude,
-                                                      eigenvector=ev,
+                                                      eigenvector=profile_ev,
                                                       genome=genome_file)
             aa = 2**m[0, 0]
-            bb = 2**m[4, 4]
-            ab = 2**m[0, 4]
+            bb = 2**m[-1, -1]
+            ab = 2**m[0, -1]
             s = np.log((aa * bb) / ab ** 2)
             with open(compartment_strength_file, 'w') as o:
                 o.write("AB-strength\t{}\n".format(s))
@@ -4217,11 +4241,10 @@ def compartments(argv, **kwargs):
                                                       only_gc=only_gc,
                                                       symmetric_at=symmetric_at,
                                                       exclude_chromosomes=exclude,
-                                                      eigenvector=ev,
+                                                      eigenvector=profile_ev,
                                                       genome=genome_file)
 
             if matrix_file is not None:
-                import numpy as np
                 np.savetxt(matrix_file, m)
 
             if enrichment_file is not None:

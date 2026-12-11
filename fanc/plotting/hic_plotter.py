@@ -143,7 +143,10 @@ class BufferedMatrix(object):
             self._BUFFERING_STRATEGIES[self.buffering_strategy](self, *regions)
         m = self.buffered_matrix[tuple(regions)]
         if self.smooth_sigma is not None:
-            mf = gaussian_filter(m, self.smooth_sigma)
+            # non-finite values (log O/E of pixels without contacts) would spread
+            data = np.array(np.ma.getdata(m), dtype=float)
+            data[~np.isfinite(data)] = 0
+            mf = gaussian_filter(data, self.smooth_sigma)
             m = fanc.matrix.RegionMatrix(mf, row_regions=m.row_regions, col_regions=m.col_regions)
         return m
 
@@ -532,8 +535,10 @@ class TriangularMatrixPlot(BasePlotterHic, BasePlotter1D):
 
     def _mesh_data(self, region):
         hm = self.hic_buffer.get_matrix(region, region)
-        hm_copy = fanc.matrix.RegionMatrix(np.copy(hm), col_regions=hm.col_regions,
+        hm_copy = fanc.matrix.RegionMatrix(np.copy(np.ma.getdata(hm)), col_regions=hm.col_regions,
                                            row_regions=hm.row_regions)
+        # keep pixel masks (e.g. log O/E of pixels without contacts)
+        hm_copy.mask = np.ma.getmaskarray(hm_copy) | np.ma.getmaskarray(hm)
         # update coordinates
         bin_coords = np.r_[[x.start for x in hm_copy.row_regions], hm_copy.row_regions[-1].end]
         # Make sure the matrix is not protruding over the end of the requested plotting region
