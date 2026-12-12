@@ -25,6 +25,15 @@ Unreleased
   method, like the worker pools, and local loop calling (fanc loops) runs its jobs in a spawn
   pool instead of gridmap's fork pool: forking a process that has loaded hictkpy can deadlock.
   hictkpy is only imported when a file looks like a Cooler or Juicer file
+- fanc cis-trans -n (cis_trans_ratio(normalise=True)) no longer crashes: the factor is the
+  number of possible cis region pairs over possible trans pairs, so a uniform matrix has a
+  ratio of 0.5 (it returned one value per distance before). A genome with one chromosome
+  gives ratio 1.0 and factor NaN, a matrix without contacts ratio NaN. cis_trans_ratio reads
+  native FAN-C edge tables column-wise (much faster on large matrices)
+- RegionScoreMatrix (RegionScoreParameterTable.score_matrix): region keys work on slices,
+  copies and results of element-wise operations, and can be used to set values
+  (m['chr1:1-5mb'] = x); row regions and columns are kept for integer-list and boolean keys;
+  the mask of a masked input is kept; the matrix can be pickled
 - Matrix comparisons (fanc compare, FoldChangeMatrix/DifferenceMatrix.from_matrices) and
   fanc pca / hic_pca: scaling to sequencing depth was inverted (the second matrix was scaled
   away from the first one's depth, e.g. fold-changes off by the squared depth ratio), and used

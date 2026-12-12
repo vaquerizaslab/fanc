@@ -5146,7 +5146,7 @@ def write_config(argv, **kwargs):
 
 def cis_trans_parser():
     parser = argparse.ArgumentParser(
-        prog="fanc cis_trans",
+        prog="fanc cis-trans",
         description='Calculate cis/trans ratio of this Hi-C object.'
     )
 

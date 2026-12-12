@@ -4,6 +4,8 @@ import intervaltree
 from genomic_regions import GenomicRegion
 from future.utils import string_types
 
+from ..matrix import _select_regions
+
 
 def vector_enrichment_profile(matrix, vector, mappable=None, per_chromosome=True,
                               percentiles=(20.0, 40.0, 60.0, 80.0, 100.0),
@@ -161,15 +163,38 @@ def vector_enrichment_profile(matrix, vector, mappable=None, per_chromosome=True
 
 
 class RegionScoreMatrix(np.ma.MaskedArray):
+    """
+    Masked matrix of scores with one row per genomic region and one column
+    per parameter (e.g. insulation window sizes), as returned by
+    :func:`~fanc.architecture.domains.RegionScoreParameterTable.score_matrix`.
+
+    Rows can be selected (and set) by region, e.g. ``m['chr1:1-5mb']`` or
+    ``m['chr1', 0]``, in addition to the usual numpy indexing. Row regions
+    and column names carry over to slices, copies and the results of
+    element-wise operations.
+
+    .. attribute:: row_regions
+
+        A list of regions matching the first matrix dimension
+
+    .. attribute:: columns
+
+        A list of column names (parameters) matching the second dimension
+    """
     def __new__(cls, input_matrix, row_regions=None, columns=None,
-                mask=None, *args, **kwargs):
-        obj = np.asarray(input_matrix).view(cls, *args, **kwargs)
-        obj._row_region_trees = None
-        obj.row_regions = None
-        obj.columns = columns
+                mask=None, dtype=None, **kwargs):
+        # keep the mask of a masked input (and combine it with mask)
+        obj = np.ma.MaskedArray.__new__(cls, input_matrix, dtype=dtype,
+                                        mask=np.ma.nomask if mask is None else mask,
+                                        keep_mask=True, **kwargs)
         obj.set_row_regions(row_regions)
-        obj.mask = mask
+        obj.set_columns(columns)
         return obj
+
+    def __reduce__(self):
+        return (_rebuild_region_score_matrix,
+                (np.asarray(self.data), np.ma.getmaskarray(self).copy(),
+                 self.row_regions, self.columns))
 
     def _interval_tree_regions(self, regions):
         intervals = defaultdict(list)
@@ -183,113 +208,173 @@ class RegionScoreMatrix(np.ma.MaskedArray):
         return interval_trees
 
     def set_row_regions(self, regions):
-        self.row_regions = regions
-        if regions is not None:
-            self._row_region_trees = self._interval_tree_regions(regions)
-        else:
-            self._row_region_trees = None
+        self.row_regions = None if regions is None else list(regions)
+        self._row_trees = None  # built on first use
+
+    def set_columns(self, columns):
+        self.columns = None if columns is None else list(columns)
+
+    @property
+    def _row_region_trees(self):
+        """Interval trees of the row regions, built on demand."""
+        if self.row_regions is None:
+            return None
+        if getattr(self, '_row_trees', None) is None:
+            self._row_trees = self._interval_tree_regions(self.row_regions)
+        return self._row_trees
+
+    def _metadata_from(self, obj):
+        """
+        Row regions and columns of obj, if it has the shape of this matrix
+        (indexing keeps them consistent with the shape, so arrays of the same
+        shape, such as copies and results of element-wise operations, share them).
+        """
+        if self.ndim == 0 or self.shape != getattr(obj, 'shape', None):
+            return None, None
+        return getattr(obj, 'row_regions', None), getattr(obj, 'columns', None)
+
+    def _set_metadata_from(self, obj):
+        row_regions, columns = self._metadata_from(obj)
+        self.row_regions = row_regions
+        self.columns = columns
+        # share the trees of identical regions
+        self._row_trees = getattr(obj, '_row_trees', None) if row_regions is not None else None
 
     def __array_finalize__(self, obj):
-        if isinstance(self, np.ma.core.MaskedArray):
-            np.ma.MaskedArray.__array_finalize__(self, obj)
+        np.ma.MaskedArray.__array_finalize__(self, obj)
+        # regions and columns only carry over to arrays of the same shape
+        # (copies, views, element-wise operations); indexing sets them itself
+        if getattr(self, 'row_regions', None) is None and getattr(self, 'columns', None) is None:
+            self._set_metadata_from(obj)
 
-        if obj is None:
-            return
+    def _update_from(self, obj):
+        np.ma.MaskedArray._update_from(self, obj)
+        if getattr(self, 'row_regions', None) is None and getattr(self, 'columns', None) is None:
+            self._set_metadata_from(obj)
 
-        self.set_row_regions(getattr(obj, 'row_regions', None))
-        self.columns = getattr(obj, 'columns', None)
-
-    def __setitem__(self, key, item):
-        self._setitem = True
-        try:
-            if isinstance(self, np.ma.core.MaskedArray):
-                np.ma.MaskedArray.__setitem__(self, key, item)
-            else:
-                np.ndarray.__setitem__(self, key, item)
-        finally:
-            self._setitem = False
-
-    def __getitem__(self, index):
-        self._getitem = True
-
-        try:
-            all_cols = slice(0, len(self.columns), 1)
-        except (AttributeError, TypeError):
-            try:
-                all_cols = slice(0, self.shape[1], 1)
-            except IndexError:
-                all_cols = None
-
-        # convert string types into region indexes
-        if isinstance(index, tuple):
-            if len(index) == 2:
-                row_key = self._convert_key(
-                    index[0],
-                    self._row_region_trees if hasattr(self, '_row_region_trees') else None
-                )
-                col_key = index[1]
-                index = (row_key, col_key)
-            elif len(index) == 1:
-                row_key = self._convert_key(index[0],
-                                            self._row_region_trees
-                                            if hasattr(self, '_row_region_trees') else None)
-
-                col_key = all_cols
-                index = (row_key, )
-            else:
-                col_key = all_cols
-                row_key = index
-                index = row_key
-        else:
-            row_key = self._convert_key(index,
-                                        self._row_region_trees
-                                        if hasattr(self, '_row_region_trees') else None)
-
-            col_key = all_cols
-            index = row_key
-
-        try:
-            if isinstance(self, np.ma.core.MaskedArray):
-                out = np.ma.MaskedArray.__getitem__(self, index)
-            else:
-                out = np.ndarray.__getitem__(self, index)
-        finally:
-            self._getitem = False
-
-        if not isinstance(out, np.ndarray):
-            return out
-
-        # get regions
-        try:
-            row_regions = self.row_regions[row_key]
-        except TypeError:
-            row_regions = None
-
-        try:
-            columns = self.columns[col_key]
-        except TypeError:
-            columns = None
-
-        if isinstance(row_regions, GenomicRegion):
-            out.row_regions = [row_regions]
-        else:
-            out.row_regions = row_regions
-
-        if not isinstance(columns, list):
-            out.columns = [columns]
-        else:
-            out.columns = columns
-
+    def transpose(self, *axes):
+        out = np.ma.MaskedArray.transpose(self, *axes)
+        if isinstance(out, RegionScoreMatrix) and self.ndim == 2:
+            # rows are no longer regions
+            out.set_row_regions(None)
+            out.set_columns(None)
         return out
 
-    def __getslice__(self, start, stop):
-        return self.__getitem__(slice(start, stop))
+    @property
+    def T(self):
+        return self.transpose()
 
-    def _convert_key(self, key, region_trees):
+    def _convert_index(self, index):
+        """
+        Convert region keys in index to row slices.
+
+        :return: row key, column key (None if the index does not
+                 select rows and columns), converted index
+        """
+        if not isinstance(index, tuple):
+            row_key = self._convert_key(index)
+            return row_key, slice(None), row_key
+        if len(index) == 1:
+            row_key = self._convert_key(index[0])
+            return row_key, slice(None), (row_key,)
+        if len(index) == 2:
+            row_key = self._convert_key(index[0])
+            if row_key is Ellipsis:
+                row_key = slice(None)
+            return row_key, index[1], (row_key, index[1])
+        return None, None, index
+
+    def _vector_axis(self):
+        """
+        For a 1D matrix (a single row or column): 0 if its entries correspond
+        to the row regions, 1 if to the columns, None if unknown.
+        """
+        rows, columns = self.row_regions, self.columns
+        if columns is not None and len(columns) == self.shape[0] and (rows is None or len(rows) == 1):
+            return 1
+        if rows is not None and len(rows) == self.shape[0]:
+            return 0
+        return None
+
+    def _convert_vector_key(self, index):
+        key = index[0] if isinstance(index, tuple) and len(index) == 1 else index
+        if self._vector_axis() == 0:
+            return self._convert_key(key)
+        if isinstance(key, string_types + (GenomicRegion,)):
+            raise ValueError("Cannot select region {}: the entries of this "
+                             "vector are not regions".format(key))
+        return key
+
+    def _getitem_vector(self, index):
+        axis = self._vector_axis()
+        key = self._convert_vector_key(index)
+        out = np.ma.MaskedArray.__getitem__(self, key)
+        if not isinstance(out, RegionScoreMatrix):
+            return out
+
+        rows, columns = self.row_regions, self.columns
+        if axis is None or isinstance(key, tuple) or out.ndim != 1:
+            rows, columns = None, None
+        elif axis == 0:
+            rows = _fit(_select_regions(rows, key), out.shape[0])
+        else:
+            columns = _fit(_select_regions(columns, key), out.shape[0])
+        out.set_row_regions(rows)
+        out.set_columns(columns)
+        return out
+
+    def __getitem__(self, index):
+        if self.ndim == 1:
+            return self._getitem_vector(index)
+
+        row_key, col_key, index = self._convert_index(index)
+        out = np.ma.MaskedArray.__getitem__(self, index)
+        if not isinstance(out, RegionScoreMatrix):
+            return out
+
+        row_regions = _select_regions(self.row_regions, row_key) if row_key is not None else None
+        columns = _select_regions(self.columns, col_key) if col_key is not None else None
+        if row_regions is not None and not isinstance(row_regions, list):
+            row_regions = [row_regions]  # integer row key
+        if columns is not None and not isinstance(columns, list):
+            columns = [columns]  # integer column key
+
+        # only keep regions and columns that match the result
+        if out.ndim == 2:
+            row_regions = _fit(row_regions, out.shape[0])
+            columns = _fit(columns, out.shape[1])
+        elif out.ndim == 1 and _is_integer(row_key):
+            # a single row: row regions [region], columns along the result
+            row_regions = _fit(row_regions, 1)
+            columns = _fit(columns, out.shape[0])
+        elif out.ndim == 1 and _is_integer(col_key):
+            # a single column: row regions along the result, columns [column]
+            row_regions = _fit(row_regions, out.shape[0])
+            columns = _fit(columns, 1)
+        else:
+            row_regions, columns = None, None
+
+        out.set_row_regions(row_regions)
+        out.set_columns(columns)
+        return out
+
+    def __setitem__(self, index, value):
+        if self.ndim == 1:
+            index = self._convert_vector_key(index)
+        else:
+            _, _, index = self._convert_index(index)
+        np.ma.MaskedArray.__setitem__(self, index, value)
+
+    def _convert_key(self, key):
         if isinstance(key, string_types):
             key = GenomicRegion.from_string(key)
 
         if isinstance(key, GenomicRegion):
+            region_trees = self._row_region_trees
+            if region_trees is None:
+                raise ValueError("Cannot select region {}: this matrix has "
+                                 "no row regions".format(key))
+
             start = None
             stop = None
             try:
@@ -308,3 +393,17 @@ class RegionScoreMatrix(np.ma.MaskedArray):
 
             return slice(start, stop, 1)
         return key
+
+
+def _fit(sequence, length):
+    """sequence if it has the given length, otherwise None."""
+    return sequence if sequence is not None and len(sequence) == length else None
+
+
+def _is_integer(key):
+    return isinstance(key, (int, np.integer)) and not isinstance(key, (bool, np.bool_))
+
+
+def _rebuild_region_score_matrix(data, mask, row_regions, columns):
+    """Unpickle a :class:`~RegionScoreMatrix`."""
+    return RegionScoreMatrix(data, row_regions=row_regions, columns=columns, mask=mask)
