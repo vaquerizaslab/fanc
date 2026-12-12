@@ -654,11 +654,13 @@ class HicPeakPlot(BaseOverlayPlotter):
         }
         base_plot_class = base_plot.__class__.__name__
         plot_func = plot_dispatch[base_plot_class]
+        # with distances_in_bp, peak radii are in base pairs; peaks without
+        # a radius (single pixels) are drawn with a radius of 3 bins
         peaks_gen = self.peaks.edge_subset((region, region), distances_in_bp=True)
         for p in peaks_gen:
             plot_func((p.source_node.start + p.source_node.end)/2,
                       (p.sink_node.start + p.sink_node.end)/2,
-                      self.radius if self.radius is not None else getattr(p, "radius", self.peaks.bin_size*3)*self.peaks.bin_size)
+                      self.radius if self.radius is not None else getattr(p, "radius", self.peaks.bin_size*3))
 
 
 class EdgeFilterBuffer(object):
@@ -956,9 +958,9 @@ class PeakParameterPlot(object):
                                               enrichment_v_cutoff=self.oe_init['v'],
                                               enrichment_ll_cutoff=self.oe_init['l'])
         self.fdr_filter = FdrPeakFilter(fdr_d_cutoff=self.fdr_init['d'],
-                                        fdr_ll_cutoff=self.fdr_init['h'],
-                                        fdr_h_cutoff=self.fdr_init['v'],
-                                        fdr_v_cutoff=self.fdr_init['l'])
+                                        fdr_h_cutoff=self.fdr_init['h'],
+                                        fdr_v_cutoff=self.fdr_init['v'],
+                                        fdr_ll_cutoff=self.fdr_init['l'])
         self.mappability_filter = MappabilityPeakFilter(mappability_d_cutoff=self.mappability_init['d'],
                                                         mappability_h_cutoff=self.mappability_init['h'],
                                                         mappability_v_cutoff=self.mappability_init['v'],

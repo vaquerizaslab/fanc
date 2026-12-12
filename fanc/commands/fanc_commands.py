@@ -2714,7 +2714,10 @@ def loops_parser():
         '-w', '--neighborhood-width', dest='width',
         type=int,
         help='Width of the investigated area surrounding '
-             'pixels. If not set, will be estimated at p+3'
+             'pixels. If not set, will be estimated from the '
+             'bin size as round(25kb / bin size) + 2 '
+             '(3 at bin sizes of 25kb and above). '
+             'Must be larger than the peak size.'
     )
 
     parser.add_argument(
@@ -2731,9 +2734,21 @@ def loops_parser():
         '-d', '--min-distance', dest='min_dist',
         type=int,
         help='Minimum distance in bins for two loci '
-             'to be considered as loops. Default: peak size. '
+             'to be considered as loops. Pixels closer than '
+             'twice the peak size to the diagonal are never '
+             'tested, so smaller values have no effect. '
              'Set this value higher to exclude loops '
              'close to the diagonal.'
+    )
+
+    parser.add_argument(
+        '--max-distance', dest='max_dist',
+        type=int,
+        help='Maximum distance in bins for two loci '
+             'to be tested as loops. Default: no limit. '
+             'Limiting the distance (e.g. to 2-5Mb) '
+             'greatly reduces the run time on large '
+             'chromosomes.'
     )
 
     parser.add_argument(
@@ -2910,9 +2925,9 @@ def loops_parser():
         '--fdr-sum', dest='fdr_sum',
         type=float,
         help='FDR sum filter for merged peaks. '
-             'Merged peaks where the sum of donut FDR values of '
-             'all constituent pixels is larger than the specified '
-             'cutoff are filtered.'
+             'Merged peaks where the sum of the four neighbourhood '
+             'FDR values of the strongest pixel is larger than the '
+             'specified cutoff are filtered.'
     )
 
     parser.add_argument(
@@ -2954,6 +2969,7 @@ def loops(argv, **kwargs):
     width = args.width
     threads = args.threads
     min_dist = args.min_dist
+    max_dist = args.max_dist
 
     mappability_cutoff_global = args.mappability_global_cutoff
     mappability_cutoff_donut = args.mappability_donut_cutoff
@@ -3024,7 +3040,8 @@ def loops(argv, **kwargs):
         if is_matrix and not is_rh_peaks and not is_merged_peaks:
             pk = fanc.peaks.RaoPeakCaller(p=peak_size, w_init=width, min_locus_dist=peak_size,
                                           n_processes=threads, slice_size=batch_size,
-                                          cluster=sge, min_mappable_fraction=0.0)
+                                          cluster=sge, min_mappable_fraction=0.0,
+                                          max_locus_dist=max_dist)
             if chromosomes is not None:
                 chromosome_pairs = [(chromosome, chromosome) for chromosome in chromosomes]
             else:

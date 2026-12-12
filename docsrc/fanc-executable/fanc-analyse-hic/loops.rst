@@ -61,10 +61,19 @@ to be lower. If this is chosen too big, the neighborhood will no longer be local
 have reason to believe your loops size differes from the default, you can set it explicitly
 with ``-p``.
 
-Similarly, the width of the neighborhood is determined as ``p + 3`` by default. If you want
-to in- or decrease the neighborhood width, use the ``-w`` parameter. You should know,
-however, that this is just a starting value, and the neighbborhood width might be increased
-on demand internally.
+Similarly, the width of the neighborhood corresponds to ~25kb plus two bins by default
+(e.g. 7 bins at 5kb, 5 bins at 10kb, 3 bins at 25kb and above). If you want to in- or
+decrease the neighborhood width, use the ``-w`` parameter. It must be larger than ``-p``.
+You should know, however, that this is just a starting value: the neighborhood width is
+increased on demand (up to 20 bins) until the lower-left neighborhood contains at least
+16 valid pairs, as in the original HICCUPS algorithm.
+
+Pixels whose two loci are closer than twice the peak size (``2p`` bins) are not
+annotated. By default, all other pixels of each chromosome are annotated. As loops are
+generally much shorter than chromosomes, you can save a lot of time on large genomes by
+limiting the distance between the two loci of annotated pixels with ``--max-distance <b>``,
+where *b* is expressed in number of bins (e.g. ``--max-distance 500`` for 5Mb at 10kb
+resolution).
 
 Finally, you can control the size of the submatrices sent to each thread using the
 ``--batch-size`` parameter. The default, 200, should suit most purposes, but if your
@@ -101,7 +110,8 @@ and ``--mappability-lower-left`` options.
 It is generally a good idea to filter on the minimum distance between regions to
 consider forming a loop, as a lot of false positive loops will be close to the diagonal.
 You can use the ``-d <b>`` parameter to set a threshold on the minimum distance, where
-*b* is expressed in number of bins.
+*b* is expressed in number of bins. Values up to twice the peak size have no effect, as
+these pixels are not annotated in the first place.
 
 In addition, we highly recommend applying a filter on the minimum number of valid pairs
 in a pixel (``-o``), so that false-positive loops due to noise are avoided.
