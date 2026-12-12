@@ -13,7 +13,7 @@ def sample_hic(file_name=None, tmpdir=None):
     for i in range(1, 3000, 1000):
         nodes.append(GenomicRegion(chromosome="chr2", start=i, end=i+1000-1))
     for i in range(1, 2000, 500):
-        nodes.append(GenomicRegion(chromosome="chr3", start=i, end=i+1000-1))
+        nodes.append(GenomicRegion(chromosome="chr3", start=i, end=i+500-1))
     hic.add_regions(nodes)
 
     # add some edges with increasing weight for testing
@@ -39,10 +39,10 @@ def sample_hic_big(file_name=None, tmpdir=None):
     for i in range(1, 30000, 1000):
         nodes.append(GenomicRegion(chromosome="chr2", start=i, end=i + 1000 - 1))
     for i in range(1, 20000, 500):
-        nodes.append(GenomicRegion(chromosome="chr3", start=i, end=i + 1000 - 1))
+        nodes.append(GenomicRegion(chromosome="chr3", start=i, end=i + 500 - 1))
     hic.add_regions(nodes)
 
-    # add some edges with increasing weight for testing
+    # add some edges, weight decreasing with distance from the diagonal
     edges = []
     for i in range(0, len(nodes)):
         for j in range(i, len(nodes)):
@@ -64,7 +64,7 @@ def sample_fa_hic(file_name=None, zero_indices=set(), tmpdir=None):
     for i in range(1, 30000, 1000):
         nodes.append(GenomicRegion(chromosome="chr2", start=i, end=i + 1000 - 1))
     for i in range(1, 20000, 500):
-        nodes.append(GenomicRegion(chromosome="chr3", start=i, end=i + 1000 - 1))
+        nodes.append(GenomicRegion(chromosome="chr3", start=i, end=i + 500 - 1))
     hic.add_regions(nodes)
 
     # add some edges with increasing weight for testing
@@ -91,10 +91,10 @@ def sample_homogenous_hic(file_name=None, fill_value=1.0, zero_indices=set(), tm
     for i in range(1, 30000, 1000):
         nodes.append(GenomicRegion(chromosome="chr2", start=i, end=i + 1000 - 1))
     for i in range(1, 20000, 500):
-        nodes.append(GenomicRegion(chromosome="chr3", start=i, end=i + 1000 - 1))
+        nodes.append(GenomicRegion(chromosome="chr3", start=i, end=i + 500 - 1))
     hic.add_regions(nodes)
 
-    # add some edges with increasing weight for testing
+    # add edges with the same weight
     edges = []
     for i in range(0, len(nodes)):
         for j in range(i, len(nodes)):

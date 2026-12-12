@@ -1282,7 +1282,8 @@ def auto(argv, **kwargs):
 
             for bin_size in bin_sizes:
                 bin_size = str_to_int(str(bin_size))
-                bin_size_str = human_format(bin_size, 0).lower() + 'b'
+                # exact label (1.5kb, 2.5mb): must not round or collide
+                bin_size_str = human_format(bin_size, precision=9, lowercase=True) + 'b'
 
                 binned_hic_file = binned_hic_file_base + bin_size_str + '.hic'
 

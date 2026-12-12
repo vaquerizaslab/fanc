@@ -241,23 +241,21 @@ class Monitor(WorkerMonitor):
             manager = spawn_manager()
         WorkerMonitor.__init__(self, value=value, manager=manager)
         self.generating_pairs_lock = manager.Lock()
-
-        with self.generating_pairs_lock:
-            self.generating_pairs = True
+        self._generating_pairs = manager.Value('b', True)
 
     def set_generating_pairs(self, value):
         """
         Set the pair generating status.
         """
         with self.generating_pairs_lock:
-            self.generating_pairs = value
+            self._generating_pairs.value = value
 
     def is_generating_pairs(self):
         """
         Check the pair generating status.
         """
         with self.generating_pairs_lock:
-            return self.generating_pairs
+            return self._generating_pairs.value
 
 
 def _split_sam_worker(sam_file1, sam_file2, input_queue, monitor, batch_size=10000000,

@@ -763,7 +763,7 @@ def racy_monitor(monkeypatch):
     def racy_value(self):
         value = original_value(self)
         deadline = time.time() + 20
-        while getattr(self, 'generating_pairs', False) and time.time() < deadline:
+        while getattr(self, 'is_generating_pairs', lambda: False)() and time.time() < deadline:
             time.sleep(0.01)
         return value
 

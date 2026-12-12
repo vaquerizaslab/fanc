@@ -597,8 +597,7 @@ def sort_sam_parser():
         '-t', '--threads', dest='threads',
         default=1,
         type=int,
-        help='Number of sorting threads (only when sambamba is available). '
-             'Default: %(default)d'
+        help='Number of sorting threads. Default: %(default)d'
     )
     
     parser.add_argument(
@@ -606,7 +605,8 @@ def sort_sam_parser():
         default=True,
         action='store_false',
         help='Do not use sambamba, even when it is available. '
-             'Use pysam instead.'
+             'Use pysam instead. sambamba is only used for BAM input '
+             'and output; if it fails, pysam is used.'
     )
 
     parser.add_argument(

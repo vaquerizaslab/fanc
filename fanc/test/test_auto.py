@@ -115,3 +115,16 @@ class TestAutoSamInputs:
         assert len(load_tasks) == 2
         outputs = [t[-1] for t in load_tasks]
         assert len(set(outputs)) == 2
+
+
+class TestAutoBinnedFileNames:
+    """AUDIT TOOL-8: binned file names must describe the bin size exactly."""
+
+    def test_bin_size_labels(self, tmpdir, capsys):
+        a = os.path.join(str(tmpdir), 'A.pairs.txt')
+        _write_4dn_pairs(a)
+        tasks = _run_auto(capsys, [a], os.path.join(str(tmpdir), 'out'),
+                          '-b', '1500', '2500', '2.5mb', '10kb')
+        binned = [os.path.basename(t[-1]) for t in _subcommand_tasks(tasks, 'hic') if '-b' in t]
+        assert sorted(binned) == sorted(['sample_1.5kb.hic', 'sample_2.5kb.hic',
+                                         'sample_2.5mb.hic', 'sample_10kb.hic'])

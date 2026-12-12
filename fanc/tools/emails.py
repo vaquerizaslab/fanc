@@ -30,10 +30,10 @@ def send_email(to_address, message, subject='', from_address=None, server=None, 
         port = config.email_smtp_port
     else:
         if isinstance(server, string_types):
-            server = server.split(":")
+            server = server.rsplit(":", 1) if ":" in server else [server]
+        if len(server) > 1 and server[1] is not None:
+            port = int(server[1])
         server = server[0]
-        if len(server) == 2:
-            port = server[1]
 
     if credentials is None or credentials[0] is None or credentials[1] is None:
         username = config.email_smtp_username
@@ -47,22 +47,28 @@ def send_email(to_address, message, subject='', from_address=None, server=None, 
     else:
         smtp_server = smtplib.SMTP(server, port=port)
 
-    smtp_server.ehlo()
     try:
-        smtp_server.starttls()
-    except smtplib.SMTPException:
-        pass
+        smtp_server.ehlo()
+        try:
+            smtp_server.starttls()
+        except smtplib.SMTPException:
+            pass
 
-    if username is not None and password is not None:
-        smtp_server.login(username, password)
+        if username is not None and password is not None:
+            smtp_server.login(username, password)
 
-    if html:
-        msg = MIMEText(message, 'html')
-    else:
-        msg = MIMEText(message, 'plain')
+        if html:
+            msg = MIMEText(message, 'html')
+        else:
+            msg = MIMEText(message, 'plain')
 
-    msg['From'] = from_address
-    msg['To'] = to_address
-    msg['Subject'] = subject
+        msg['From'] = from_address
+        msg['To'] = to_address
+        msg['Subject'] = subject
 
-    smtp_server.sendmail(msg['From'], msg['To'], msg.as_string())
+        smtp_server.sendmail(msg['From'], msg['To'], msg.as_string())
+    finally:
+        try:
+            smtp_server.quit()
+        except smtplib.SMTPException:
+            smtp_server.close()

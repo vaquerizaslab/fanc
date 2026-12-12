@@ -18,7 +18,7 @@ def remove_sparse_rows(m, cutoff=None):
     return m_removed, idxs
     
     
-def restore_sparse_rows(m, idx_sets, rows=None):
+def restore_sparse_rows(m, idx_sets):
     abs_idx = []
     for idxs in reversed(idx_sets):
         for i in sorted(idxs):
@@ -48,7 +48,7 @@ def apply_sliding_func(a, window, func=np.ma.mean):
 
     :param a: Numpy array on which function is applied
     :param window: The sliding window is i - window:i + window + 1
-                   so total window is twice this parameter.
+                   (2 * window + 1 values, fewer at the ends).
     :param func: Function to apply
     """
     out = np.empty(a.shape)
@@ -61,10 +61,9 @@ def apply_sliding_func(a, window, func=np.ma.mean):
 
 
 def delta_window(x, window, ignore_mask=False, mask_thresh=.5):
-    try:
-        x.mask = np.logical_or(x.mask, ~np.isfinite(x))
-    except AttributeError:
-        x = np.ma.masked_invalid(x)
+    # work on a copy: do not change the caller's mask
+    x = np.ma.array(x, dtype=float, copy=True)
+    x.mask = np.ma.getmaskarray(x) | ~np.isfinite(np.ma.getdata(x))
     n = len(x)
     delta = np.empty(n)
     for i in range(n):
@@ -102,15 +101,22 @@ def trim_stats(a, proportiontocut=0.0, axis=0, stat=np.nanmean):
         raise ValueError("Cannot cut more than 50% of values off distribution tails!")
 
     s = np.sort(a, axis=axis)
-    ix = int(s.shape[axis] * proportiontocut)
+    n = s.shape[axis]
+    ix = int(n * proportiontocut)
 
     sl = [slice(None)] * s.ndim
-    sl[axis] = slice(ix, len(s)-ix, 1)
+    sl[axis] = slice(ix, n - ix, 1)
     s_sub = s[tuple(sl)]
 
-    res = stat(s_sub)
-    return res
+    if s_sub.ndim == 1:
+        return stat(s_sub)
+    return stat(s_sub, axis=axis)
 
 
 def nangmean(a, axis=0, dtype=None):
-    return gmean(a[np.isfinite(a)], axis=axis, dtype=dtype)
+    """Geometric mean ignoring NaN and infinite values."""
+    a = np.asarray(a)
+    if a.ndim <= 1:
+        return gmean(a[np.isfinite(a)], dtype=dtype)
+    res = gmean(np.ma.masked_invalid(a), axis=axis, dtype=dtype)
+    return np.ma.filled(np.ma.asarray(res, dtype=float), np.nan)

@@ -103,11 +103,8 @@ class Monitor(WorkerMonitor):
         self.resubmitting_lock = manager.Lock()
         self.submitting_lock = manager.Lock()
 
-        with self.resubmitting_lock:
-            self.resubmitting = False
-
-        with self.submitting_lock:
-            self.submitting = False
+        self._resubmitting = manager.Value('b', False)
+        self._submitting = manager.Value('b', False)
 
     def set_resubmitting(self, value):
         """
@@ -117,7 +114,7 @@ class Monitor(WorkerMonitor):
                       False otherwise
         """
         with self.resubmitting_lock:
-            self.resubmitting = value
+            self._resubmitting.value = value
 
     def is_resubmitting(self):
         """
@@ -127,7 +124,7 @@ class Monitor(WorkerMonitor):
                  False otherwise
         """
         with self.resubmitting_lock:
-            return self.resubmitting
+            return self._resubmitting.value
 
     def set_submitting(self, value):
         """
@@ -137,7 +134,7 @@ class Monitor(WorkerMonitor):
                       False otherwise
         """
         with self.submitting_lock:
-            self.submitting = value
+            self._submitting.value = value
 
     def is_submitting(self):
         """
@@ -147,7 +144,7 @@ class Monitor(WorkerMonitor):
                  False otherwise
         """
         with self.submitting_lock:
-            return self.submitting
+            return self._submitting.value
 
 
 class Mapper(object):
