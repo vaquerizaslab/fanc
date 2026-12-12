@@ -4,7 +4,7 @@ from .matrix import RegionMatrixTable, RegionMatrixContainer, LazyEdge
 from abc import abstractmethod, ABCMeta
 from future.utils import with_metaclass
 from .tools.load import load
-from .tools.general import RareUpdateProgressBar
+from .tools.general import RareUpdateProgressBar, spawn_manager
 from .tools.matrix import restore_sparse_rows, remove_sparse_rows
 from .general import MaskFilter
 from collections import defaultdict
@@ -283,7 +283,7 @@ class Hic(RegionMatrixTable):
     def _bin_with_worker_processes(self, hic, overlap_map, threads,
                                    _edges_by_overlap_method, _regions_soft_max):
         file_name = hic.file.filename
-        m = mp.Manager()
+        m = spawn_manager()
         access_lock = m.Lock()
         qout = m.Queue()
         qin = m.Queue()

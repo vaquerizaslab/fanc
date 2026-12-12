@@ -36,7 +36,7 @@ import uuid
 from future.utils import string_types
 from .config import config
 from .tools.files import which
-from .tools.general import ligation_site_pattern, split_at_ligation_junction, WorkerMonitor
+from .tools.general import ligation_site_pattern, split_at_ligation_junction, WorkerMonitor, spawn_manager
 import logging
 logger = logging.getLogger(__name__)
 
@@ -97,7 +97,7 @@ class Monitor(WorkerMonitor):
     """
     def __init__(self, value=0, manager=None):
         if manager is None:
-            manager = mp.Manager()
+            manager = spawn_manager()
         WorkerMonitor.__init__(self, value=value, manager=manager)
 
         self.resubmitting_lock = manager.Lock()
@@ -966,7 +966,7 @@ def iterative_mapping(fastq_file, sam_file, mapper, tmp_folder=None, threads=1, 
     logger.debug('Tmp folder: {}'.format(tmp_folder))
 
     try:
-        mp_manager = mp.Manager()
+        mp_manager = spawn_manager()
         input_queue = mp_manager.Queue(maxsize=threads)
         resubmission_queue = mp_manager.Queue()
         output_queue = mp_manager.Queue()

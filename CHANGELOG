@@ -1,5 +1,30 @@
 Unreleased
 
+- Cooler (.cool, .mcool) and Juicer (.hic) files are now read with hictkpy (new dependency,
+  hictkpy>=1.4) instead of the cooler package and FAN-C's own .hic parser. CoolerHic and
+  JuicerHic share one implementation (fanc.compatibility.hictk.HictkHic). The cooler package
+  is still used to write Cooler files (fanc to-cooler)
+- Juicer files: the old parser silently lost pixels (0.7% of the pixels of the test file,
+  including whole blocks such as chrMT-chrMT); all pixels are now read
+- The '@<norm>' suffix (file@resolution@norm) now also works for Cooler files ('weight', other
+  balancing weight columns, or NONE). Cooler default: 'weight' if present, otherwise raw counts.
+  Juicer default: KR (version <= 8) or SCALE (version 9); if it is missing from the file FAN-C
+  warns and uses raw counts (before, all regions were masked). An unknown normalisation is an
+  error. Regions with missing/NaN/zero balancing weights are invalid and have bias 0
+- Multi-resolution files (.mcool, .hic) opened without a resolution use the coarsest
+  resolution with a warning
+- Expected values and marginals of Cooler and Juicer files are calculated in one vectorised
+  pass and cached separately for normalised and raw data (the Cooler cache ignored norm=).
+  Juicer files now use FAN-C's expected values (as Cooler and FAN-C files), including
+  genome-wide and inter-chromosomal values, instead of the vectors stored in the .hic file
+- CoolerHic no longer subclasses cooler.Cooler; JuicerHic no longer has the low-level parser
+  methods (expected_value_vector(s), region_by_ix, ...). Use hic.file for the hictkpy.File
+- Workaround for a hictk bug: Cooler queries starting on a chromosome with a single bin
+  returned no pixels; these pixels are read directly from the file
+- multiprocessing managers (mapping, read pair loading, binning) now start with the spawn
+  method, like the worker pools, and local loop calling (fanc loops) runs its jobs in a spawn
+  pool instead of gridmap's fork pool: forking a process that has loaded hictkpy can deadlock.
+  hictkpy is only imported when a file looks like a Cooler or Juicer file
 - Matrix comparisons (fanc compare, FoldChangeMatrix/DifferenceMatrix.from_matrices) and
   fanc pca / hic_pca: scaling to sequencing depth was inverted (the second matrix was scaled
   away from the first one's depth, e.g. fold-changes off by the squared depth ratio), and used

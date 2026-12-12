@@ -1,5 +1,6 @@
 from __future__ import division
 import os
+import multiprocessing as mp
 from .config import config
 from abc import abstractmethod, ABCMeta
 import numpy as np
@@ -863,6 +864,25 @@ class FdrSumFilter(PeakFilter):
         return True
 
 
+def _execute_job(job):
+    job.execute()
+    return job.ret
+
+
+def _process_jobs_locally(jobs, n_processes):
+    """
+    Run gridmap jobs locally, like gridmap's local mode, but in spawned
+    worker processes: gridmap uses fork, which can deadlock once hictkpy
+    (Cooler/Juicer input) has been imported.
+
+    :return: list of job results
+    """
+    if n_processes <= 1:
+        return [_execute_job(job) for job in jobs]
+    with mp.get_context('spawn').Pool(n_processes) as pool:
+        return pool.map(_execute_job, jobs)
+
+
 class RaoPeakCaller(object):
     """
     Class that calls peaks the same way Rao et al. (2014) propose.
@@ -1053,11 +1073,14 @@ class RaoPeakCaller(object):
         # multiprocessing itself
         logger.debug("Getting gridmap output...")
 
-        job_kwargs = {}
-        if config.gridmap_tmpdir is not None:
-            job_kwargs['temp_dir'] = config.gridmap_tmpdir
-        job_outputs = gridmap.process_jobs(jobs, max_processes=self.n_processes,
-                                           local=not self.cluster, **job_kwargs)
+        if not self.cluster or not getattr(gridmap.job, 'DRMAA_PRESENT', False):
+            job_outputs = _process_jobs_locally(jobs, self.n_processes)
+        else:
+            job_kwargs = {}
+            if config.gridmap_tmpdir is not None:
+                job_kwargs['temp_dir'] = config.gridmap_tmpdir
+            job_outputs = gridmap.process_jobs(jobs, max_processes=self.n_processes,
+                                               local=False, **job_kwargs)
         logger.debug("Got gridmap output.")
 
         for compressed_results in job_outputs:

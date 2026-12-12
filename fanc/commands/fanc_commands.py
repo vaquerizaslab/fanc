@@ -1962,12 +1962,11 @@ def from_cooler(argv, **kwargs):
     tmp = args.tmp
 
     import fanc
-    from fanc.tools.general import str_to_int
 
     try:
-        import cooler
+        import hictkpy
     except ImportError:
-        parser.error("Cannot import cooler. Install cooler with 'pip install cooler'.")
+        parser.error("Cannot import hictkpy. Install hictkpy with 'pip install hictkpy'.")
 
     tmp_files = []
     original_output_file = output_file

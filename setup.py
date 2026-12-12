@@ -57,6 +57,7 @@ setup(
         'genomic_regions>=0.1.0',
         'scikit-image>=0.15.0',
         'cooler>=0.8.0',
+        'hictkpy[numpy,pandas]>=1.4.0',
         'h5py',
         'Deprecated',
     ],

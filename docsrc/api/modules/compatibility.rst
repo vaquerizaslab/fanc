@@ -9,3 +9,4 @@ FAN-C compatibility modules
 
    Juicer <compatibility/juicer>
    Cooler <compatibility/cooler>
+   hictk (common base) <compatibility/hictk>

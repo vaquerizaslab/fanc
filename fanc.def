@@ -47,15 +47,16 @@ From: condaforge/miniforge3:latest
         "msgpack-python>=1.0" "msgpack-numpy>=0.4.6.1" \
         scikit-learn "scikit-image>=0.15" \
         progressbar2 pybedtools pybigwig "pyyaml>=5.1" \
-        "pytables>=3.5.1" h5py "cooler>=0.8" \
+        "pytables>=3.5.1" h5py "cooler>=0.8" "pyarrow>=16" \
         future intervaltree deprecated \
         cython setuptools pip c-compiler \
         pytest pytest-cov pytest-xdist pytest-timeout hypothesis \
         bowtie2 bwa bwa-mem2 samtools sambamba bedtools \
         git git-lfs
 
-    # Packages that are only on PyPI
-    /opt/conda/envs/fanc/bin/pip install --no-cache-dir "gridmap>=0.14.0"
+    # Packages that are only on PyPI (hictkpy: binary wheels on PyPI; the
+    # pandas/pyarrow/scipy extras are already provided by conda above)
+    /opt/conda/envs/fanc/bin/pip install --no-cache-dir "gridmap>=0.14.0" "hictkpy>=1.4"
 
     # genomic_regions 0.1.0 (1-based coordinates in every backend) is not on
     # PyPI yet. Until it is, install it from a source archive of the local
@@ -72,10 +73,11 @@ From: condaforge/miniforge3:latest
 import numpy, scipy, pandas, matplotlib, pysam, Bio, msgpack, msgpack_numpy, sklearn
 import progressbar, pybedtools, pyBigWig, yaml, tables, seaborn, future, intervaltree
 import genomic_regions, skimage, cooler, h5py, deprecated, Cython, pytest, hypothesis
+import hictkpy, pyarrow
 from importlib.metadata import version
 assert tuple(int(x) for x in version("genomic_regions").split(".")[:2]) >= (0, 1), version("genomic_regions")
 print("python deps OK; numpy", numpy.__version__, "tables", tables.__version__,
-      "genomic_regions", version("genomic_regions"))
+      "genomic_regions", version("genomic_regions"), "hictkpy", hictkpy.__version__)
 EOF
     for t in bowtie2 bwa bwa-mem2 samtools sambamba bedtools git-lfs x86_64-conda-linux-gnu-gcc; do
         command -v "$t" >/dev/null || { echo "missing: $t"; exit 1; }

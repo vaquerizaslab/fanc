@@ -31,7 +31,7 @@ from .general import MaskFilter, Mask
 from .hic import Hic
 from .matrix import Edge, RegionPairsTable
 from .regions import genome_regions
-from .tools.general import RareUpdateProgressBar, add_dict, find_alignment_match_positions, WorkerMonitor
+from .tools.general import RareUpdateProgressBar, add_dict, find_alignment_match_positions, WorkerMonitor, spawn_manager
 from .tools.sambam import natural_cmp
 from .tools.files import split_sam_pairs
 
@@ -238,7 +238,7 @@ class Monitor(WorkerMonitor):
     """
     def __init__(self, value=0, manager=None):
         if manager is None:
-            manager = mp.Manager()
+            manager = spawn_manager()
         WorkerMonitor.__init__(self, value=value, manager=manager)
         self.generating_pairs_lock = manager.Lock()
 
@@ -1432,7 +1432,7 @@ class ReadPairs(RegionPairsTable):
         producer_errors = []
         stop_event = threading.Event()
         try:
-            manager = mp.Manager()
+            manager = spawn_manager()
             monitor = Monitor(manager=manager)
             input_queue = manager.Queue(maxsize=2*threads)
             output_queue = manager.Queue(maxsize=2*threads)
@@ -1583,7 +1583,7 @@ class ReadPairs(RegionPairsTable):
         producer_errors = []
         stop_event = threading.Event()
         try:
-            queue_manager = mp.Manager()
+            queue_manager = spawn_manager()
             input_file_queue = queue_manager.Queue(maxsize=threads * 3)
             output_file_queue = queue_manager.Queue(maxsize=threads * 3)
 

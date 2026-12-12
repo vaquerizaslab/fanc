@@ -488,10 +488,22 @@ def pairwise(iterable):
     return zip(a, b)
 
 
+def spawn_manager():
+    """
+    Start a :class:`multiprocessing.Manager` in a spawned server process.
+
+    The default start method on Linux, fork, is unsafe once a library with
+    background threads (such as hictkpy, used to read Cooler and Juicer
+    files) has been imported: the forked process can deadlock. The worker
+    pools that use the managed objects are spawned as well.
+    """
+    return mp.get_context('spawn').Manager()
+
+
 class WorkerMonitor(object):
     def __init__(self, value=0, manager=None):
         if manager is None:
-            manager = mp.Manager()
+            manager = spawn_manager()
 
         self.counter_lock = manager.Lock()
         self.worker_lock = manager.Lock()
