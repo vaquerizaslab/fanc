@@ -117,19 +117,22 @@ def genome_regions(re_or_file, restriction_enzyme=None):
         return re_or_file
 
     logger.info("Getting regions")
-    try:
-        regions = gr_load(re_or_file)
-        if isinstance(regions, RegionBased):
-            return regions
-        else:
-            raise ValueError("Not a region-based file, trying FASTA next...")
-    except (ValueError, TypeError):
-        if restriction_enzyme is None:
-            raise ValueError("Cannot calculate Hi-C regions. You must supply "
-                             "either a restriction enzyme name or bin size")
-        genome = Genome.from_string(re_or_file)
-        regions = genome.get_regions(restriction_enzyme)
-        genome.close()
+    # a folder can only be a genome (FASTA files)
+    is_folder = isinstance(re_or_file, str) and os.path.isdir(os.path.expanduser(re_or_file))
+    if not is_folder:
+        try:
+            regions = gr_load(re_or_file)
+            if isinstance(regions, RegionBased):
+                return regions
+        except (ValueError, TypeError):
+            pass
+
+    if restriction_enzyme is None:
+        raise ValueError("Cannot calculate Hi-C regions. You must supply "
+                         "either a restriction enzyme name or bin size")
+    genome = Genome.from_string(re_or_file)
+    regions = genome.get_regions(restriction_enzyme)
+    genome.close()
 
     return regions
 

@@ -2742,6 +2742,16 @@ class RegionMatrixTable(RegionMatrixContainer, RegionPairsTable):
         logger.info("Adding regions to merged matrix")
         new_matrix.add_regions(matrices[0].regions(lazy=True))
 
+        if hasattr(new_matrix, 'bias_vector'):
+            # the merged contacts are raw counts: the biases of the inputs do
+            # not apply to them (validity is recalculated when flushing)
+            if any(hasattr(m, 'bias_vector') and not np.all(np.asarray(m.bias_vector()) == 1)
+                   for m in matrices):
+                warnings.warn("The merged matrix is not normalised: the biases of the input "
+                              "matrices do not apply to the merged contacts. Please normalise "
+                              "the merged matrix again.")
+            new_matrix.region_data('bias', np.ones(len(new_matrix.regions)))
+
         logger.info("Preparing internal file structure")
         # create edge tables
         partition_pairs = set()

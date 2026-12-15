@@ -699,7 +699,7 @@ def pairs_parser():
     )
 
     parser.add_argument(
-        '-r', '--restriction_enzyme',
+        '-r', '--restriction-enzyme', '--restriction_enzyme', dest='restriction_enzyme',
         help='Name of the restriction enzyme used in the '
              'experiment, e.g. HindIII, or MboI. Case-sensitive, '
              'only necessary when --genome is provided as FASTA. '
@@ -932,8 +932,9 @@ def pairs(argv, **kwargs):
     original_pairs_file = None
     pairs_file = None
     pairs = None
+    regions = None
+    success = False
     try:
-        regions = None
         if 2 <= len(input_files) <= 3:
             if not force_overwrite and os.path.exists(input_files[-1]):
                 parser.error("Output file {} exists! Use -f to force "
@@ -945,7 +946,7 @@ def pairs(argv, **kwargs):
             logger.info("Getting genome regions (fragments or bins)")
             from fanc.regions import genome_regions
             try:
-                if tmp:
+                if tmp and os.path.isfile(genome_file):
                     tmp = False
                     genome_file = create_temporary_copy(os.path.expanduser(genome_file))
                     tmp_input_files.append(genome_file)
@@ -979,6 +980,10 @@ def pairs(argv, **kwargs):
             from fanc.tools.general import get_sam_mapper
             bwa = get_sam_mapper(sam1_file) in ['bwa', 'bwa-mem2'] or args.bwa
             logger.info("Using filters appropriate for {}.".format('BWA' if bwa else 'Bowtie2'))
+            if filter_quality is not None and 0 < filter_quality < 1 and not bwa:
+                parser.error("A quality cutoff between 0 and 1 (alignment score fraction) "
+                             "requires BWA alignments. Use a MAPQ cutoff (> 1) for "
+                             "Bowtie2, or --bwa if the files were aligned with BWA.")
 
             from fanc.pairs import BwaMemQualityFilter, BwaMemUniquenessFilter, \
                 UniquenessFilter, ContaminantFilter, QualityFilter, UnmappedFilter
@@ -1027,9 +1032,8 @@ def pairs(argv, **kwargs):
 
             if tmp:
                 tmp = False
-                from genomic_regions.files import create_temporary_copy, create_temporary_output
                 input_file = create_temporary_copy(input_file)
-                tmp_input_files = [input_file]
+                tmp_input_files.append(input_file)
                 original_pairs_file = pairs_file
                 pairs_file = create_temporary_output(pairs_file)
                 tmp = True
@@ -1054,7 +1058,6 @@ def pairs(argv, **kwargs):
             pairs_file = os.path.expanduser(input_files[0])
             if tmp:
                 tmp = False
-                from genomic_regions.files import create_temporary_copy
                 original_pairs_file = pairs_file
                 pairs_file = create_temporary_copy(pairs_file)
                 tmp = True
@@ -1068,25 +1071,33 @@ def pairs(argv, **kwargs):
             pairs.reset_filters()
             pairs.close()
 
-        if (filter_le_auto or filter_inward or filter_outward or filter_re_distance or
-                filter_self_ligations or filter_pcr_duplicates):
+        if (filter_le_auto or filter_inward is not None or filter_outward is not None or
+                filter_re_distance is not None or filter_self_ligations or
+                filter_pcr_duplicates is not None):
             pairs = fanc.load(pairs_file, mode='a')
 
             logger.debug("Preparing read pair filters")
             if filter_le_auto:
-                logger.info("Filtering inward- and outward-facing reads using automatically"
+                logger.info("Filtering inward- and outward-facing reads using automatically "
                             "determined thresholds.")
-                pairs.filter_ligation_products(queue=True)
+                try:
+                    pairs.filter_ligation_products(queue=True)
+                except Exception as e:
+                    if 'Could not automatically detect' not in str(e):
+                        raise
+                    pairs.close()
+                    parser.error("{}. Please set the thresholds manually with "
+                                 "--filter-inward and --filter-outward.".format(e))
             else:
-                if filter_inward:
+                if filter_inward is not None:
                     logger.info("Filtering inward-facing reads at %dbp" % filter_inward)
                     pairs.filter_inward(minimum_distance=filter_inward, queue=True)
 
-                if filter_outward:
+                if filter_outward is not None:
                     logger.info("Filtering outward-facing reads at %dbp" % filter_outward)
                     pairs.filter_outward(minimum_distance=filter_outward, queue=True)
 
-            if filter_re_distance:
+            if filter_re_distance is not None:
                 logger.info("Filtering reads with RE distance > %dbp" % filter_re_distance)
                 pairs.filter_re_dist(filter_re_distance, queue=True)
 
@@ -1094,7 +1105,7 @@ def pairs(argv, **kwargs):
                 logger.info("Filtering self-ligated read pairs")
                 pairs.filter_self_ligated(queue=True)
 
-            if filter_pcr_duplicates:
+            if filter_pcr_duplicates is not None:
                 logger.info("Filtering PCR duplicates, threshold <= %dbp" % filter_pcr_duplicates)
                 pairs.filter_pcr_duplicates(threshold=filter_pcr_duplicates, queue=True)
 
@@ -1150,12 +1161,17 @@ def pairs(argv, **kwargs):
                 plt.close(fig)
 
             pairs.close()
+        success = True
     finally:
-        if tmp:
-            for tmp_input_file in tmp_input_files:
+        if regions is not None and hasattr(regions, 'close'):
+            regions.close()
+        for tmp_input_file in tmp_input_files:
+            if os.path.exists(tmp_input_file):
                 os.remove(tmp_input_file)
-
-            shutil.copy(pairs_file, original_pairs_file)
+        if original_pairs_file is not None and pairs_file is not None and os.path.exists(pairs_file):
+            # temporary working copy: only replace the destination after success
+            if success:
+                shutil.copy(pairs_file, original_pairs_file)
             os.remove(pairs_file)
 
     logger.info("All done.")
@@ -1387,7 +1403,7 @@ def hic(argv, **kwargs):
     statistics_plot_file = os.path.expanduser(args.stats_plot) if args.stats_plot is not None else None
     force_overwrite = args.force_overwrite
     reset_filters = args.reset_filters
-    marginals_plot_file = args.marginals_plot
+    marginals_plot_file = os.path.expanduser(args.marginals_plot) if args.marginals_plot is not None else None
     limit_chromosomes = args.chromosomes
     threads = args.threads
     deepcopy = args.deepcopy
@@ -1428,9 +1444,37 @@ def hic(argv, **kwargs):
     if only_interchromosomal:
         whole_matrix = True
 
+    if limit_chromosomes is not None and bin_size is None:
+        parser.error("--chromosomes is only available in conjunction with -b")
+
     import tempfile
+    import numpy as np
     import fanc
     from genomic_regions.files import create_temporary_copy, create_temporary_output
+
+    def temporary_file(suffix='.hic'):
+        f = tempfile.NamedTemporaryFile(suffix=suffix, delete=False)
+        f.close()
+        tmp_input_files.append(f.name)
+        return f.name
+
+    def temporary_input_copy(file_name):
+        """Temporary copy of an input file, keeping '@' notation and Cooler URIs."""
+        from fanc.compatibility.hictk import split_at_notation, split_uri
+        if os.path.exists(file_name):
+            return create_temporary_copy(file_name)
+        name, _, _ = split_at_notation(file_name)
+        path, group = split_uri(name)
+        copy = create_temporary_copy(path)
+        if group is not None:
+            copy += '::' + group
+        return copy + file_name[len(name):]
+
+    def file_path(file_name):
+        from fanc.compatibility.hictk import split_at_notation, split_uri
+        if os.path.exists(file_name):
+            return file_name
+        return split_uri(split_at_notation(file_name)[0])[0]
 
     original_output_file = None
     output_file = None
@@ -1442,26 +1486,14 @@ def hic(argv, **kwargs):
             parser.error("Output file {} exists! Use -f to force "
                          "overwriting it!".format(output_file))
 
-        if tmp:
-            tmp = False
-            output_file = create_temporary_output(output_file)
-            tmp = True
-
     hic_files = []
     pairs_files = []
     tmp_input_files = []
+    open_objects = []
+    success = False
     try:
         for input_file in input_files:
             original_input_file = input_file
-            if tmp:
-                tmp = False
-                if output_file is None:
-                    original_output_file = input_file
-
-                input_file = create_temporary_copy(input_file)
-                tmp_input_files.append(input_file)
-                tmp = True
-
             o = None
             try:
                 o = fanc.load(input_file)
@@ -1484,30 +1516,51 @@ def hic(argv, **kwargs):
                 if o is not None and hasattr(o, 'close'):
                     o.close()
 
+        if output_file is None and (bin_size is not None or downsample is not None or
+                                    subset is not None or deepcopy or len(pairs_files) > 0):
+            parser.error("An output file is required for binning (-b), --downsample, --subset, "
+                         "--deepcopy, and for converting Pairs files. Only filtering and "
+                         "normalisation of a single Hic file can be done in place.")
+
+        if len(hic_files) + len(pairs_files) > 1 and deepcopy:
+            parser.error("Deep copy can only be performed on a single input Hi-C file!")
+
+        if tmp:
+            # work on temporary copies of the inputs and a temporary output
+            input_copies = dict()
+            for f in hic_files + pairs_files:
+                if f not in input_copies:
+                    input_copies[f] = temporary_input_copy(f)
+                    tmp_input_files.append(file_path(input_copies[f]))
+            hic_files = [input_copies[f] for f in hic_files]
+            pairs_files = [input_copies[f] for f in pairs_files]
+            if output_file is not None:
+                output_file = create_temporary_output(output_file)
+            else:
+                # in place: the copy of the single input is the output
+                original_output_file = input_files[0]
+                output_file = hic_files[0]
+                tmp_input_files.remove(output_file)
+
         if len(pairs_files) > 0:
             logger.info("Converting Pairs files")
 
             for pairs_file in pairs_files:
                 with fanc.load(pairs_file) as pairs:
-                    tmp_output_file = tempfile.NamedTemporaryFile(suffix='.hic', delete=False)
-                    tmp_input_files.append(tmp_output_file.name)
+                    hic_file_name = temporary_file()
                     logger.info("Converting {} to Hic".format(pairs_file))
-                    hic = pairs.to_hic(file_name=tmp_output_file.name)
+                    hic = pairs.to_hic(file_name=hic_file_name)
                     hic.close()
-                    hic_files.append(tmp_output_file.name)
+                    hic_files.append(hic_file_name)
 
         if len(hic_files) > 1:
-            if deepcopy:
-                parser.error("Deep copy can only be performed on a single input Hi-C file!")
             logger.info("Merging {} Hic files into {}".format(len(hic_files), original_output_file))
             hics = []
             try:
                 for hic_file in hic_files:
                     hics.append(fanc.load(hic_file))
 
-                tmp_output_file = tempfile.NamedTemporaryFile(suffix='.hic', delete=False)
-                merged_hic_file = tmp_output_file.name
-                tmp_input_files.append(merged_hic_file)
+                merged_hic_file = temporary_file()
                 merged_hic = fanc.Hic.merge(hics, file_name=merged_hic_file, mode='w')
                 merged_hic.close()
             finally:
@@ -1515,45 +1568,60 @@ def hic(argv, **kwargs):
                     hic.close()
         else:
             if deepcopy:
-                tmp_output_file = tempfile.NamedTemporaryFile(suffix='.hic', delete=False)
-                merged_hic_file = tmp_output_file.name
-                tmp_input_files.append(merged_hic_file)
-                hic = fanc.load(hic_files[0])
-                copy_hic = hic.deepcopy(target_class=fanc.Hic, file_name=merged_hic_file, mode='w')
-                copy_hic.close()
+                merged_hic_file = temporary_file()
+                with fanc.load(hic_files[0]) as hic:
+                    copy_hic = hic.deepcopy(target_class=fanc.Hic, file_name=merged_hic_file, mode='w')
+                    copy_hic.close()
             else:
                 merged_hic_file = hic_files[0]
 
-        if bin_size is not None:
-            merged_hic = fanc.load(merged_hic_file)
-
-            logger.info("Binning Hic file ({})".format(bin_size))
-            if downsample is None and subset is None:
-                output_binned_file = output_file
-            else:
-                f = tempfile.NamedTemporaryFile(delete=False, suffix='.hic')
-                output_binned_file = f.name
-                tmp_input_files.append(output_binned_file)
-            binned_hic = merged_hic.bin(bin_size, file_name=output_binned_file,
-                                        threads=threads, chromosomes=limit_chromosomes)
+        # output of the binning step (or the merged/copied matrix without binning)
+        if downsample is None and subset is None:
+            step_output = output_file
         else:
-            if downsample is None and subset is None and output_file is not None:
-                shutil.copy(merged_hic_file, output_file)
-                merged_hic_file = output_file
+            step_output = temporary_file()
+
+        if bin_size is not None:
+            with fanc.load(merged_hic_file) as merged_hic:
+                logger.info("Binning Hic file ({})".format(bin_size))
+                binned_hic = merged_hic.bin(bin_size, file_name=step_output,
+                                            threads=threads, chromosomes=limit_chromosomes)
+        elif output_file is None or merged_hic_file == output_file:
+            # in place
             binned_hic = fanc.load(merged_hic_file, mode='a')
+        elif step_output == output_file:
+            shutil.copy(merged_hic_file, output_file)
+            binned_hic = fanc.load(output_file, mode='a')
+        else:
+            # downsample or subset read from the input
+            binned_hic = fanc.load(merged_hic_file, mode='r')
+        open_objects.append(binned_hic)
 
         if downsample is not None:
-            downsampled_hic = binned_hic.downsample(downsample, file_name=output_file)
+            downsample_output = output_file if subset is None else temporary_file()
+            downsampled_hic = binned_hic.downsample(downsample, file_name=downsample_output)
+            binned_hic.close()
             binned_hic = downsampled_hic
+            open_objects.append(binned_hic)
 
         if subset is not None:
             subset_regions = subset.split(",")
             subset_hic = binned_hic.subset(*subset_regions, file_name=output_file)
+            binned_hic.close()
             binned_hic = subset_hic
+            open_objects.append(binned_hic)
 
         if reset_filters:
             logger.info("Resetting all filters")
             binned_hic.reset_filters()
+            if not np.all(binned_hic.bias_vector() == 1):
+                # the biases were calculated on the filtered matrix
+                binned_hic.bias_vector(np.ones(len(binned_hic.regions)))
+                binned_hic._update_mappability()
+                if not do_norm:
+                    warnings.warn("Filters were reset: the normalisation, which was calculated "
+                                  "on the filtered matrix, has been removed. Please normalise "
+                                  "the matrix again (-n).")
 
         filters = []
         if filter_low_coverage_auto:
@@ -1619,7 +1687,6 @@ def hic(argv, **kwargs):
                 if statistics_plot_file is not None:
                     logger.info("Saving statistics...")
                     from fanc.plotting.statistics import summary_statistics_plot
-                    statistics_plot_file = os.path.expanduser(statistics_plot_file)
                     fig, ax = plt.subplots()
                     summary_statistics_plot(statistics, ax=ax)
                     ax.set_ylabel("Non-zero pixels / Positive contacts between region pairs")
@@ -1628,18 +1695,18 @@ def hic(argv, **kwargs):
 
             if marginals_plot_file is not None:
                 from fanc.plotting.statistics import marginals_plot
+                rel_cutoff = 0.1 if filter_low_coverage_auto else filter_low_coverage_relative
                 chromosomes = binned_hic.chromosomes()
                 cols = min(len(chromosomes), 4)
                 rows, remainder = divmod(len(chromosomes), cols)
                 if remainder > 0:
                     rows += 1
-                # fig, axes = plt.subplots(rows, cols)
                 fig = plt.figure(figsize=(cols*2, rows*2))
                 for i, chromosome in enumerate(chromosomes):
                     row, col = divmod(i, cols)
                     ax = plt.subplot2grid((rows, cols), (row, col))
                     marginals_plot(binned_hic, chromosome, lower=filter_low_coverage,
-                                   rel_cutoff=filter_low_coverage_relative, ax=ax)
+                                   rel_cutoff=rel_cutoff, ax=ax)
                     ax.set_title(chromosome)
                 fig.savefig(marginals_plot_file)
                 plt.close(fig)
@@ -1652,16 +1719,24 @@ def hic(argv, **kwargs):
                                  restore_coverage=restore_coverage)
 
         binned_hic.close()
+        success = True
     finally:
-        if tmp and original_output_file is not None:
-            if output_file is not None:
+        for o in open_objects:
+            try:
+                o.close()
+            except Exception:
+                pass
+
+        if tmp and output_file is not None and output_file != original_output_file:
+            # temporary output: only replace the destination after success
+            if success:
                 shutil.copy(output_file, original_output_file)
+            if os.path.exists(output_file):
                 os.remove(output_file)
-            elif len(tmp_input_files) == 1:
-                shutil.copy(tmp_input_files[0], original_output_file)
 
         for tmp_input_file in tmp_input_files:
-            os.remove(tmp_input_file)
+            if os.path.exists(tmp_input_file):
+                os.remove(tmp_input_file)
 
 
 def from_juicer_parser():

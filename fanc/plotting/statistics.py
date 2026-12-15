@@ -169,6 +169,10 @@ def restriction_site_distance_plot(pairs, ax=None, max_percentile=95,
             break
 
     distances = np.array(distances)
+    if len(distances) == 0:
+        ax.text(0.5, 0.5, "No valid read pairs", ha='center', va='center', transform=ax.transAxes)
+        ax.set_xlim(left=0)
+        return ax
     if max_percentile is not None:
         median_insert, high = np.nanpercentile(distances, [50, max_percentile])
         distances = distances[distances < high]
