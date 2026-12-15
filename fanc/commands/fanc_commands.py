@@ -276,6 +276,48 @@ def map_parser():
     return parser
 
 
+def _temporary_output_file(output_file):
+    """Empty temporary file with the extension of output_file."""
+    with tempfile.NamedTemporaryFile(delete=False, prefix='fanc_',
+                                     suffix=os.path.splitext(output_file)[1]) as f:
+        return f.name
+
+
+def _remove_files(file_names):
+    for file_name in file_names:
+        if file_name is not None and os.path.exists(file_name):
+            os.remove(file_name)
+
+
+def _load_matrix(parser, file_name, **kwargs):
+    """fanc.load with a usage error for files that cannot be loaded."""
+    import fanc
+    try:
+        return fanc.load(file_name, **kwargs)
+    except ValueError as e:
+        parser.error("Cannot load {} ({})".format(file_name, e))
+
+
+def _deepcopy_to_fanc(parser, input_file, output_file, tmp, **kwargs):
+    """Copy any matrix (FAN-C, Cooler, Juicer) into a FAN-C Hic file."""
+    import fanc
+    tmp_files = []
+    try:
+        work_output = output_file
+        if tmp:
+            work_output = _temporary_output_file(output_file)
+            tmp_files.append(work_output)
+            logger.info("Temporary output file: %s" % work_output)
+
+        with _load_matrix(parser, input_file, mode='r', tmpdir=tmp) as mat:
+            mat.deepcopy(fanc.Hic, file_name=work_output, mode='w', **kwargs).close()
+
+        if tmp:
+            shutil.copy(work_output, output_file)
+    finally:
+        _remove_files(tmp_files)
+
+
 def _temporary_input_copy(file_name):
     """Temporary copy of an input file, keeping '@' notation and Cooler URIs."""
     from genomic_regions.files import create_temporary_copy
@@ -1960,7 +2002,7 @@ def from_txt(argv, **kwargs):
 
 def to_fanc_parser():
     parser = argparse.ArgumentParser(
-        prog="fanc from-cooler",
+        prog="fanc to-fanc",
         description="Convert a matrix file (Cooler, Juicer) file to FAN-C format."
     )
 
@@ -2003,28 +2045,7 @@ def to_fanc(argv, **kwargs):
     inter_chromosomal = args.inter_chromosomal
     tmp = args.tmp
 
-    import fanc
-    from fanc.tools.general import str_to_int
-
-    tmp_files = []
-    original_output_file = output_file
-    try:
-        if tmp:  # copy file if required
-            tmp = False  # to prevent deleting input file should this be interrupted at this point
-            tmp_file = tempfile.NamedTemporaryFile(delete=False, suffix='.hic')
-            tmp_file.close()
-            output_file = tmp_file.name
-            logger.info("Temporary output file: %s" % output_file)
-            tmp_files = [output_file]
-            tmp = True
-
-        with fanc.load(input_file, mode='r', tmpdir=tmp) as mat:
-            mat.deepcopy(fanc.Hic, file_name=output_file, mode='w', inter_chromosomal=inter_chromosomal)
-    finally:
-        if tmp:
-            shutil.copy(output_file, original_output_file)
-        for tmp_file in tmp_files:
-            os.remove(tmp_file)
+    _deepcopy_to_fanc(parser, input_file, output_file, tmp, inter_chromosomal=inter_chromosomal)
     logger.info("All done.")
     
 
@@ -2071,31 +2092,13 @@ def from_cooler(argv, **kwargs):
     except ImportError:
         parser.error("Cannot import hictkpy. Install hictkpy with 'pip install hictkpy'.")
 
-    tmp_files = []
-    original_output_file = output_file
-    try:
-        if tmp:  # copy file if required
-            tmp = False  # to prevent deleting input file should this be interrupted at this point
-            tmp_file = tempfile.NamedTemporaryFile(delete=False, suffix='.hic')
-            tmp_file.close()
-            output_file = tmp_file.name
-            logger.info("Temporary output file: %s" % output_file)
-            tmp_files = [output_file]
-            tmp = True
-
-        with fanc.load(input_file, mode='r', tmpdir=tmp) as cool:
-            cool.deepcopy(fanc.Hic, file_name=output_file, mode='w')
-    finally:
-        if tmp:
-            shutil.copy(output_file, original_output_file)
-        for tmp_file in tmp_files:
-            os.remove(tmp_file)
+    _deepcopy_to_fanc(parser, input_file, output_file, tmp)
     logger.info("All done.")
 
 
 def to_cooler_parser():
     parser = argparse.ArgumentParser(
-        prog="fanc hic_to_cooler",
+        prog="fanc to-cooler",
         description="""Convert a binned Hic file into cooler format.
                        See https://github.com/mirnylab/cooler for details.
                        If input Hi-C matrix is uncorrected, the uncorrected matrix is stored.
@@ -2198,28 +2201,26 @@ def to_cooler(argv, **kwargs):
     from fanc.compatibility.cooler import to_cooler
 
     if resolutions is not None:
+        if not multi:
+            parser.error("Resolutions (-r) require a multi-resolution file (do not use -M)")
         resolutions = [str_to_int(r) for r in resolutions]
 
     tmp_files = []
-    original_output_file = output_file
     try:
-        if tmp:  # copy file if required
-            tmp = False  # to prevent deleting input file should this be interrupted at this point
-            tmp_file = tempfile.NamedTemporaryFile(delete=False, suffix='.hic')
-            tmp_file.close()
-            output_file = tmp_file.name
-            logger.info("Temporary output file: %s" % output_file)
-            tmp_files = [output_file]
-            tmp = True
-
-        with fanc.load(input_file, mode='r', tmpdir=tmp) as hic:
-            to_cooler(hic, output_file, balance=norm, multires=multi, resolutions=resolutions,
-                      threads=threads, natural_order=natural_sort, chromosomes=chromosomes).close()
-    finally:
+        work_output = output_file
         if tmp:
-            shutil.copy(output_file, original_output_file)
-        for tmp_file in tmp_files:
-            os.remove(tmp_file)
+            work_output = _temporary_output_file(output_file)
+            tmp_files.append(work_output)
+            logger.info("Temporary output file: %s" % work_output)
+
+        with _load_matrix(parser, input_file, mode='r', tmpdir=tmp) as hic:
+            to_cooler(hic, work_output, balance=norm, multires=multi, resolutions=resolutions,
+                      threads=threads, natural_order=natural_sort, chromosomes=chromosomes).close()
+
+        if tmp:
+            shutil.copy(work_output, output_file)
+    finally:
+        _remove_files(tmp_files)
     logger.info("All done.")
 
 
@@ -2304,7 +2305,8 @@ def to_juicer(argv, **kwargs):
 def dump_parser():
     parser = argparse.ArgumentParser(
         prog="fanc dump",
-        description='Dump Hic file to txt file(s).'
+        description='Dump Hic file to txt file(s). Regions are written in BED '
+                    'coordinates (0-based starts).'
     )
 
     parser.add_argument(
@@ -2416,17 +2418,21 @@ def dump(argv, **kwargs):
 
     logger.info("Extracting the following matrix region: {} vs {}".format(row_subset_region, col_subset_region))
 
-    original_output_matrix = output_matrix
-    try:
-        if tmp:
-            tmp = False
-            tmp_file = tempfile.NamedTemporaryFile(delete=False, suffix='.mat')
-            tmp_file.close()
-            output_matrix = tmp_file.name
-            logger.info("Temporary output file: {}".format(output_matrix))
-            tmp = True
+    if not sparse and (output_matrix is None or output_regions is None):
+        parser.error("Cannot write a dense matrix (-S) to stdout, must provide "
+                     "both matrix and regions file for output")
 
-        with fanc.load(hic_file, mode='r', tmpdir=tmp) as hic:
+    tmp_files = []
+    try:
+        # with -tmp, an output file is written in a temporary directory
+        # (stdout is written directly)
+        work_output = output_matrix
+        if tmp and output_matrix is not None:
+            work_output = _temporary_output_file(output_matrix)
+            tmp_files.append(work_output)
+            logger.info("Temporary output file: {}".format(work_output))
+
+        with _load_matrix(parser, hic_file, mode='r', tmpdir=tmp) as hic:
             ix_to_chromosome = dict()
             for i, region in enumerate(hic.regions):
                 ix_to_chromosome[region.ix] = region.chromosome
@@ -2447,23 +2453,28 @@ def dump(argv, **kwargs):
                 transform = float
 
             if not sparse:
-                if output_matrix is None or output_regions is None:
-                    raise ValueError("Cannot write matrix to stdout, must provide "
-                                     "both matrix and regions file for output")
                 m = hic.matrix(key=(row_subset_region, col_subset_region), oe=oe, log=log2, norm=norm)
-                np.savetxt(output_matrix, m)
+                if only_intra:
+                    row_chromosomes = np.array([r.chromosome for r in row_regions])
+                    col_chromosomes = np.array([r.chromosome for r in col_regions])
+                    m = np.array(np.ma.getdata(m), dtype=float)
+                    m[row_chromosomes[:, None] != col_chromosomes[None, :]] = 0
+                np.savetxt(work_output, m)
             else:
-                if output_matrix is None:
+                if work_output is None:
                     o = sys.stdout
                 else:
-                    o = open(output_matrix, 'w')
+                    o = open(work_output, 'w')
 
                 try:
                     for edge in hic.edges(key=(row_subset_region, col_subset_region), lazy=True, norm=norm):
-                        source, i = row_regions_dict[edge.source]
-                        sink, j = col_regions_dict[edge.sink]
+                        source_ix, sink_ix = edge.source, edge.sink
+                        if source_ix not in row_regions_dict or sink_ix not in col_regions_dict:
+                            # stored in the other orientation (symmetric matrix)
+                            source_ix, sink_ix = sink_ix, source_ix
+                        source, i = row_regions_dict[source_ix]
+                        sink, j = col_regions_dict[sink_ix]
                         weight = getattr(edge, hic._default_score_field)
-                        source_ix, sink_ix = source.ix, sink.ix
                         source_chromosome, sink_chromosome = ix_to_chromosome[source_ix], ix_to_chromosome[sink_ix]
 
                         if source_chromosome == sink_chromosome:
@@ -2476,9 +2487,10 @@ def dump(argv, **kwargs):
                                 weight /= expected_inter
 
                         if output_regions is None:
+                            # BED coordinates (0-based starts)
                             print("{}\t{}\t{}\t{}\t{}\t{}\t{}".format(
-                                source.chromosome, source.start, source.end,
-                                sink.chromosome, sink.start, sink.end,
+                                source.chromosome, source.start - 1, source.end,
+                                sink.chromosome, sink.start - 1, sink.end,
                                 transform(weight)
                             ), file=o)
                         else:
@@ -2488,27 +2500,27 @@ def dump(argv, **kwargs):
                 except BrokenPipeError:
                     pass
                 finally:
-                    if output_matrix is not None:
+                    if work_output is not None:
                         o.close()
-    finally:
-        if tmp and original_output_matrix is not None:
-            shutil.copy(output_matrix, original_output_matrix)
-            os.remove(output_matrix)
 
-    # write regions to file
+        if work_output != output_matrix:
+            shutil.copy(work_output, output_matrix)
+    finally:
+        _remove_files(tmp_files)
+
+    # write regions to file (BED)
+    def write_regions(file_name, regions):
+        with open(file_name, 'w') as o:
+            for region in regions:
+                o.write("{}\t{}\t{}\n".format(region.chromosome, region.start - 1, region.end))
+
     if output_regions is not None:
         if row_subset_region == col_subset_region:
-            with open(output_regions, 'w') as o:
-                for region in row_regions:
-                    o.write("{}\t{}\t{}\n".format(region.chromosome, region.start, region.end))
+            write_regions(output_regions, row_regions)
         else:
             basepath, extension = os.path.splitext(output_regions)
-            with open(basepath + '_row' + extension, 'w') as o:
-                for region in row_regions:
-                    o.write("{}\t{}\t{}\n".format(region.chromosome, region.start, region.end))
-            with open(basepath + '_col' + extension, 'w') as o:
-                for region in col_regions:
-                    o.write("{}\t{}\t{}\n".format(region.chromosome, region.start, region.end))
+            write_regions(basepath + '_row' + extension, row_regions)
+            write_regions(basepath + '_col' + extension, col_regions)
 
     logger.info("All done.")
 
@@ -4679,11 +4691,14 @@ def subset(argv, **kwargs):
     output_file = os.path.expanduser(args.output)
     regions = args.regions
 
-    old_hic = fanc.load(input_file, mode='r')
-    if isinstance(old_hic, JuicerHic) or isinstance(old_hic, CoolerHic):
-        parser.error("Cannot use subset on Juicer or Cooler files. Use FAN-C format if you want to subset.")
-    new_hic = old_hic.subset(*regions, file_name=output_file)
-    new_hic.close()
+    with _load_matrix(parser, input_file, mode='r') as old_hic:
+        if isinstance(old_hic, JuicerHic) or isinstance(old_hic, CoolerHic):
+            parser.error("Cannot use subset on Juicer or Cooler files. Use FAN-C format if you want to subset.")
+        for region in regions:
+            if not any(True for _ in old_hic.regions(region)):
+                parser.error("Region {} not found in {}".format(region, input_file))
+        new_hic = old_hic.subset(*regions, file_name=output_file)
+        new_hic.close()
 
 
 def aggregate_parser():
@@ -5427,52 +5442,51 @@ def downsample_parser():
 def downsample(argv, **kwargs):
     parser = downsample_parser()
 
-    print("*** fanc downsample is deprecated. Please use fanc hic --downsample instead! ***")
+    logger.warning("fanc downsample is deprecated. Please use fanc hic --downsample instead!")
 
     args = parser.parse_args(argv[2:])
 
-    import os
-    import shutil
     import fanc
-    from genomic_regions.files import create_temporary_copy, create_temporary_output
 
-    hic_file = args.hic
+    hic_file = os.path.expanduser(args.hic)
     tmp = args.tmp
     n = args.n
-    output_file = args.output
+    output_file = os.path.expanduser(args.output)
 
-    original_output_file = None
+    # sample size, fraction, or reference matrix (loaded by Hic.downsample)
+    if os.path.exists(os.path.expanduser(n)):
+        n = os.path.expanduser(n)
+        reference = True
+    else:
+        reference = False
+        try:
+            n = float(n)
+        except ValueError:
+            parser.error("Sample size must be a number, a fraction (< 1), or a "
+                         "reference Hi-C file (got '{}')".format(n))
+        if n <= 0:
+            parser.error("Sample size must be positive")
+
     tmp_files = []
     try:
-
-        if os.path.exists(os.path.expanduser(n)):
-            if tmp:
-                tmp = False
-                n = create_temporary_copy(n)
+        work_output = output_file
+        if tmp:
+            if reference:
+                n = _temporary_input_copy(n)
                 tmp_files.append(n)
-                tmp = True
-            n = fanc.load(n)
-        else:
-            n = float(n)
+            hic_file = _temporary_input_copy(hic_file)
+            tmp_files.append(hic_file)
+            work_output = _temporary_output_file(output_file)
+            tmp_files.append(work_output)
+
+        with _load_matrix(parser, hic_file) as hic:
+            output_hic = hic.downsample(n, file_name=work_output)
+            output_hic.close()
 
         if tmp:
-            tmp = False
-            hic_file = create_temporary_copy(hic_file)
-            tmp_files.append(hic_file)
-            original_output_file = output_file
-            output_file = create_temporary_output(original_output_file)
-            tmp_files.append(output_file)
-            tmp = True
-
-        with fanc.load(hic_file) as hic:
-            output_hic = hic.downsample(n, file_name=output_file)
-            output_hic.close()
+            shutil.copy(work_output, output_file)
     finally:
-        if original_output_file is not None:
-            shutil.copy(output_file, original_output_file)
-
-        for tmp_file in tmp_files:
-            os.remove(tmp_file)
+        _remove_files(tmp_files)
 
 
 def upgrade_parser():
@@ -5525,136 +5539,143 @@ def upgrade(argv, **kwargs):
     import tables
     from fanc.tools.general import RareUpdateProgressBar
 
-    original_output_file = None
     tmp_files = []
-    try:
-        if tmp:
-            tmp = False
-            from genomic_regions.files import create_temporary_copy, create_temporary_output
-            input_file = create_temporary_copy(input_file)
-            tmp_files.append(input_file)
-            original_output_file = output_file
-            output_file = create_temporary_output(output_file)
-            tmp = True
+    open_objects = []
 
-        if not force:
+    def track(o):
+        open_objects.append(o)
+        return o
+
+    try:
+        source_file = input_file
+        if tmp:
+            source_file = _temporary_input_copy(input_file)
+            tmp_files.append(source_file)
+
+        # what kind of upgrade does the file need?
+        try:
+            f = fanc.load(source_file)
+        except (ValueError, TypeError):
+            kind = 'old'  # older FAN-C format, not loadable any more
+        else:
             try:
-                f = fanc.load(input_file)
+                if isinstance(f, LegacyHic):
+                    kind = 'legacy'
+                elif isinstance(f, (fanc.ReadPairs, fanc.Hic)):
+                    kind = 'chromosome_table' if f._chromosomes_info is None else 'current'
+                else:
+                    kind = 'current_other'
+            finally:
                 f.close()
 
-                parser.error("Can already load input file. "
-                             "There does not seem to be a need for an upgrade? "
-                             "You can force an upgrade with -f")
-            except (ValueError, TypeError):
-                pass
+        if kind in ('current', 'current_other') and not force:
+            parser.error("Can already load input file. "
+                         "There does not seem to be a need for an upgrade? "
+                         "You can force an upgrade with -f")
 
-        try:
-            old_fanc = fanc.load(input_file, mode='a')
+        if kind in ('chromosome_table', 'current'):
+            # (re-)create the chromosome table, in place or in a copy
+            target_file = source_file
+            if output_file is not None:
+                target_file = _temporary_output_file(output_file) if tmp else output_file
+                if tmp:
+                    tmp_files.append(target_file)
+                shutil.copy(source_file, target_file)
+            logger.info("Updating chromosome info table")
+            with fanc.load(target_file, mode='a') as upgraded:
+                upgraded._update_chromosomes_info()
+            if tmp:
+                shutil.copy(target_file, output_file if output_file is not None else input_file)
+            return
 
-            if isinstance(old_fanc, LegacyHic):
-                import fanc
+        # all other upgrades write a new file
+        if output_file is None:
+            parser.error("Must provide an output file to upgrade this file to the latest FAN-C version!")
+        work_output = output_file
+        if tmp:
+            work_output = _temporary_output_file(output_file)
+            tmp_files.append(work_output)
 
-                if output_file is None:
-                    raise ValueError("Must provide an output file to upgrade to latest Hi-C version!")
+        if kind == 'legacy':
+            old_fanc = track(fanc.load(source_file, mode='r'))
+            new_hic = track(fanc.Hic(file_name=work_output, mode='w'))
+            new_hic.add_regions(old_fanc.regions)
 
-                new_hic = fanc.Hic(file_name=output_file, mode='w')
-                new_hic.add_regions(old_fanc.regions)
+            # edges() of a LegacyHic applies the biases to the stored (corrected)
+            # weights, so dividing by the squared biases gives raw contacts
+            bv = [row['bias']**2 for row in old_fanc.file.get_node('/', 'node_annot').iterrows()]
 
-                bv = [row['bias']**2 for row in old_fanc.file.get_node('/', 'node_annot').iterrows()]
-
-                with RareUpdateProgressBar(prefix="Upgrade", max_value=len(old_fanc.edges)) as pb:
-                    for i, edge in enumerate(old_fanc.edges(lazy=True)):
-                        source = edge.source
-                        sink = edge.sink
-                        weight = int(np.round(edge.weight / bv[source] / bv[sink]))
-                        new_hic.add_edge_simple(source, sink, weight=weight)
-                        pb.update(i)
-                new_hic.flush(update_mappability=False)
-                new_hic.bias_vector(np.sqrt(bv))
-
-                old_fanc.close()
-                new_hic.close()
-                return
-            elif isinstance(old_fanc, fanc.ReadPairs) or isinstance(old_fanc, fanc.Hic):
-                if old_fanc._chromosomes_info is None:
-                    if output_file is not None:
-                        raise ValueError("Can only do upgrade in place for chromosome table")
-                    logger.info("Updating chromosome info table")
-                    old_fanc._update_chromosomes_info()
-                    old_fanc.close()
-                return
-        except (ValueError, TypeError):
-            pass
-
-        file_based = fanc.FileBased(input_file, mode='r')
-        class_id = file_based.meta._classid
-        logger.info("Detected class ID '{}'".format(class_id))
-
-        target_class = None
-        if class_id == 'ACCESSOPTIMISEDHIC' or class_id == 'HIC':
-            target_class = fanc.Hic
-        elif class_id == 'RAOPEAKINFO':
-            target_class = fanc.RaoPeakInfo
+            with RareUpdateProgressBar(prefix="Upgrade", max_value=len(old_fanc.edges)) as pb:
+                for i, edge in enumerate(old_fanc.edges(lazy=True)):
+                    source = edge.source
+                    sink = edge.sink
+                    weight = int(np.round(edge.weight / bv[source] / bv[sink]))
+                    new_hic.add_edge_simple(source, sink, weight=weight)
+                    pb.update(i)
+            new_hic.flush(update_mappability=False)
+            new_hic.bias_vector(np.sqrt(bv))
         else:
-            parser.error("No suitable upgrade method for {} - "
-                         "please consult the developer!".format(class_id))
+            file_based = track(fanc.FileBased(source_file, mode='r'))
+            class_id = file_based.meta._classid
+            logger.info("Detected class ID '{}'".format(class_id))
 
-        bias = [row['bias'] for row in file_based.file.get_node('/', 'node_annot').iterrows()]
+            target_class = None
+            if class_id == 'ACCESSOPTIMISEDHIC' or class_id == 'HIC':
+                target_class = fanc.Hic
+            elif class_id == 'RAOPEAKINFO':
+                target_class = fanc.RaoPeakInfo
+            else:
+                parser.error("No suitable upgrade method for {} - "
+                             "please consult the developer!".format(class_id))
 
-        regions = []
-        nodes_table = file_based.file.get_node('/', 'nodes')
-        try:
-            region_fields = nodes_table.coldescrs
-        except tables.NoSuchNodeError:
-            nodes_table = nodes_table.regions
-            region_fields = nodes_table.coldescrs
+            bias = [row['bias'] for row in file_based.file.get_node('/', 'node_annot').iterrows()]
 
-        for i, row in enumerate(nodes_table.iterrows()):
-            kwargs = {name: row[name] for name in region_fields.keys()}
-            kwargs['bias'] = bias[i]
-            r = fanc.GenomicRegion(**kwargs)
-            regions.append(r)
+            regions = []
+            nodes_table = file_based.file.get_node('/', 'nodes')
+            try:
+                region_fields = nodes_table.coldescrs
+            except tables.NoSuchNodeError:
+                nodes_table = nodes_table.regions
+                region_fields = nodes_table.coldescrs
 
-        edges_table = file_based.file.get_node('/', 'edges')
-        if isinstance(edges_table, tables.Table):
-            edge_fields = edges_table.coldescrs
-        else:
-            edge_fields = edges_table.chrpair_0_0.coldescrs
+            for i, row in enumerate(nodes_table.iterrows()):
+                kwargs = {name: row[name] for name in region_fields.keys()}
+                kwargs['bias'] = bias[i]
+                r = fanc.GenomicRegion(**kwargs)
+                regions.append(r)
 
-        upgraded_hic = target_class(output_file, mode='w',
-                                    additional_region_fields=region_fields,
-                                    additional_edge_fields=edge_fields)
-        upgraded_hic.add_regions(regions, preserve_attributes=False)
+            edges_table = file_based.file.get_node('/', 'edges')
+            if isinstance(edges_table, tables.Table):
+                edge_fields = edges_table.coldescrs
+                edge_tables = [edges_table]
+            else:
+                edge_fields = edges_table.chrpair_0_0.coldescrs
+                edge_tables = list(edges_table)
 
-        if isinstance(edges_table, tables.Table):
-            for row in edges_table.iterrows():
-                kwargs = {name: row[name] for name in edge_fields.keys()}
-                source = kwargs['source']
-                sink = kwargs['sink']
-                weight = kwargs['weight']
-                # uncorrect matrix
-                uncorrected = weight / bias[source] / bias[sink]
-                kwargs['weight'] = uncorrected
-                edge = fanc.Edge(**kwargs)
-                upgraded_hic.add_edge(edge)
-        else:
-            for table in edges_table:
+            upgraded_hic = track(target_class(work_output, mode='w',
+                                              additional_region_fields=region_fields,
+                                              additional_edge_fields=edge_fields))
+            upgraded_hic.add_regions(regions, preserve_attributes=False)
+
+            for table in edge_tables:
                 for row in table.iterrows():
                     kwargs = {name: row[name] for name in edge_fields.keys()}
-                    source = kwargs['source']
-                    sink = kwargs['sink']
-                    weight = kwargs['weight']
-                    # uncorrect matrix
-                    uncorrected = weight / bias[source] / bias[sink]
-                    kwargs['weight'] = uncorrected
-                    edge = fanc.Edge(**kwargs)
-                    upgraded_hic.add_edge(edge)
-        upgraded_hic.flush()
-    finally:
-        if tmp:
-            if output_file is not None and original_output_file is not None:
-                shutil.copy(output_file, original_output_file)
-                os.remove(output_file)
+                    # stored weights are corrected: weight = raw * bias[source] * bias[sink]
+                    kwargs['weight'] = kwargs['weight'] / bias[kwargs['source']] / bias[kwargs['sink']]
+                    upgraded_hic.add_edge(fanc.Edge(**kwargs))
+            upgraded_hic.flush()
+            if hasattr(upgraded_hic, 'bias_vector'):
+                # keep the normalisation
+                upgraded_hic.bias_vector(np.array(bias))
 
-            for file_name in tmp_files:
-                os.remove(file_name)
+        while open_objects:
+            open_objects.pop().close()
+        if tmp:
+            shutil.copy(work_output, output_file)
+    finally:
+        for o in open_objects:
+            try:
+                o.close()
+            except Exception:
+                pass
+        _remove_files(tmp_files)

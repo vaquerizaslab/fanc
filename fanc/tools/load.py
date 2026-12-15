@@ -9,6 +9,14 @@ import tables
 logger = logging.getLogger(__name__)
 
 
+def _open_handlers(file_name):
+    """PyTables file handles currently open for file_name."""
+    try:
+        return set(tables.file._open_files.get_handlers_by_name(file_name))
+    except AttributeError:  # pragma: no cover (PyTables internals)
+        return set()
+
+
 def load(file_name, *args, **kwargs):
     """
     Load a file into your current Python session.
@@ -73,7 +81,15 @@ def load(file_name, *args, **kwargs):
             raise ValueError("{} is a FAN-C file of unknown type '{}' (written by a "
                              "different FAN-C version?)".format(file_name, classid))
         logger.debug("Detected {}".format(cls_))
-        return cls_(file_name=file_name, mode=mode, *args, **kwargs)
+        open_before = _open_handlers(file_name)
+        try:
+            return cls_(file_name=file_name, mode=mode, *args, **kwargs)
+        except Exception:
+            # e.g. a file from an older FAN-C version: close what the
+            # constructor opened before it failed
+            for handler in _open_handlers(file_name) - open_before:
+                handler.close()
+            raise
 
     try:
         with warnings.catch_warnings():

@@ -71,7 +71,8 @@ You can easily export FAN-C Hic objects to a txt file using ``fanc dump``.
 
 If you only pass the Hic object the ``fanc dump``, it will write all Hi-C contacts to
 the command line in a tab-delimited format with the columns: chromosome1, start1, end1,
-chromosome2, start2, end2, weight (number of contacts). If you add a file path as
+chromosome2, start2, end2, weight (number of contacts). Coordinates are BED
+coordinates (0-based starts), also in the regions file. If you add a file path as
 second argument, the data will be written to that file. If you instead pass the Hic file
 and two output files, the first output file will have the matrix entries in sparse notation,
 and the second file will have the Hic regions/bins. You can use ``-S`` to export a full
