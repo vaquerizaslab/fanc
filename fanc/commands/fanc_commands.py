@@ -276,6 +276,28 @@ def map_parser():
     return parser
 
 
+def _temporary_input_copy(file_name):
+    """Temporary copy of an input file, keeping '@' notation and Cooler URIs."""
+    from genomic_regions.files import create_temporary_copy
+    from fanc.compatibility.hictk import split_at_notation, split_uri
+    if os.path.exists(file_name):
+        return create_temporary_copy(file_name)
+    name, _, _ = split_at_notation(file_name)
+    path, group = split_uri(name)
+    copy = create_temporary_copy(path)
+    if group is not None:
+        copy += '::' + group
+    return copy + file_name[len(name):]
+
+
+def _input_file_path(file_name):
+    """File path of an input, without '@' notation or Cooler URI group."""
+    from fanc.compatibility.hictk import split_at_notation, split_uri
+    if os.path.exists(file_name):
+        return file_name
+    return split_uri(split_at_notation(file_name)[0])[0]
+
+
 def map(argv, **kwargs):
     parser = map_parser()
     args = parser.parse_args(argv[2:])
@@ -1464,29 +1486,11 @@ def hic(argv, **kwargs):
         tmp_input_files.append(f.name)
         return f.name
 
-    def temporary_input_copy(file_name):
-        """Temporary copy of an input file, keeping '@' notation and Cooler URIs."""
-        from fanc.compatibility.hictk import split_at_notation, split_uri
-        if os.path.exists(file_name):
-            return create_temporary_copy(file_name)
-        name, _, _ = split_at_notation(file_name)
-        path, group = split_uri(name)
-        copy = create_temporary_copy(path)
-        if group is not None:
-            copy += '::' + group
-        return copy + file_name[len(name):]
-
     def close_object(obj):
         # close once: the finally block closes only what is still open
         obj.close()
         if obj in open_objects:
             open_objects.remove(obj)
-
-    def file_path(file_name):
-        from fanc.compatibility.hictk import split_at_notation, split_uri
-        if os.path.exists(file_name):
-            return file_name
-        return split_uri(split_at_notation(file_name)[0])[0]
 
     original_output_file = None
     output_file = None
@@ -1542,8 +1546,8 @@ def hic(argv, **kwargs):
             input_copies = dict()
             for f in hic_files + pairs_files:
                 if f not in input_copies:
-                    input_copies[f] = temporary_input_copy(f)
-                    tmp_input_files.append(file_path(input_copies[f]))
+                    input_copies[f] = _temporary_input_copy(f)
+                    tmp_input_files.append(_input_file_path(input_copies[f]))
             hic_files = [input_copies[f] for f in hic_files]
             pairs_files = [input_copies[f] for f in pairs_files]
             if output_file is not None:
@@ -2795,7 +2799,8 @@ def loops_parser():
         nargs='?',
         help='Output file. If input file is already '
              'a FAN-C compatible loops object, filtering '
-             'can also be done in place.'
+             'can also be done in place (with -tmp, the '
+             'input is replaced only after successful filtering).'
     )
 
     parser.add_argument(
@@ -3036,7 +3041,8 @@ def loops_parser():
         '-b', '--bedpe', dest='bedpe',
         help='BEDPE output file. When set, merged loops '
              'will be written to this file after all '
-             'filtering steps have completed.'
+             'filtering steps have completed. Requires merged '
+             'peaks (-j, or merged peaks as input).'
     )
 
     parser.add_argument(
@@ -3109,37 +3115,92 @@ def loops(argv, **kwargs):
         parser.error("Output file {} exists! Use -f to force "
                      "overwriting it!".format(output_file))
 
+    if width is not None and peak_size is not None and width <= peak_size:
+        parser.error("The neighborhood width (-w) must be larger than the peak size (-p)")
+
     import fanc
     import fanc.peaks
     import shutil
     from genomic_regions.files import create_temporary_output
 
-    tmp_input_files = []
+    pixel_filters = rh_filter or min_dist is not None or min_observed is not None or any(
+        cutoff is not None for cutoff in (
+            fdr_cutoff_global, fdr_cutoff_donut, fdr_cutoff_horizontal, fdr_cutoff_vertical,
+            fdr_cutoff_lower_left, mappability_cutoff_global, mappability_cutoff_donut,
+            mappability_cutoff_horizontal, mappability_cutoff_vertical, mappability_cutoff_lower_left,
+            enrichment_cutoff_global, enrichment_cutoff_donut, enrichment_cutoff_horizontal,
+            enrichment_cutoff_vertical, enrichment_cutoff_lower_left))
+    merged_filters = remove_singlets or fdr_sum is not None
 
-    original_output_file = output_file
-    if tmp:
-        tmp = False
-        if output_file is not None:
-            output_file = create_temporary_output(output_file)
-        tmp = True
+    tmp_files = []
+    open_objects = []
 
-    matrix = None
+    def temporary_file(suffix='.peaks'):
+        file_name = create_temporary_output(suffix)
+        tmp_files.append(file_name)
+        return file_name
+
+    def load(file_name, mode='r'):
+        o = fanc.load(file_name, mode=mode)
+        open_objects.append(o)
+        return o
+
+    def close(o):
+        open_objects.remove(o)
+        o.close()
+
+    def writable_copy(o, source_file, target_file):
+        """Close o and open a writable copy of source_file at target_file."""
+        close(o)
+        if target_file != source_file:
+            shutil.copy(source_file, target_file)
+        return load(target_file, mode='a')
+
+    publish = None  # (temporary file, destination) after success (-tmp)
     try:
-        matrix = fanc.load(input_file, mode='r', tmpdir=tmp)
+        # the file that is read (a temporary copy with -tmp)
+        source_file = input_file
+        if tmp:
+            source_file = _temporary_input_copy(input_file)
+            tmp_files.append(_input_file_path(source_file))
+
+        try:
+            matrix = load(source_file)
+        except ValueError:
+            parser.error("Cannot load {} (not a Hi-C matrix or FAN-C peaks file)".format(input_file))
         is_rh_peaks = isinstance(matrix, fanc.peaks.RaoPeakInfo)
         is_merged_peaks = isinstance(matrix, fanc.peaks.PeakInfo)
-        is_matrix = isinstance(matrix, fanc.matrix.RegionMatrixContainer)
 
-        if not is_matrix:
+        if not isinstance(matrix, fanc.matrix.RegionMatrixContainer):
             parser.error("Input type {} not supported".format(type(matrix)))
+        is_matrix = not is_rh_peaks and not is_merged_peaks
 
-        if (merge and not is_merged_peaks) or (is_matrix and not is_rh_peaks and not is_merged_peaks):
+        if is_matrix or (merge and not is_merged_peaks):
             if output_file is None:
                 parser.error("Must provide output file when calling or merging peaks!")
 
+        if bedpe_file is not None and not merge and not is_merged_peaks:
+            parser.error("BEDPE export (-b) requires merged peaks: use -j to merge pixels into peaks")
+
+        if is_matrix and chromosomes is not None:
+            unknown = [c for c in chromosomes if c not in matrix.chromosomes()]
+            if len(unknown) > 0:
+                parser.error("Chromosome(s) not found in {}: {}".format(input_file, ", ".join(unknown)))
+
+        # result file (a temporary file with -tmp); without output
+        # file, existing peaks are modified in place
+        if output_file is not None:
+            result_file = output_file
+            if tmp:
+                result_file = temporary_file(os.path.splitext(output_file)[1])
+                publish = (result_file, output_file)
+        else:
+            result_file = source_file
+            if tmp and (pixel_filters if is_rh_peaks else merged_filters):
+                publish = (source_file, input_file)
+
         # perform pixel loop probability estimate
-        ran_peak_calling = False
-        if is_matrix and not is_rh_peaks and not is_merged_peaks:
+        if is_matrix:
             pk = fanc.peaks.RaoPeakCaller(p=peak_size, w_init=width, min_locus_dist=peak_size,
                                           n_processes=threads, slice_size=batch_size,
                                           cluster=sge, min_mappable_fraction=0.0,
@@ -3149,26 +3210,22 @@ def loops(argv, **kwargs):
             else:
                 chromosome_pairs = None
 
-            if not merge:
-                o = output_file
-            else:
-                o = create_temporary_output('test.peaks')
-                tmp_input_files.append(o)
-
-            peaks = pk.call_peaks(matrix, chromosome_pairs=chromosome_pairs, file_name=o)
-            matrix.close()
+            pixels_file = temporary_file() if merge else result_file
+            peaks = pk.call_peaks(matrix, chromosome_pairs=chromosome_pairs, file_name=pixels_file)
+            open_objects.append(peaks)
+            close(matrix)
             matrix = peaks
             is_rh_peaks = True
-            ran_peak_calling = True
+        elif is_rh_peaks:
+            if merge:
+                if pixel_filters:
+                    # filter a copy: the pixels are only an intermediate result
+                    matrix = writable_copy(matrix, source_file, temporary_file())
+            elif output_file is not None or pixel_filters:
+                matrix = writable_copy(matrix, source_file, result_file)
 
         # filter pixels based on loop probability
-        if is_rh_peaks and not is_merged_peaks:
-            if not ran_peak_calling and not merge and output_file is not None:
-                matrix.close()
-                import shutil
-                shutil.copy(matrix.file.filename, output_file)
-                matrix = fanc.load(output_file, mode='a')
-
+        if is_rh_peaks and pixel_filters:
             filters = []
             if (fdr_cutoff_global is not None or fdr_cutoff_donut is not None or
                     fdr_cutoff_horizontal is not None or fdr_cutoff_lower_left is not None or
@@ -3181,7 +3238,7 @@ def loops(argv, **kwargs):
                                                       fdr_v_cutoff=fdr_cutoff_vertical,
                                                       mask=fdr_mask)
                 filters.append(fdr_filter)
-            
+
             if (mappability_cutoff_global is not None or
                     mappability_cutoff_donut is not None or
                     mappability_cutoff_horizontal is not None or
@@ -3196,7 +3253,7 @@ def loops(argv, **kwargs):
                     mappability_v_cutoff=mappability_cutoff_vertical,
                     mask=mappability_mask)
                 filters.append(mappability_filter)
-                
+
             if (enrichment_cutoff_global is not None or
                     enrichment_cutoff_donut is not None or
                     enrichment_cutoff_horizontal is not None or
@@ -3236,15 +3293,17 @@ def loops(argv, **kwargs):
                 matrix.run_queued_filters()
 
         if merge and not is_merged_peaks:
-            merged_peaks = matrix.merged_peaks(output_file, euclidian_distance=merge_distance)
-            matrix.close()
+            merged_peaks = matrix.merged_peaks(result_file, euclidian_distance=merge_distance)
+            open_objects.append(merged_peaks)
+            close(matrix)
             matrix = merged_peaks
-            is_merged_peaks = True
+        elif is_merged_peaks and (output_file is not None or merged_filters):
+            matrix = writable_copy(matrix, source_file, result_file)
 
-        if is_merged_peaks:
+        if isinstance(matrix, fanc.peaks.PeakInfo):
             filters = []
             if remove_singlets:
-                mask = matrix.add_mask_description('rao', 'Mask singlet peaks'
+                mask = matrix.add_mask_description('rao', 'Mask singlet peaks '
                                                           'with a q-value sum > .02')
                 rao_filter = fanc.peaks.RaoMergedPeakFilter(mask=mask)
                 filters.append(rao_filter)
@@ -3259,20 +3318,23 @@ def loops(argv, **kwargs):
                     matrix.filter(f, queue=True)
                 matrix.run_queued_filters()
 
-        if is_merged_peaks and bedpe_file is not None:
-            logger.info("Exporting to BEDPE")
-            matrix.to_bedpe(bedpe_file)
+            if bedpe_file is not None:
+                logger.info("Exporting to BEDPE")
+                matrix.to_bedpe(bedpe_file)
 
+        close(matrix)
+        if publish is not None:
+            shutil.copy(*publish)
     finally:
-        if matrix is not None:
-            matrix.close()
+        for o in open_objects:
+            try:
+                o.close()
+            except Exception:
+                pass
 
-        for tmp_input_file in tmp_input_files:
-            os.remove(tmp_input_file)
-
-        if tmp and output_file is not None and original_output_file is not None:
-            shutil.copy(output_file, original_output_file)
-            os.remove(output_file)
+        for tmp_file in tmp_files:
+            if os.path.exists(tmp_file):
+                os.remove(tmp_file)
 
 
 def overlap_peaks_parser():
@@ -3320,6 +3382,7 @@ def overlap_peaks(argv, **kwargs):
 
     args = parser.parse_args(argv[2:])
 
+    import fanc
     import fanc.peaks as kn
     from genomic_regions.files import create_temporary_copy
 
@@ -3330,40 +3393,49 @@ def overlap_peaks(argv, **kwargs):
         names = args.names
 
     if len(original_input_paths) < 2:
-        raise ValueError("Need 2 or more inputs.")
+        parser.error("Need 2 or more inputs.")
     if len(names) != len(original_input_paths):
-        raise ValueError("Number of inputs and names is different.")
+        parser.error("Number of inputs ({}) and names ({}) is different.".format(
+            len(original_input_paths), len(names)))
     if len(set(names)) < len(names):
-        raise ValueError("Names not unique.")
+        parser.error("Names not unique ({}). Use -n to name the "
+                     "samples.".format(", ".join(names)))
+    if args.distance is not None and args.distance < 0:
+        parser.error("The distance (-d) must not be negative")
 
-    # copy file if required
-    if args.tmp:
-        logger.info("Copying data to temporary file...")
-        input_paths = [create_temporary_copy(i) for i in original_input_paths]
-    else:
-        input_paths = original_input_paths
-    import fanc
+    tmp_files = []
+    peaks = []
+    merged = dict()
+    try:
+        for path in original_input_paths:
+            if args.tmp:
+                logger.info("Copying data to temporary file...")
+                path = create_temporary_copy(path)
+                tmp_files.append(path)
+            p = fanc.load(path, mode="r")
+            peaks.append(p)
+            if not isinstance(p, kn.PeakInfo):
+                parser.error("{} is not a merged peaks file. Merge pixels into peaks "
+                             "with 'fanc loops -j' first.".format(path))
 
-    peaks = [fanc.load(i, mode="r") for i in input_paths]
+        distance = peaks[0].bin_size * 3 if args.distance is None else args.distance
 
-    if not args.distance:
-        distance = peaks[0].bin_size*3
-    else:
-        distance = args.distance
+        stats, merged = kn.overlap_peaks({n: p for n, p in zip(names, peaks)}, max_distance=distance)
 
-    stats, merged = kn.overlap_peaks({n: p for n, p in zip(names, peaks)}, max_distance=distance)
-
-    if args.tmp:
-        for i in input_paths:
-            os.remove(i)
-
-    output_path = os.path.expanduser(args.output)
-    logger.info("Writing files...")
-    if not os.path.exists(output_path):
-        os.makedirs(output_path)
-    for name_set, peaks in merged.items():
-        peaks.file.copy_file(os.path.join(output_path, "_".join(n for n in names if n in name_set) + ".peaks"), overwrite=True)
-    stats.to_csv(os.path.join(output_path, "stats_" + "_".join(names) + ".tsv"), sep="\t", index=False)
+        output_path = os.path.expanduser(args.output)
+        logger.info("Writing files...")
+        if not os.path.exists(output_path):
+            os.makedirs(output_path)
+        for name_set, overlap in merged.items():
+            overlap.file.copy_file(os.path.join(output_path, "_".join(n for n in names if n in name_set) +
+                                                ".peaks"), overwrite=True)
+        stats.to_csv(os.path.join(output_path, "stats_" + "_".join(names) + ".tsv"), sep="\t", index=False)
+    finally:
+        for p in peaks + list(merged.values()):
+            p.close()
+        for tmp_file in tmp_files:
+            if os.path.exists(tmp_file):
+                os.remove(tmp_file)
 
     logger.info("All done.")
 

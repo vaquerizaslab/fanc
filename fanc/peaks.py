@@ -1381,56 +1381,61 @@ class RaoPeakCaller(object):
         logger.info("Initial parameter values: p=%d, w=%d" % (p, w_init))
 
         peaks = RaoPeakInfo(file_name, mode='w')
-        peaks.add_regions(hic.regions, preserve_attributes=False)
+        try:
+            peaks.add_regions(hic.regions, preserve_attributes=False)
 
-        # expected values
-        if intra_expected is None:
-            logger.info("Calculating intra-chromosomal expected values...")
-            _, intra_expected, _ = hic.expected_values()
+            # expected values
+            if intra_expected is None:
+                logger.info("Calculating intra-chromosomal expected values...")
+                _, intra_expected, _ = hic.expected_values()
+                logger.info("Done.")
+
+            # mappability
+            mappable = hic.mappable()
+
+            logger.info("Obtaining bias vector...")
+            c = hic.bias_vector()
             logger.info("Done.")
 
-        # mappability
-        mappable = hic.mappable()
+            # lambda chunks container
+            observed_chunk_distribution = dict()
+            for e_type in _NEIGHBOURHOODS:
+                observed_chunk_distribution[e_type] = defaultdict(lambda: defaultdict(int))
 
-        logger.info("Obtaining bias vector...")
-        c = hic.bias_vector()
-        logger.info("Done.")
+            # start processing chromosome pairs
+            if chromosome_pairs is None:
+                chromosome_pairs = [(chromosome, chromosome) for chromosome in hic.chromosomes()]
 
-        # lambda chunks container
-        observed_chunk_distribution = dict()
-        for e_type in _NEIGHBOURHOODS:
-            observed_chunk_distribution[e_type] = defaultdict(lambda: defaultdict(int))
+            chromosome_bins = hic.chromosome_bins
+            if self.n_processes > 1 and not self._drmaa_present():
+                self._pool = mp.get_context('spawn').Pool(self.n_processes)
+            try:
+                for chromosome1, chromosome2 in chromosome_pairs:
+                    if chromosome1 != chromosome2:
+                        continue
+                    logger.info("Processing %s-%s" % (chromosome1, chromosome2))
 
-        # start processing chromosome pairs
-        if chromosome_pairs is None:
-            chromosome_pairs = [(chromosome, chromosome) for chromosome in hic.chromosomes()]
+                    start1, end1 = chromosome_bins[chromosome1]
+                    self._find_peaks_intra_chromosome(hic, chromosome1, intra_expected[chromosome1],
+                                                      c[start1:end1], peaks, mappable[start1:end1], start1,
+                                                      observed_chunk_distribution, w_init, p,
+                                                      min_locus_dist, max_w)
+            finally:
+                if self._pool is not None:
+                    self._pool.close()
+                    self._pool.join()
+                    self._pool = None
+            peaks.flush()
 
-        chromosome_bins = hic.chromosome_bins
-        if self.n_processes > 1 and not self._drmaa_present():
-            self._pool = mp.get_context('spawn').Pool(self.n_processes)
-        try:
-            for chromosome1, chromosome2 in chromosome_pairs:
-                if chromosome1 != chromosome2:
-                    continue
-                logger.info("Processing %s-%s" % (chromosome1, chromosome2))
+            # calculate fdrs
+            logger.info("Finding FDR cutoffs...")
+            fdr_cutoffs = RaoPeakCaller._get_fdr_cutoffs(observed_chunk_distribution)
+            RaoPeakCaller._assign_fdrs(peaks, fdr_cutoffs)
+            peaks.flush()
 
-                start1, end1 = chromosome_bins[chromosome1]
-                self._find_peaks_intra_chromosome(hic, chromosome1, intra_expected[chromosome1],
-                                                  c[start1:end1], peaks, mappable[start1:end1], start1,
-                                                  observed_chunk_distribution, w_init, p,
-                                                  min_locus_dist, max_w)
-        finally:
-            if self._pool is not None:
-                self._pool.close()
-                self._pool.join()
-                self._pool = None
-        peaks.flush()
-
-        # calculate fdrs
-        logger.info("Finding FDR cutoffs...")
-        fdr_cutoffs = RaoPeakCaller._get_fdr_cutoffs(observed_chunk_distribution)
-        RaoPeakCaller._assign_fdrs(peaks, fdr_cutoffs)
-        peaks.flush()
+        except BaseException:
+            peaks.close()
+            raise
 
         return peaks
 
