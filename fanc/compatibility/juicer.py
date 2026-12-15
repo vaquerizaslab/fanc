@@ -6,7 +6,6 @@ Juicer files are read with :mod:`hictkpy` (see
 FAN-C read pairs (:func:`~to_juicer`) uses juicer_tools.
 """
 import gzip
-import io
 import logging
 import os
 import shutil
@@ -19,7 +18,6 @@ from deprecated import deprecated
 from ..config import config
 from ..hic import Hic
 from ..pairs import ReadPairs
-from ..regions import Genome
 from ..tools.general import RareUpdateProgressBar
 from .hictk import HictkHic, is_hictk_file
 
@@ -39,184 +37,187 @@ def is_juicer(file_name):
 
 @deprecated(reason="Outdated API - use matrix copying instead! (fanc hic "
                    "--deepcopy on the cmd line or matrix.copy()) in the API")
-def convert_juicer_to_hic(juicer_file, genome_file, resolution, juicer_tools_jar_path=None,
+def convert_juicer_to_hic(juicer_file, genome_file=None, resolution=None, juicer_tools_jar_path=None,
                           norm='NONE', output_file=None, inter_chromosomal=True,
                           chromosomes=None):
-    if juicer_tools_jar_path is None:
-        juicer_tools_jar_path = config.juicer_tools_jar_path
-    if juicer_tools_jar_path is None:
-        raise ValueError("Just must provide the juicer tools jar path or set it in fanc.conf!")
+    """
+    Convert a Juicer .hic file to a FAN-C :class:`~fanc.Hic` object.
 
-    hic = Hic(file_name=output_file, mode='w')
+    The .hic file is read with hictkpy (see :class:`~JuicerHic`); juicer_tools
+    and Java are not needed. The raw contacts are copied, and the
+    normalisation ``norm`` (e.g. 'KR', 'VC', 'SCALE') is stored as the bias
+    vector of the new object, with regions lacking a normalisation weight
+    marked invalid. 'NONE' copies the raw matrix without biases.
 
-    # regions
-    logger.info("Building genome {}".format(genome_file))
-    genome = Genome.from_string(genome_file)
-    regions = genome.get_regions(resolution, chromosomes=chromosomes)
-    hic.add_regions(regions)
-    genome.close()
-    regions.close()
+    :param juicer_file: Path to the .hic file
+    :param genome_file: Unused (the regions are read from the .hic file).
+                        Kept for backwards compatibility.
+    :param resolution: Resolution in base pairs
+    :param juicer_tools_jar_path: Unused, kept for backwards compatibility
+    :param norm: Normalisation stored as bias vector
+    :param output_file: Path to the output file (default: in memory)
+    :param inter_chromosomal: If False, do not copy inter-chromosomal contacts
+    :param chromosomes: Only copy these chromosomes, in this order
+    :return: :class:`~fanc.Hic`
+    """
+    with JuicerHic(juicer_file, resolution=resolution, norm=norm) as juicer:
+        if chromosomes is None:
+            chromosomes = juicer.chromosomes()
+        else:
+            missing = [c for c in chromosomes if c not in juicer.chromosome_bins]
+            if len(missing) > 0:
+                raise ValueError("Chromosomes {} not found in {} (available: {})".format(
+                    ", ".join(missing), juicer_file, ", ".join(juicer.chromosomes())))
 
-    if chromosomes is None:
-        chromosomes = hic.chromosomes()
-    chromosome_bins = hic.chromosome_bins
+        order = []
+        for chromosome in chromosomes:
+            start, end = juicer.chromosome_bins[chromosome]
+            order.extend(range(start, end))
+        ix_converter = {ix: i for i, ix in enumerate(order)}
+        order = np.array(order, dtype=np.int64)
 
-    logger.info("Extracting edges from hic file")
-    nan_counter = 0
-    for i in range(len(chromosomes)):
-        chromosome1 = chromosomes[i]
-        offset1 = chromosome_bins[chromosome1][0]
+        hic = Hic(file_name=output_file, mode='w')
+        try:
+            hic.add_regions([juicer.regions[int(ix)] for ix in order], preserve_attributes=False)
 
-        for j in range(i, len(chromosomes)):
-            if i != j and not inter_chromosomal:
-                continue
-            chromosome2 = chromosomes[j]
-            offset2 = chromosome_bins[chromosome2][0]
+            logger.info("Copying contacts from {}".format(juicer_file))
+            for i in range(len(chromosomes)):
+                for j in range(i, len(chromosomes)):
+                    if i != j and not inter_chromosomal:
+                        continue
+                    for edge in juicer.edges((chromosomes[i], chromosomes[j]), lazy=True,
+                                             norm=False, check_valid=False):
+                        source, sink = ix_converter[edge.source], ix_converter[edge.sink]
+                        if sink < source:
+                            source, sink = sink, source
+                        hic.add_edge_simple(source, sink, weight=edge.weight)
+            hic.flush(update_mappability=False)
 
-            logger.info("{} -- {}".format(chromosome1, chromosome2))
-
-            juicer_command = ['java', '-jar', juicer_tools_jar_path,
-                              'dump', 'observed', norm, juicer_file,
-                              chromosome1, chromosome2, 'BP', str(resolution)]
-
-            juicer_process = subprocess.Popen(juicer_command, stdout=subprocess.PIPE)
-
-            for line in juicer_process.stdout:
-                fields = line.rstrip().split()
-
-                try:
-                    start, end, weight = int(fields[0]), int(fields[1]), float(fields[2])
-                except ValueError:
-                    continue
-
-                start_ix = int(start / resolution) + offset1
-                end_ix = int(end / resolution) + offset2
-                if start_ix > end_ix:
-                    start_ix, end_ix = end_ix, start_ix
-
-                if not np.isfinite(weight):
-                    nan_counter += 1
-                    continue
-
-                hic.add_edge([start_ix, end_ix, weight], check_nodes_exist=False)
-
-    hic.flush()
-
-    if nan_counter > 0:
-        logger.warning("{} contacts could not be imported, "
-                       "because they had non-finite values.".format(nan_counter))
-
+            hic.region_data('valid', juicer.mappable()[order])
+            if juicer.normalisation != 'NONE':
+                hic.bias_vector(juicer.bias_vector()[order])
+            hic.flush(update_mappability=False)
+        except BaseException:
+            hic.close()
+            raise
     return hic
 
 
 def to_juicer(pairs, juicer_file, juicer_tools_jar_path=None,
               resolutions=None, fragment_map=False, tmp=False,
               verbose=False, gzip_intermediates=True):
-    tmpdir = None if not tmp else tempfile.mkdtemp()
+    """
+    Convert FAN-C read pairs to a Juicer .hic file with juicer_tools pre.
+
+    The read pairs are written in Juicer's short format
+    (``<str1> <chr1> <pos1> <frag1> <str2> <chr2> <pos2> <frag2>``) to a
+    temporary file, which is passed to ``juicer_tools pre`` together with a
+    chromosome sizes file.
+
+    :param pairs: :class:`~fanc.ReadPairs` or list of :class:`~fanc.ReadPairs`
+                  (with identical regions)
+    :param juicer_file: Path to the output .hic file
+    :param juicer_tools_jar_path: Path to the juicer_tools .jar file. Default:
+                                  juicer_tools_jar_path in fanc.conf
+    :param resolutions: Resolutions in bp (default: juicer_tools defaults)
+    :param fragment_map: If True, also write fragment resolutions using a
+                         restriction site file built from the regions
+    :param tmp: If True, juicer_tools uses the temporary working directory
+                for its own temporary files (``pre -t``)
+    :param verbose: Run juicer_tools in verbose mode
+    :param gzip_intermediates: Gzip the temporary pairs file
+    :return: :class:`~JuicerHic`
+    """
+    if juicer_tools_jar_path is None:
+        juicer_tools_jar_path = config.juicer_tools_jar_path
+    if juicer_tools_jar_path is None:
+        raise ValueError("You must provide the juicer tools jar path or set it in fanc.conf!")
+
+    # check that juicer tools can be executed
+    if not os.path.exists(juicer_tools_jar_path):
+        raise ValueError("{} does not exist or is unreadable".format(juicer_tools_jar_path))
+
+    help_command = ['java', '-jar', juicer_tools_jar_path, '-h']
+    logger.debug("Testing juicer: {}".format(" ".join(help_command)))
+    res = subprocess.call(help_command)
+    if res != 0:
+        raise RuntimeError("juicer had nonzero exit status ({})! It looks like your .jar "
+                           "path is wrong or Java is not installed correctly.".format(res))
+
+    if isinstance(pairs, ReadPairs):
+        pairs = [pairs]
+
+    chromosomes = pairs[0].chromosomes()
+
+    workdir = tempfile.mkdtemp()
     try:
-        if juicer_tools_jar_path is None:
-            juicer_tools_jar_path = config.juicer_tools_jar_path
-        if juicer_tools_jar_path is None:
-            raise ValueError("Just must provide the juicer tools jar path or set it in fanc.conf!")
-
-        # check that juicer tools can be executed
-        if not os.path.exists(juicer_tools_jar_path):
-            raise ValueError("{} does not exist or is unreadable".format(juicer_tools_jar_path))
-
-        help_command = ['java', '-jar', juicer_tools_jar_path, '-h']
-        logger.debug("Testing juicer: {}".format(" ".join(help_command)))
-        res = subprocess.call(help_command)
-        if res != 0:
-            raise RuntimeError("juicer had nonzero exit status ({})! "
-                               "It looks like your .jar path is either wrong ".format(res))
-
-        if isinstance(pairs, ReadPairs):
-            pairs = [pairs]
-
-        chromosomes = pairs[0].chromosomes()
-
-        with tempfile.NamedTemporaryFile(suffix='.chrom.sizes', mode='w', delete=False) as chrom_sizes_file:
-            logger.info("Writing chromosome sizes")
+        chrom_sizes_file = os.path.join(workdir, 'genome.chrom.sizes')
+        logger.info("Writing chromosome sizes")
+        with open(chrom_sizes_file, 'w') as f:
             for chromosome, size in pairs[0].chromosome_lengths.items():
-                chrom_sizes_file.write("{}\t{}\n".format(chromosome, size))
-            chrom_sizes_file.flush()
+                f.write("{}\t{}\n".format(chromosome, size))
 
-            # make restriction site file
-            with tempfile.NamedTemporaryFile(prefix="re_sites_", suffix='.txt', mode='w', dir=tmpdir) as re_file:
-                logger.info("Making restriction map")
+        re_file = None
+        if fragment_map:
+            # restriction site file: positions of the sites (fragment ends) per chromosome
+            re_file = os.path.join(workdir, 're_sites.txt')
+            logger.info("Making restriction map")
+            with open(re_file, 'w') as f:
                 for chromosome in chromosomes:
-                    re_sites = []
-                    for region in pairs[0].regions(chromosome, lazy=True):
-                        re_sites.append(str(region.end))
-                    re_file.write("{} {}\n".format(chromosome, " ".join(re_sites)))
-                re_file.flush()
+                    re_sites = [str(region.end) for region in pairs[0].regions(chromosome, lazy=True)]
+                    f.write("{} {}\n".format(chromosome, " ".join(re_sites)))
 
-                logger.info("Writing pairs")
-                chromosome_pairs = []
-                for chri, chromosome1 in enumerate(chromosomes):
-                    for chrj in range(chri, len(chromosomes)):
-                        chromosome2 = chromosomes[chrj]
-                        chromosome_pairs.append((chromosome1, chromosome2))
-                
-                suffix = '.txt.gz' if gzip_intermediates else '.txt'
-                with tempfile.NamedTemporaryFile(prefix='reads_', suffix=suffix, dir=tmpdir, mode='wb') as f:
-                    f.flush()
-                    if gzip_intermediates:
-                        fgz = gzip.GzipFile(mode='wb', fileobj=f)
-                    else:
-                        fgz = io.BufferedWriter(f)
+        logger.info("Writing pairs")
+        chromosome_pairs = []
+        for chri, chromosome1 in enumerate(chromosomes):
+            for chrj in range(chri, len(chromosomes)):
+                chromosome_pairs.append((chromosome1, chromosomes[chrj]))
 
-                    with RareUpdateProgressBar(max_value=len(chromosome_pairs), prefix='Pairs') as pb:
-                        for pair_ix, chromosome_pair in enumerate(chromosome_pairs):
-                            for p in pairs:
-                                for pair in p.pairs(chromosome_pair, lazy=True):
-                                    if pair.left.fragment.chromosome <= pair.right.fragment.chromosome:
-                                        fgz.write("{} {} {} {} {} {} {} {}\n".format(
-                                            1 if pair.left.strand == -1 else 0,
-                                            pair.left.fragment.chromosome,
-                                            pair.left.position,
-                                            pair.left.fragment.ix,
-                                            1 if pair.right.strand == -1 else 0,
-                                            pair.right.fragment.chromosome,
-                                            pair.right.position,
-                                            pair.right.fragment.ix
-                                        ).encode('utf-8'))
-                                    else:
-                                        fgz.write("{} {} {} {} {} {} {} {}\n".format(
-                                            1 if pair.right.strand == -1 else 0,
-                                            pair.right.fragment.chromosome,
-                                            pair.right.position,
-                                            pair.right.fragment.ix,
-                                            1 if pair.left.strand == -1 else 0,
-                                            pair.left.fragment.chromosome,
-                                            pair.left.position,
-                                            pair.left.fragment.ix
-                                        ).encode('utf-8'))
-                            pb.update(pair_ix)
-                            
-                    if gzip_intermediates:
-                        fgz.close()
-                    f.flush()
+        reads_file = os.path.join(workdir, 'reads.txt.gz' if gzip_intermediates else 'reads.txt')
+        if gzip_intermediates:
+            out = gzip.open(reads_file, 'wb', compresslevel=1)
+        else:
+            out = open(reads_file, 'wb')
+        try:
+            # Juicer fragment numbers count from the first fragment of each chromosome
+            fragment_offsets = [{c: start for c, (start, _) in p.chromosome_bins.items()} for p in pairs]
 
-                    pre_command = ['java', '-jar', juicer_tools_jar_path, 'pre']
-                    if fragment_map:
-                        pre_command += ['-f', re_file.name]
-                    if resolutions is not None:
-                        pre_command += ['-r', ",".join([str(r) for r in resolutions])]
-                    if tmp:
-                        pre_command += ['-t', tmpdir]
-                    if verbose:
-                        pre_command.append('-v')
-                    pre_command += [f.name, juicer_file, chrom_sizes_file.name]
+            def read_fields(read, offsets):
+                chromosome = read.fragment.chromosome
+                return (1 if read.strand == -1 else 0, chromosome, read.position,
+                        read.fragment.ix - offsets[chromosome])
 
-                    logger.info("Making Juicer file: {}".format(" ".join(pre_command)))
-                    res = subprocess.call(pre_command)
-                    if res != 0:
-                        raise RuntimeError("juicer pre had nonzero exit status ({})!".format(res))
-        return JuicerHic(juicer_file)
+            with RareUpdateProgressBar(max_value=len(chromosome_pairs), prefix='Pairs') as pb:
+                for pair_ix, chromosome_pair in enumerate(chromosome_pairs):
+                    for p, offsets in zip(pairs, fragment_offsets):
+                        for pair in p.pairs(chromosome_pair, lazy=True):
+                            left = read_fields(pair.left, offsets)
+                            right = read_fields(pair.right, offsets)
+                            if left[1] > right[1]:
+                                left, right = right, left
+                            out.write("{} {} {} {} {} {} {} {}\n".format(*(left + right)).encode('utf-8'))
+                    pb.update(pair_ix)
+        finally:
+            out.close()
+
+        pre_command = ['java', '-jar', juicer_tools_jar_path, 'pre']
+        if re_file is not None:
+            pre_command += ['-f', re_file]
+        if resolutions is not None:
+            pre_command += ['-r', ",".join([str(r) for r in resolutions])]
+        if tmp:
+            pre_command += ['-t', workdir]
+        if verbose:
+            pre_command.append('-v')
+        pre_command += [reads_file, juicer_file, chrom_sizes_file]
+
+        logger.info("Making Juicer file: {}".format(" ".join(pre_command)))
+        res = subprocess.call(pre_command)
+        if res != 0:
+            raise RuntimeError("juicer pre had nonzero exit status ({})!".format(res))
     finally:
-        if tmpdir is not None:
-            shutil.rmtree(tmpdir)
+        shutil.rmtree(workdir, ignore_errors=True)
+    return JuicerHic(juicer_file)
 
 
 class JuicerHic(HictkHic):

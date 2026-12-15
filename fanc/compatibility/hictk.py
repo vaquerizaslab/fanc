@@ -29,7 +29,7 @@ import warnings
 import numpy as np
 from genomic_regions import GenomicRegion
 
-from ..matrix import RegionMatrixContainer, Edge
+from ..matrix import RegionMatrixContainer, Edge, _is_index
 from ..tools.files import tmp_file_name
 from ..tools.general import str_to_int
 
@@ -46,6 +46,10 @@ def split_at_notation(file_name):
     Split FAN-C's ``<file>@<resolution>[@<normalisation>]`` notation.
 
     The notation is only parsed if ``file_name`` is not an existing path.
+    The resolution may be empty to only choose a normalisation
+    (``<file>@@<normalisation>``), and ``<file>`` may be a Cooler URI
+    (``<path>::<group>``). If ``<file>`` itself contains '@' (e.g. in a
+    directory name), the split whose file part is an existing file is used.
 
     :return: tuple (file name, resolution or None, normalisation or None)
     """
@@ -53,15 +57,21 @@ def split_at_notation(file_name):
         return file_name, None, None
 
     fields = file_name.split('@')
-    if len(fields) == 2:
-        file_name, resolution = fields
-        norm = None
-    elif len(fields) == 3:
-        file_name, resolution, norm = fields
-    else:
-        raise ValueError("Too many fields for '@' notation in {} "
-                         "(expected <file>@<resolution>[@<normalisation>])".format(file_name))
-    return file_name, str_to_int(resolution), norm or None
+    n_spec = None
+    for n in (2, 1):
+        if len(fields) > n and os.path.isfile(split_uri('@'.join(fields[:-n]))[0]):
+            n_spec = n
+            break
+    if n_spec is None:
+        if len(fields) > 3:
+            raise ValueError("Too many fields for '@' notation in {} "
+                             "(expected <file>@<resolution>[@<normalisation>])".format(file_name))
+        n_spec = len(fields) - 1
+
+    spec = fields[-n_spec:]
+    resolution = str_to_int(spec[0]) if spec[0] else None
+    norm = (spec[1] or None) if len(spec) > 1 else None
+    return '@'.join(fields[:-n_spec]), resolution, norm
 
 
 def split_uri(file_name):
@@ -119,7 +129,10 @@ def is_hictk_file(file_name, kinds=('hic', 'mcool', 'cool')):
     kind = _file_kind(path)
     if kind is None or kind not in kinds:
         return False
-    if group is not None and kind != 'hic':
+    if group is not None:
+        if kind == 'hic':
+            # .hic files have no groups
+            return False
         try:
             return bool(_hictkpy().is_cooler(file_name))
         except RuntimeError:
@@ -251,7 +264,6 @@ class HictkHic(RegionMatrixContainer):
                      :func:`~HictkHic._default_normalisation`.
         """
         RegionMatrixContainer.__init__(self)
-        hictkpy = _hictkpy()
 
         file_name = os.path.expanduser(file_name)
         file_name, at_resolution, at_norm = split_at_notation(file_name)
@@ -278,6 +290,7 @@ class HictkHic(RegionMatrixContainer):
             raise ValueError("File {} does not exist".format(path))
 
         self.tmp_file_name = None
+        self._file = None
         if tmpdir is not None and not (isinstance(tmpdir, bool) and not tmpdir):
             logger.info("Working in temporary directory...")
             if isinstance(tmpdir, bool):
@@ -291,44 +304,54 @@ class HictkHic(RegionMatrixContainer):
             path = self.tmp_file_name
 
         self._path = path
+        try:
+            self._open(path, group, file_name, resolution, norm)
+        except BaseException:
+            # do not leave the hictk file open or the temporary copy behind
+            self.close()
+            raise
+
+        self._mappability = None
+        self._edges_length_cache = None
+        self._expected_cache = dict()
+
+    def _open(self, path, group, file_name, resolution, norm):
+        """Open the hictk file, read bins and biases (see __init__)."""
+        hictkpy = _hictkpy()
         kind = _file_kind(path)
         if kind not in self._kinds:
-            self._remove_tmp()
             expected = {'hic': 'Juicer .hic', 'mcool': 'Cooler', 'cool': 'Cooler'}
             raise ValueError("File {} is not a {} file".format(
                 file_name, " or ".join(sorted({expected[k] for k in self._kinds}))))
+        if kind == 'hic' and group is not None:
+            raise ValueError("Juicer .hic files have no groups: {}".format(file_name))
         self._kind = kind
 
         uri = path if group is None else '{}::{}'.format(path, group)
-        try:
-            if kind in ('hic', 'mcool') and group is None:
-                resolutions = sorted(int(r) for r in hictkpy.MultiResFile(path).resolutions())
-                if resolution is None:
-                    resolution = resolutions[-1]
-                    if len(resolutions) > 1:
-                        warnings.warn("No resolution chosen for {} - using {}bp. "
-                                      "Specify a custom resolution using "
-                                      "<file>@<resolution>".format(file_name, resolution))
-                if resolution not in resolutions:
-                    raise ValueError("Resolution {} not supported ({})".format(resolution, resolutions))
-                self._file = hictkpy.File(path, resolution)
-            else:
-                self._file = hictkpy.File(uri)
-                if resolution is not None and self._file.resolution() != resolution:
-                    raise ValueError("Resolution {} not supported by {} "
-                                     "({})".format(resolution, file_name, self._file.resolution()))
-        except Exception:
-            self._remove_tmp()
-            raise
+        if kind in ('hic', 'mcool') and group is None:
+            resolutions = sorted(int(r) for r in hictkpy.MultiResFile(path).resolutions())
+            if resolution is None:
+                resolution = resolutions[-1]
+                if len(resolutions) > 1:
+                    warnings.warn("No resolution chosen for {} - using {}bp. "
+                                  "Specify a custom resolution using "
+                                  "<file>@<resolution>".format(file_name, resolution))
+            if resolution not in resolutions:
+                raise ValueError("Resolution {} not supported ({})".format(resolution, resolutions))
+            self._file = hictkpy.File(path, resolution)
+        else:
+            self._file = hictkpy.File(uri)
+            if int(self._file.resolution()) <= 0:
+                raise ValueError("{} has bins of variable size, which FAN-C does not "
+                                 "support".format(file_name))
+            if resolution is not None and self._file.resolution() != resolution:
+                raise ValueError("Resolution {} not supported by {} "
+                                 "({})".format(resolution, file_name, self._file.resolution()))
 
         self._resolution = int(self._file.resolution())
         self._load_bins()
         self._normalisation = self._resolve_normalisation(norm)
         self._load_biases()
-
-        self._mappability = None
-        self._edges_length_cache = None
-        self._expected_cache = dict()
 
     # ------------------------------------------------------------------
     # file handling
@@ -593,9 +616,12 @@ class HictkHic(RegionMatrixContainer):
 
         df = self._file.fetch(self._ucsc(start1, end1), self._ucsc(start2, end2),
                               normalization='NONE', count_type='float').to_df()
-        return (df['bin1_id'].to_numpy(dtype=np.int64),
-                df['bin2_id'].to_numpy(dtype=np.int64),
-                df['count'].to_numpy(dtype=np.float64))
+        counts = df['count'].to_numpy(dtype=np.float64)
+        # Cooler files may store explicit zeros: they are not contacts
+        keep = counts != 0
+        return (df['bin1_id'].to_numpy(dtype=np.int64)[keep],
+                df['bin2_id'].to_numpy(dtype=np.int64)[keep],
+                counts[keep])
 
     def _fetch_cooler_bin1(self, bin1, start2, end2):
         """
@@ -705,6 +731,11 @@ class HictkHic(RegionMatrixContainer):
                 yield edge
 
     def _edges_length(self):
+        """
+        Number of non-zero pixels. For Cooler files, this is the 'nnz'
+        attribute, which also counts explicitly stored zero pixels (these
+        are not returned as edges).
+        """
         if self._edges_length_cache is None:
             n = None
             if self._kind != 'hic':
@@ -719,45 +750,21 @@ class HictkHic(RegionMatrixContainer):
         return self._edges_length_cache
 
     def _edges_getitem(self, item, *args, **kwargs):
-        if isinstance(item, (int, np.integer)):
-            item = int(item)
-            n = self._edges_length()
-            if item < 0:
-                item += n
-            if not 0 <= item < n:
-                raise IndexError("Edge index {} out of range".format(item))
-            offset = 0
-            for chromosome1, chromosome2 in self._chromosome_pairs():
-                pixels = self._chromosome_pair_pixels(chromosome1, chromosome2)
-                if item < offset + len(pixels[0]):
-                    i = item - offset
-                    return next(self._edge_iter_from_pixels(
-                        tuple(p[i:i + 1] for p in pixels)))
-                offset += len(pixels[0])
-            raise IndexError("Edge index {} out of range".format(item))
+        """
+        Bracket access to edges, using region keys as in
+        :func:`~fanc.matrix.RegionPairsContainer.edges` (same semantics as
+        native FAN-C matrices).
 
-        if isinstance(item, slice):
-            start, stop, step = item.indices(self._edges_length())
-            wanted = range(start, stop, step)
-            if len(wanted) == 0:
-                return []
-            edges = []
-            offset = 0
-            region_cache = dict()
-            lo, hi = min(wanted), max(wanted)
-            for chromosome1, chromosome2 in self._chromosome_pairs():
-                if offset > hi:
-                    break
-                pixels = self._chromosome_pair_pixels(chromosome1, chromosome2)
-                n = len(pixels[0])
-                if offset + n > lo:
-                    for k, edge in enumerate(self._edge_iter_from_pixels(pixels, region_cache=region_cache)):
-                        edges.append((offset + k, edge))
-                offset += n
-            by_ix = dict(edges)
-            return [by_ix[i] for i in wanted]
-
-        return [self._edges_getitem(i) for i in item]
+        :code:`edges[i, j]` returns the edge between regions i and j,
+        :code:`edges[i]` the first edge of region i, and any other key a list
+        of the selected edges.
+        """
+        result = list(self.edges(item))
+        if isinstance(item, tuple) and len(item) == 2 and _is_index(item[0]) and _is_index(item[1]):
+            return result[0]
+        if _is_index(item):
+            return result[0]
+        return result
 
     # ------------------------------------------------------------------
     # mappability, marginals and expected values

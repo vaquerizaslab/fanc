@@ -31,25 +31,49 @@ def is_cooler(file_name):
     return is_hictk_file(file_name, kinds=('cool', 'mcool'))
 
 
+def _is_balanced(hic):
+    """False for matrices without balancing (normalisation 'NONE' or all biases 1)."""
+    normalisation = getattr(hic, 'normalisation', None)
+    if isinstance(normalisation, str) and normalisation.upper() == 'NONE':
+        return False
+    bias = np.asarray(hic.bias_vector(), dtype=float)
+    valid = np.array([getattr(r, 'valid', True) for r in hic.regions(lazy=True)], dtype=bool)
+    return not (np.all(bias == 1) and np.all(valid))
+
+
+def _has_fractional_counts(hic, chromosomes):
+    for chri in range(len(chromosomes)):
+        for chrj in range(chri, len(chromosomes)):
+            for edge in hic.edges((chromosomes[chri], chromosomes[chrj]), norm=False,
+                                  lazy=True, check_valid=False):
+                if not float(edge.weight).is_integer():
+                    return True
+    return False
+
+
 def to_cooler(hic, path, balance=True, multires=True,
               resolutions=None, n_zooms=10, threads=1,
               chunksize=100000, max_resolution=5000000,
-              natural_order=True, chromosomes=None,
+              natural_order=True, chromosomes=None, count_type=None,
               **kwargs):
     """
-    Export Hi-C data as Cooler file.
+    Export Hi-C data as Cooler file. https://github.com/open2c/cooler/
 
-    Only contacts that have not been
-    filtered are exported. https://github.com/mirnylab/cooler/
+    All raw contacts that have not been filtered are exported, including
+    those of regions without a valid balancing weight (unmappable regions).
 
     Single resolution files:
-    If input Hi-C matrix is uncorrected, the uncorrected matrix is stored.
-    If it is corrected, the uncorrected matrix is stored along with bias vector.
-    Cooler always calculates corrected matrix on-the-fly from the uncorrected
-    matrix and the bias vector.
+    The raw (unnormalised) matrix is stored. If ``balance`` is True and the
+    input matrix is balanced, its bias vector is stored in the "weight"
+    column of the bin table, with NaN for invalid regions (the Cooler
+    convention for masked bins). Unbalanced matrices are stored without
+    weight column. Cooler always calculates the balanced matrix on-the-fly
+    from the raw matrix and the bias vector.
 
     Multi-resolution files (default):
-
+    The matrix is stored at its own resolution and aggregated to the coarser
+    resolutions. If ``balance`` is True, every resolution is balanced with
+    :func:`cooler.balance_cooler` (iterative correction).
 
     :param hic: Hi-C file in any compatible (RegionMatrixContainer) format
     :param path: Output path for cooler file
@@ -57,8 +81,20 @@ def to_cooler(hic, path, balance=True, multires=True,
                     iterative correction (multi res)
     :param multires: Generate a multi-resolution cooler file
     :param resolutions: Resolutions in bp (int) for multi-resolution cooler output
+    :param n_zooms: Number of resolutions (base resolution times powers of 2)
+                    if resolutions is not given
+    :param threads: Number of processes used to aggregate resolutions
     :param chunksize: Number of pixels processed at a time in cooler
-    :param kwargs: Additional arguments passed to cooler.iterative_correction
+    :param max_resolution: Resolutions must be smaller than this if
+                           resolutions is not given
+    :param natural_order: Sort chromosomes in natural order (chr1, chr2, ...,
+                          chr10) instead of the order in the matrix. Ignored
+                          if chromosomes is given.
+    :param chromosomes: Only export these chromosomes, in this order
+    :param count_type: Data type of the "count" column: 'int' or 'float'.
+                       Default: 'int' if all raw counts are integers,
+                       otherwise 'float'.
+    :param kwargs: Additional arguments passed to :func:`cooler.balance_cooler`
     """
     try:
         import cooler
@@ -80,8 +116,14 @@ def to_cooler(hic, path, balance=True, multires=True,
                     if r % base_resolution != 0:
                         raise ValueError("Resolution {} must be a multiple of "
                                          "base resolution {}!".format(r, base_resolution))
+            # the base resolution is always written (and balanced)
+            resolutions = sorted(set(int(r) for r in resolutions) | {base_resolution})
 
-            single_path = tempfile.NamedTemporaryFile(delete=False, suffix='.cool').name
+            # temporary single resolution file next to the output
+            fd, single_path = tempfile.mkstemp(suffix='.cool', prefix='tmp_fanc_',
+                                               dir=os.path.dirname(os.path.abspath(path)))
+            os.close(fd)
+            os.remove(single_path)
             tmp_files.append(single_path)
             multi_path = path
         else:
@@ -93,6 +135,12 @@ def to_cooler(hic, path, balance=True, multires=True,
             chromosomes = hic.chromosomes()
             if natural_order:
                 chromosomes = sorted(chromosomes, key=lambda x: natural_key(x.encode('utf-8')))
+
+        if count_type is None:
+            count_type = 'float' if _has_fractional_counts(hic, chromosomes) else 'int'
+        if count_type not in ('int', 'float'):
+            raise ValueError("count_type must be 'int' or 'float', not {}".format(count_type))
+        count_dtype = np.float64 if count_type == 'float' else np.int64
 
         logger.info("Loading genomic regions")
         ix_converter = dict()
@@ -118,29 +166,39 @@ def to_cooler(hic, path, balance=True, multires=True,
                     logger.info("{} - {}".format(chromosome1, chromosome2))
 
                     def chromosome_pixel_iter():
-                        for edge in hic.edges((chromosome1, chromosome2), norm=False, lazy=True):
+                        # raw contacts of all regions: validity is stored in the weights
+                        for edge in hic.edges((chromosome1, chromosome2), norm=False,
+                                              lazy=True, check_valid=False):
                             source, sink = ix_converter[edge.source], ix_converter[edge.sink]
                             if sink < source:
                                 source, sink = sink, source
                             yield source, sink, edge.weight
 
                     pixels = np.fromiter(chromosome_pixel_iter(),
-                                         dtype=[("bin1_id", np.int_),
-                                                ("bin2_id", np.int_),
+                                         dtype=[("bin1_id", np.int64),
+                                                ("bin2_id", np.int64),
                                                 ("count", np.float64)])
                     pixels = np.sort(pixels, order=("bin1_id", "bin2_id"))
                     if len(pixels) > 0:
-                        yield pandas.DataFrame(pixels)
+                        df = pandas.DataFrame(pixels)
+                        df['count'] = df['count'].astype(count_dtype)
+                        yield df
 
         logger.info("Writing cooler")
-        cooler.create_cooler(cool_uri=single_path, bins=region_df, pixels=pixel_iter(), ordered=False)
+        cooler.create_cooler(cool_uri=single_path, bins=region_df, pixels=pixel_iter(),
+                             dtypes={'count': count_dtype}, ordered=False)
 
         cool_path, group_path = cooler.util.parse_cooler_uri(single_path)
 
         if not multires:
-            if balance:
+            if balance and _is_balanced(hic):
                 logger.info("Writing bias vector from FAN-C matrix")
-                bias = hic.bias_vector()[np.array(region_order)]
+                order = np.array(region_order, dtype=np.int64)
+                bias = np.asarray(hic.bias_vector(), dtype=float)[order]
+                valid = np.array([getattr(r, 'valid', True) for r in hic.regions(lazy=True)],
+                                 dtype=bool)[order]
+                # Cooler marks bins without balancing weight with NaN
+                bias[~valid | (bias == 0) | ~np.isfinite(bias)] = np.nan
 
                 # Copied this section from
                 # https://github.com/mirnylab/cooler/blob/356a89f6a62e2565f42ff13ec103352f20d251be/cooler/cli/balance.py#L195
@@ -149,6 +207,8 @@ def to_cooler(hic, path, balance=True, multires=True,
                     # add the bias column to the file
                     h5opts = dict(compression='gzip', compression_opts=6)
                     grp['bins'].create_dataset("weight", data=bias, **h5opts)
+            elif balance:
+                logger.info("Matrix is not balanced, not writing a weight column")
             return CoolerHic(single_path)
         else:
             cooler.zoomify_cooler(single_path, multi_path, resolutions, chunksize, nproc=threads)
@@ -168,7 +228,8 @@ def to_cooler(hic, path, balance=True, multires=True,
             return CoolerHic(multi_path + '::resolutions/{}'.format(base_resolution))
     finally:
         for tmp_file in tmp_files:
-            os.remove(tmp_file)
+            if os.path.exists(tmp_file):
+                os.remove(tmp_file)
 
 
 class CoolerHic(HictkHic):

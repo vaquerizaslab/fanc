@@ -179,16 +179,23 @@ class TestEdges:
             assert e.sink_node.chromosome == '5'
             break
 
-    def test_getitem(self, matrix):
-        all_edges = [(e.source, e.sink, e.weight)
-                     for e in matrix._edges_iter(lazy=True)]
-        for i in (0, 5, 40000, len(all_edges) - 1, -1):
-            e = matrix.edges[i]
-            assert (e.source, e.sink, e.weight) == all_edges[i]
-        assert [(e.source, e.sink, e.weight) for e in matrix.edges[10:20:3]] == all_edges[10:20:3]
-        assert [(e.source, e.sink, e.weight) for e in matrix.edges[[3, 1]]] == [all_edges[3], all_edges[1]]
-        with pytest.raises(IndexError):
-            matrix.edges[len(all_edges)]
+    def test_getitem(self, matrix, native):
+        # region keys, as for native FAN-C matrices (COMPAT-12)
+        def raw(e):
+            return e.weight / e.bias
+
+        e = matrix.edges[100]  # first edge of region 100
+        assert 100 in (e.source, e.sink)
+        first = next(iter(matrix.edges(100)))
+        assert (e.source, e.sink, e.weight) == (first.source, first.sink, first.weight)
+
+        e, n = matrix.edges[100, 102], native.edges[100, 102]
+        assert (e.source, e.sink) == (n.source, n.sink) == (100, 102)
+        assert raw(e) == pytest.approx(raw(n))
+
+        edges = matrix.edges[('MT', 'MT')]
+        assert [(e.source, e.sink, raw(e)) for e in edges] == [(3113, 3113, 125.)]
+        assert len(matrix.edges['Y']) == len(list(matrix.edges('Y')))
 
     def test_get_regions(self, matrix):
         assert matrix.regions[5].ix == 5
@@ -504,3 +511,373 @@ class TestForkSafety:
         env['PYTHONPATH'] = os.path.dirname(os.path.dirname(test_dir)) + os.pathsep + env.get('PYTHONPATH', '')
         result = subprocess.run([sys.executable, '-c', code], env=env, capture_output=True, text=True)
         assert result.returncode == 0, result.stderr[-2000:]
+
+
+# ---------------------------------------------------------------------------
+# Compatibility audit (COMPAT-n, see AUDIT.md). Regression tests are marked
+# with '# Regression COMPAT-n'.
+# ---------------------------------------------------------------------------
+
+@pytest.fixture(scope='module')
+def small_hic(tmpdir_factory):
+    """.hic (format version 9, no normalisations) at 10 and 20 bp, written by hictk."""
+    hictkpy = pytest.importorskip('hictkpy')
+    import pandas
+    directory = tmpdir_factory.mktemp('small_hic')
+    path = str(directory.join('small.hic'))
+    writer = hictkpy.hic.FileWriter(path, {'a': 35, 'b': 12}, [10, 20], tmpdir=str(directory))
+    writer.add_pixels(pandas.DataFrame({'bin1_id': [0, 0, 1, 4], 'bin2_id': [0, 2, 3, 5],
+                                        'count': [1, 2, 3, 4]}))
+    writer.finalize()
+    return path
+
+
+@pytest.fixture(scope='module')
+def small_cooler(tmpdir_factory):
+    """Balanced Cooler file: a (4 bins), b (1 bin), c (2 bins); bin 2 has no weight."""
+    path = str(tmpdir_factory.mktemp('small_cooler').join('small.cool'))
+    _write_cooler(path, [('a', 40), ('b', 10), ('c', 20)],
+                  [(0, 0, 1), (0, 1, 2), (0, 4, 3), (1, 3, 4), (2, 3, 5), (3, 6, 6), (4, 4, 7),
+                   (5, 6, 8)],
+                  weights=[1., 2., np.nan, 0.5, 1., 4., 0.25])
+    return path
+
+
+def _no_scale_warning():
+    return pytest.warns(UserWarning, match="Default normalisation 'SCALE' not found")
+
+
+class TestSmallJuicerFile:
+    def test_version_9_default_normalisation(self, small_hic):
+        with _no_scale_warning():
+            m = JuicerHic(small_hic, resolution=10)
+        assert m.version == 9
+        assert m.normalisation == 'NONE'
+        assert m.normalisations() == []
+        m.close()
+
+    def test_coarsest_resolution_by_default(self, small_hic):
+        with pytest.warns(UserWarning) as record:
+            m = JuicerHic(small_hic)
+        assert any("No resolution chosen" in str(w.message) for w in record)
+        assert m.bin_size == m.resolution == 20
+        assert m.resolutions() == ([10, 20], [])
+        assert m.juicer_attributes == m.attributes()
+        assert m.juicer_attributes['format-version'] == 9
+        m.close()
+
+    def test_regions_and_edges(self, small_hic):
+        with _no_scale_warning():
+            m = JuicerHic(small_hic + '@10')
+        assert [(r.chromosome, r.start, r.end) for r in m.regions] == \
+            [('a', 1, 10), ('a', 11, 20), ('a', 21, 30), ('a', 31, 35), ('b', 1, 10), ('b', 11, 12)]
+        assert m.chromosome_lengths == {'a': 35, 'b': 12}
+        assert sorted((e.source, e.sink, e.weight) for e in m.edges(norm=False)) == \
+            [(0, 0, 1.), (0, 2, 2.), (1, 3, 3.), (4, 5, 4.)]
+        assert len(m.edges) == 4  # counted from the pixels (no nnz attribute in .hic)
+        m.close()
+
+    def test_detection(self, small_hic):
+        assert is_juicer(small_hic)
+        assert is_juicer(small_hic + '@20@NONE')
+        assert not is_cooler(small_hic)
+        with pytest.raises(ValueError, match="not a Cooler file"):
+            CoolerHic(small_hic + '@10')
+
+    def test_hictk_base_class(self, small_hic):
+        # the base class opens all formats, without default normalisation
+        with HictkHic(small_hic + '@10') as m:
+            assert m.normalisation == 'NONE'
+            assert len(m.regions) == 6
+        with HictkHic(COOLER_FILE) as m:
+            assert m.normalisation == 'NONE'
+            assert 'weight' in m.normalisations()
+
+
+class TestFileDetection:
+    def test_not_a_file(self, tmpdir):
+        from fanc.compatibility.hictk import _file_kind
+        assert _file_kind(str(tmpdir)) is None
+        assert _file_kind(str(tmpdir.join('missing'))) is None
+
+    def test_other_files(self, tmpdir):
+        from fanc.compatibility.hictk import _file_kind
+        text = tmpdir.join('x.txt')
+        text.write('HIC is not enough')
+        assert _file_kind(str(text)) is None
+        assert _file_kind(NATIVE_FILE) is None   # HDF5, but not a Cooler file
+        assert _file_kind(COOLER_FILE) == 'cool'
+        assert _file_kind(JUICER_FILE) == 'hic'
+
+    def test_mcool(self, mcool):
+        from fanc.compatibility.hictk import _file_kind
+        path, _ = mcool
+        assert _file_kind(path) == 'mcool'
+        assert is_cooler(path + '::/resolutions/1000')
+        assert not is_cooler(path + '::/resolutions/999')
+        assert not is_juicer(path)
+
+    def test_unreadable(self, tmpdir):
+        from fanc.compatibility.hictk import _file_kind
+        if os.geteuid() == 0:
+            pytest.skip("root can read any file")
+        path = tmpdir.join('unreadable.cool')
+        path.write('x')
+        path.chmod(0)
+        try:
+            assert _file_kind(str(path)) is None
+        finally:
+            path.chmod(0o600)
+
+    def test_hictkpy_errors(self, monkeypatch, mcool):
+        import hictkpy
+        from fanc.compatibility.hictk import _file_kind
+
+        def fail(*args, **kwargs):
+            raise RuntimeError("hictk error")
+        path, _ = mcool
+        monkeypatch.setattr(hictkpy, 'is_hic', fail)
+        assert _file_kind(COOLER_FILE) is None
+        monkeypatch.undo()
+        monkeypatch.setattr(hictkpy, 'is_cooler', fail)
+        assert not is_cooler(path + '::/resolutions/1000')
+
+    # Regression COMPAT-17: a .hic file with a Cooler URI group is detected as Juicer file
+    def test_juicer_with_group(self, small_hic):
+        assert not is_juicer(JUICER_FILE + '::/resolutions/1000000')
+        with pytest.raises(ValueError, match="have no groups"):
+            HictkHic(small_hic + '::/resolutions/10')
+
+
+class TestOpeningAudit:
+    def test_missing_file(self, tmpdir):
+        with pytest.raises(ValueError, match="does not exist"):
+            CoolerHic(str(tmpdir.join('missing.cool')))
+
+    def test_matching_specifications(self):
+        with CoolerHic(COOLER_FILE + '@1mb@weight', resolution='1mb', norm='weight') as m:
+            assert m.bin_size == 1000000
+            assert m.normalisation == 'weight'
+        with CoolerHic(COOLER_FILE, resolution='1mb') as m:
+            assert m.bin_size == 1000000
+
+    def test_wrong_resolution_removes_tmp(self, tmpdir):
+        with pytest.raises(ValueError, match="not supported"):
+            CoolerHic(COOLER_FILE, resolution=5000, tmpdir=str(tmpdir))
+        assert tmpdir.listdir() == []
+
+    def test_wrong_format_removes_tmp(self, tmpdir):
+        with pytest.raises(ValueError, match="not a Juicer"):
+            JuicerHic(COOLER_FILE, tmpdir=str(tmpdir))
+        assert tmpdir.listdir() == []
+
+    def test_tmpdir_true(self, tmpdir, monkeypatch):
+        import tempfile
+        monkeypatch.setattr(tempfile, 'tempdir', str(tmpdir))
+        m = CoolerHic(COOLER_FILE, tmpdir=True)
+        assert os.path.dirname(m.tmp_file_name) == str(tmpdir)
+        assert m.file_name == m.tmp_file_name
+        m.close(remove_tmp=False)
+        assert os.path.exists(m.tmp_file_name)
+        m.close()
+        assert not os.path.exists(m.tmp_file_name)
+
+    def test_properties(self):
+        with CoolerHic(COOLER_FILE) as m:
+            assert m.file_name == COOLER_FILE
+            assert str(m.file.path()) == COOLER_FILE
+            assert m.attributes()['bin-size'] == 1000000
+            assert m.resolution == m.bin_size == 1000000
+
+    def test_close_ignores_hictk_errors(self):
+        m = CoolerHic(COOLER_FILE)
+        f = m._file
+
+        class Closed(object):
+            def close(self):
+                raise RuntimeError("already closed")
+        m._file = Closed()
+        m.close()
+        f.close()
+
+    def test_split_uri(self):
+        from fanc.compatibility.hictk import split_uri
+        assert split_uri('a.mcool::/resolutions/1000') == ('a.mcool', '/resolutions/1000')
+        assert split_uri('a.mcool::x::y') == ('a.mcool', 'x::y')
+        assert split_uri('a.mcool') == ('a.mcool', None)
+
+    # Regression COMPAT-13: temporary copy is not removed when the normalisation is not found
+    def test_unknown_normalisation_removes_tmp(self, tmpdir):
+        with pytest.raises(ValueError, match="Cannot find normalisation"):
+            CoolerHic(COOLER_FILE, tmpdir=str(tmpdir), norm='FOO')
+        assert tmpdir.listdir() == []
+
+    # Regression COMPAT-15: Cooler files with variable bin sizes open with bin_size 0
+    def test_variable_bin_size(self, tmpdir):
+        import pandas
+        path = str(tmpdir.join('variable.cool'))
+        bins = pandas.DataFrame([('a', 0, 10), ('a', 10, 30), ('a', 30, 35)],
+                                columns=['chrom', 'start', 'end'])
+        pixels = pandas.DataFrame([(0, 1, 2), (1, 2, 3)], columns=['bin1_id', 'bin2_id', 'count'])
+        pytest.importorskip('cooler').create_cooler(path, bins, pixels)
+        with pytest.raises(ValueError):
+            CoolerHic(path).close()
+
+    # Regression COMPAT-16: an empty resolution in '@' notation is rejected
+    def test_at_notation_without_resolution(self):
+        assert split_at_notation('/no/such/file.hic@@KR') == ('/no/such/file.hic', None, 'KR')
+
+    # Regression COMPAT-16: '@' in a directory name breaks the '@' notation
+    def test_at_notation_directory_with_at(self, tmpdir):
+        directory = tmpdir.mkdir('user@host')
+        path = str(directory.join('m.cool'))
+        _write_cooler(path, [('a', 30)], [(0, 1, 3)])
+        assert split_at_notation(path + '@10') == (path, 10, None)
+
+
+class TestHictkNormalisation:
+    def test_weights_length_mismatch(self):
+        m = CoolerHic(COOLER_FILE)
+
+        class ShortWeights(object):
+            def __init__(self, f):
+                self._f = f
+
+            def weights(self, *args, **kwargs):
+                return self._f.weights(*args, **kwargs)[:-1]
+        f = m._file
+        m._file = ShortWeights(f)
+        with pytest.raises(ValueError, match="has 3113 entries, but the matrix has 3114 bins"):
+            m._load_biases()
+        m._file = f
+        m.close()
+
+    def test_normalisation_vector(self, small_cooler):
+        with CoolerHic(small_cooler) as m:
+            assert np.array_equal(m.normalisation_vector(normalisation='NONE'), np.ones(7))
+            assert np.allclose(m.normalisation_vector('c', divisive=False), [4., 0.25])
+            divisive = m.normalisation_vector()
+            assert np.allclose(divisive[[0, 1, 3]], [1., 0.5, 2.])
+            assert np.isnan(divisive[2])
+            with pytest.raises(ValueError, match="Cannot find normalisation"):
+                m.normalisation_vector(normalisation='KR')
+        with CoolerHic(small_cooler, norm='none') as m:
+            assert m.normalisation == 'NONE'
+            assert np.array_equal(m.normalisation_vector(), np.ones(7))
+
+    def test_chromosome_without_valid_weights(self, tmpdir):
+        path = str(tmpdir.join('masked.cool'))
+        _write_cooler(path, [('a', 20), ('b', 20)], [(0, 1, 3), (2, 3, 4)],
+                      weights=[1., 1., np.nan, 0.])
+        with pytest.warns(UserWarning, match="No valid weight normalisation weights for chromosome b"):
+            m = CoolerHic(path)
+        assert m.mappable().tolist() == [True, True, False, False]
+        m.close()
+
+
+class TestLazyObjects:
+    def test_lazy_region(self, small_cooler):
+        with CoolerHic(small_cooler) as m:
+            regions = list(m.regions(lazy=False))
+            for i, lazy in enumerate(m.regions(lazy=True)):
+                region = regions[i]
+                assert (lazy.chromosome, lazy.start, lazy.end, lazy.ix, lazy.bias, lazy.valid) == \
+                    (region.chromosome, region.start, region.end, region.ix, region.bias, region.valid)
+                assert lazy.strand is None
+                assert set(lazy.attributes) == {'chromosome', 'start', 'end', 'strand', 'ix', 'bias', 'valid'}
+                assert str(lazy) == str(region)
+            assert [r.valid for r in regions] == [True, True, False, True, True, True, True]
+
+    def test_lazy_edge(self, small_cooler):
+        with CoolerHic(small_cooler) as m:
+            edges = list((e.source, e.sink, e.weight, e['weight'], e.field_names, repr(e),
+                          e.source_region.ix, e.sink_region.chromosome)
+                         for e in m.edges(('a', 'c'), lazy=True, norm=False))
+            assert edges == [(3, 6, 6., 6., ['weight'], '3--6; count: 6.0', 3, 'c')]
+            for e in m.edges(lazy=True):
+                with pytest.raises(KeyError, match="No such key"):
+                    e['foo']
+                break
+
+    def test_lazy_edge_oe(self, small_cooler):
+        with CoolerHic(small_cooler) as m:
+            _, intra, _ = m.expected_values()
+            lazy = [(e.source, e.sink, e.weight) for e in m.edges(('a', 'a'), lazy=True, oe=True)]
+            edges = [(e.source, e.sink, e.weight) for e in m.edges(('a', 'a'), lazy=False, oe=True)]
+            assert lazy == edges
+            assert lazy[0][2] == pytest.approx(1. * 1. * 1. / intra['a'][0])
+
+
+class TestHictkRegionsAndEdges:
+    def test_region_bins(self, small_cooler):
+        with CoolerHic(small_cooler) as m:
+            assert m.region_bins('c') == slice(5, 7)
+            assert m.region_bins('a:11-25') == slice(1, 3)
+            assert m.region_bins('foo') == slice(0, 0)
+            assert list(m.regions('a:100-200')) == []
+            assert [r.ix for r in m.regions[[6, 0, -1]]] == [6, 0, 6]
+            assert m.mappable('a').tolist() == [True, True, False, True]
+            assert m._pixels(3, 3, 0, 4)[0].tolist() == []
+
+    def test_edges_length_without_nnz(self, small_cooler):
+        m = CoolerHic(small_cooler)
+
+        class NoAttributes(object):
+            def __init__(self, f):
+                self._f = f
+
+            def attributes(self):
+                return {}
+
+            def __getattr__(self, item):
+                return getattr(self._f, item)
+        f = m._file
+        m._file = NoAttributes(f)
+        assert len(m.edges) == 8
+        m._file = f
+        m.close()
+
+    def test_edges_iter(self, small_cooler):
+        # all stored pixels, raw and without validity check, in chromosome pair order
+        with CoolerHic(small_cooler) as m:
+            expected = [(0, 0, 1.), (0, 1, 2.), (1, 3, 4.), (2, 3, 5.), (0, 4, 3.), (3, 6, 6.),
+                        (4, 4, 7.), (5, 6, 8.)]
+            assert [(e.source, e.sink, e.weight) for e in m._edges_iter(lazy=True)] == expected
+            edges = list(m._edges_iter(lazy=False))
+            assert [(e.source, e.sink, e.weight) for e in edges] == expected
+            assert edges[1].sink_node is edges[2].source_node  # regions are cached
+
+    def test_getitem(self, small_cooler):
+        with CoolerHic(small_cooler) as m:
+            e = m.edges[np.int64(5)]  # first edge of region 5 (normalised)
+            assert (e.source, e.sink, e.weight) == (5, 6, 8. * 4. * 0.25)
+            e = m.edges[3, np.int64(6)]
+            assert (e.source, e.sink, e.weight) == (3, 6, 6. * 0.5 * 0.25)
+            assert sorted((e.source, e.sink) for e in m.edges[5:7]) == [(3, 6), (5, 6)]
+            assert sorted((e.source, e.sink) for e in m.edges[[4]]) == [(0, 4), (4, 4)]
+            # region 2 has no balancing weight: its edges are hidden
+            with pytest.raises(IndexError):
+                m.edges[2]
+
+    # Regression COMPAT-12: edges[i, j] returns the i-th and j-th edge instead of the edge (i, j)
+    def test_getitem_pair(self, small_cooler):
+        with CoolerHic(small_cooler) as m:
+            e = m.edges[1, 3]
+            assert (e.source, e.sink, e.weight) == (1, 3, 4.)
+
+    # Regression COMPAT-12: edges[<region>] recurses infinitely
+    def test_getitem_region(self, small_cooler):
+        with CoolerHic(small_cooler) as m:
+            edges = m.edges['c']
+            assert sorted((e.source, e.sink) for e in edges) == [(3, 6), (5, 6)]
+
+    # Regression COMPAT-14: explicitly stored zero pixels were returned as edges
+    def test_zero_pixels(self, tmpdir):
+        path = str(tmpdir.join('zeros.cool'))
+        _write_cooler(path, [('a', 20), ('b', 10), ('c', 20)],
+                      [(0, 1, 0), (0, 0, 2), (2, 2, 0), (2, 3, 1), (3, 4, 0)])
+        with CoolerHic(path) as m:
+            edges = [(e.source, e.sink, e.weight) for e in m.edges(norm=False)]
+            assert edges == [(0, 0, 2.), (2, 3, 1.)]
+            # len() is the 'nnz' attribute, which counts the stored zeros
+            assert len(m.edges) == 5

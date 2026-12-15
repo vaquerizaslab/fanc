@@ -1425,7 +1425,9 @@ class RegionMatrixContainer(RegionPairsContainer, RegionBasedWithBins):
 
         total = len(self.edges)
         with RareUpdateProgressBar(max_value=total) as pb:
-            for i, edge in enumerate(self.edges(lazy=True, norm=False, oe=False,
+            # all raw contacts, including those of invalid regions: validity
+            # is copied with the regions
+            for i, edge in enumerate(self.edges(lazy=True, norm=False, oe=False, check_valid=False,
                                                 inter_chromosomal=inter_chromosomal)):
                 copy.add_edge_simple(edge.source, edge.sink, edge.weight)
                 pb.update(i)

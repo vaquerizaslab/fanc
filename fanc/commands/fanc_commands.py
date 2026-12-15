@@ -1677,13 +1677,13 @@ def from_juicer_parser():
 
     parser.add_argument(
         'genome',
-        help='''Path to genome (FASTA, folder with FASTA, hdf5 file)'''
+        help='''Ignored: the regions are read from the .hic file. Kept for 
+                backwards compatibility.'''
     )
 
     parser.add_argument(
         'resolution',
-        type=int,
-        help='''Resolution in base pairs'''
+        help='''Resolution in base pairs (e.g. 100000 or 100kb)'''
     )
 
     parser.add_argument(
@@ -1708,13 +1708,14 @@ def from_juicer_parser():
     parser.add_argument(
         '--juicer-norm', dest='juicer_norm',
         default='NONE',
-        help='''Juicer normalisation method. Default: NONE, 
-                see juicer documentation for alternatives.'''
+        help='''Juicer normalisation (e.g. KR, VC, SCALE), stored as bias vector 
+                of the FAN-C matrix (raw contacts are always copied). 
+                Default: NONE (no biases).'''
     )
 
     parser.add_argument(
         '--juicer-tools-jar', dest='juicer_tools_jar_path',
-        help='Path to juicer jar. You can also specify this in fanc.conf'
+        help='Ignored: juicer_tools is no longer needed. Kept for backwards compatibility.'
     )
 
     parser.add_argument(
@@ -1734,7 +1735,8 @@ def from_juicer(argv, **kwargs):
     output_file = os.path.expanduser(args.output)
     genome_path = os.path.expanduser(args.genome)
     juicer_tools_jar_path = args.juicer_tools_jar_path
-    resolution = args.resolution
+    from fanc.tools.general import str_to_int
+    resolution = str_to_int(args.resolution)
     chromosomes = args.chromosomes
     inter_chromosomal = args.inter_chromosomal
     juicer_norm = args.juicer_norm
@@ -1782,7 +1784,9 @@ def from_txt_parser():
     parser.add_argument(
         'contacts',
         help='Contacts file in sparse matrix format, i.e. each row '
-             'should contain <bin1><tab><bin2><tab><weight>.'
+             'should contain <bin1><tab><bin2><tab><weight>, or a square, '
+             'symmetric matrix (text or .npy). Bins are 0-based region '
+             'indices, or the names in the 4th column of the regions BED.'
     )
 
     parser.add_argument(
@@ -1795,6 +1799,13 @@ def from_txt_parser():
     parser.add_argument(
         'output',
         help='''Output Hic file.'''
+    )
+
+    parser.add_argument(
+        '--format', dest='matrix_format',
+        choices=['sparse', 'square'],
+        help='Format of the contacts file. Default: detected from the first '
+             'line (three fields with integer bins: sparse).'
     )
 
     parser.add_argument(
@@ -1840,7 +1851,8 @@ def from_txt(argv, **kwargs):
         hic = fanc.Hic(file_name=output_file, mode='w')
         hic.add_regions(regions)
 
-        for source, sink, weight in load_contacts(contacts_file, ix_converter=ix_converter):
+        for source, sink, weight in load_contacts(contacts_file, ix_converter=ix_converter,
+                                                  matrix_format=args.matrix_format):
             hic.add_edge_simple(source, sink, weight=weight)
         hic.flush()
         hic.close()
@@ -2111,7 +2123,7 @@ def to_cooler(argv, **kwargs):
 
         with fanc.load(input_file, mode='r', tmpdir=tmp) as hic:
             to_cooler(hic, output_file, balance=norm, multires=multi, resolutions=resolutions,
-                      threads=threads, natural_order=natural_sort, chromosomes=chromosomes)
+                      threads=threads, natural_order=natural_sort, chromosomes=chromosomes).close()
     finally:
         if tmp:
             shutil.copy(output_file, original_output_file)
@@ -2147,7 +2159,7 @@ def to_juicer_parser():
         action='store_false',
         default=True,
         help='Do not gzip intermediate pairs txt files. Can speed up '
-             'the conversion, but take3s a lot more space on disk.'
+             'the conversion, but takes a lot more space on disk.'
     )
 
     parser.add_argument(
@@ -2185,10 +2197,13 @@ def to_juicer(argv, **kwargs):
 
     pairs = [fanc.load(f, tmpdir=tmp) for f in input_files]
     try:
-        to_juicer(pairs, output_file, resolutions=resolutions,
-                  juicer_tools_jar_path=juicer_tools_jar_path,
-                  gzip_intermediates=gzip_intermediates,
-                  tmp=tmp)
+        with warnings.catch_warnings():
+            # the new file has no normalisation vectors yet
+            warnings.simplefilter('ignore')
+            to_juicer(pairs, output_file, resolutions=resolutions,
+                      juicer_tools_jar_path=juicer_tools_jar_path,
+                      gzip_intermediates=gzip_intermediates,
+                      tmp=tmp).close()
     finally:
         for p in pairs:
             p.close()
