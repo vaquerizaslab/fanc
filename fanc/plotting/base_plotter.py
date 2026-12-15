@@ -38,8 +38,9 @@ class GenomeCoordFormatter(Formatter):
             oom_loc = 0
         else:
             oom_loc = int(math.floor(math.log10(abs(x))))
-        view_range = self.axis.axes.get_xlim()
-        oom_range = int(math.floor(math.log10(abs(view_range[1] - view_range[0]))))
+        # view range of this axis (x or y of a square plot)
+        view_range = self.axis.get_view_interval()
+        oom_range = int(math.floor(math.log10(max(abs(view_range[1] - view_range[0]), 1))))
 
         if oom_loc >= 6:
             return "{:.{prec}f}Mb".format(x / 1000000, prec=max(1, 6 + prec_offset - oom_range))
@@ -72,14 +73,33 @@ class GenomeCoordFormatter(Formatter):
         locs = getattr(self, '_tick_locs', None)
         if not self.display_scale or locs is None or len(locs) < 2:
             return ""
-        view_range = self.axis.axes.get_xlim()
+        view_range = self.axis.get_view_interval()
         view_dist = abs(view_range[1] - view_range[0])
-        tick_dist = abs(locs[1] - locs[0])
-        minor_tick_dist = abs(tick_dist/self.minor_div)
+        # the first and last ticks sit at the view limits, so their distance
+        # to the next tick is not the tick spacing
+        tick_dist = _major_tick_step(self.axis, locs)
+        if not tick_dist:
+            return ""
+        minor_tick_dist = abs(tick_dist/self.minor_div) if self.minor_div else tick_dist
         minor_tick_dist_str = self._format_val(minor_tick_dist, prec_offset=2)
         tick_dist_str = self._format_val(tick_dist, prec_offset=1)
         view_dist_str = self._format_val(view_dist)
         return "{}|{}|{}".format(minor_tick_dist_str, tick_dist_str, view_dist_str)
+
+
+def _major_tick_step(axis, majorlocs):
+    """
+    Regular distance between major ticks: the grid step of a
+    :class:`GenomeCoordLocator`, otherwise the smallest distance between
+    neighbouring ticks. None for fewer than two ticks.
+    """
+    step = getattr(axis.get_major_locator(), 'step', None)
+    if step:
+        return abs(step)
+    locs = np.unique(np.asarray(majorlocs, dtype=float))
+    if len(locs) < 2:
+        return None
+    return float(np.min(np.diff(locs)))
 
 
 class GenomeCoordLocator(MaxNLocator):
@@ -88,18 +108,26 @@ class GenomeCoordLocator(MaxNLocator):
     Behaves like default Matplotlib locator, except that it always
     places a tick at the start and the end of the window.
     """
+    step = None
+    origin = None
 
     def __call__(self):
-        vmin, vmax = self.axis.get_view_interval()
-        ticks = self.tick_values(vmin, vmax)
+        vmin, vmax = sorted(self.axis.get_view_interval())
+        ticks = np.array(self.tick_values(vmin, vmax), dtype=float)
+        if len(ticks) < 2:
+            self.step = self.origin = None
+            return self.raise_if_exceeds(ticks)
+        # regular grid of the inner ticks (used for minor ticks and the scale)
+        self.step = ticks[1] - ticks[0]
+        self.origin = ticks[0]
         # Make sure that first and last tick are the start
         # and the end of the genomic range plotted. If next
         # ticks are too close, remove them.
         ticks[0] = vmin
         ticks[-1] = vmax
-        if ticks[1] - vmin < (vmax - vmin)/(self._nbins*3):
+        if len(ticks) > 2 and ticks[1] - vmin < (vmax - vmin)/(self._nbins*3):
             ticks = np.delete(ticks, 1)
-        if vmax - ticks[-2] < (vmax - vmin)/(self._nbins*3):
+        if len(ticks) > 2 and vmax - ticks[-2] < (vmax - vmin)/(self._nbins*3):
             ticks = np.delete(ticks, -2)
         return self.raise_if_exceeds(np.array(ticks))
 
@@ -107,50 +135,41 @@ class GenomeCoordLocator(MaxNLocator):
 class MinorGenomeCoordLocator(mpl.ticker.AutoMinorLocator):
     """
     Choose locations of minor tick marks between major
-    tick labels. Modification of the Matplotlib AutoMinorLocator,
-    except that it uses the distance between 2nd and 3rd major
-    mark as reference, instead of 2nd and 3rd.
+    tick labels. Modification of the Matplotlib AutoMinorLocator:
+    minor ticks divide the regular major tick grid, not the
+    (shorter) distance from the view limits to the next major tick.
     """
 
     def __init__(self, n):
         self.ndivs = n
 
     def __call__(self):
-        majorlocs = self.axis.get_majorticklocs()
-        try:
-            majorstep = majorlocs[1] - majorlocs[0]
-        except IndexError:
+        majorlocs = np.asarray(self.axis.get_majorticklocs(), dtype=float)
+        majorstep = _major_tick_step(self.axis, majorlocs)
+        if not majorstep:
             # Need at least two major ticks to find minor tick locations
-            # TODO: Figure out a way to still be able to display minor
-            # ticks without two major ticks visible. For now, just display
-            # no ticks at all.
-            majorstep = 0
+            return self.raise_if_exceeds(np.array([]))
         if self.ndivs is None:
-            if majorstep == 0:
-                # TODO: Need a better way to figure out ndivs
-                ndivs = 1
+            x = int(np.round(10 ** (np.log10(majorstep) % 1)))
+            if x in [1, 5, 10]:
+                ndivs = 5
             else:
-                x = int(np.round(10 ** (np.log10(majorstep) % 1)))
-                if x in [1, 5, 10]:
-                    ndivs = 5
-                else:
-                    ndivs = 4
+                ndivs = 4
         else:
             ndivs = self.ndivs
         minorstep = majorstep / ndivs
-        vmin, vmax = self.axis.get_view_interval()
-        if vmin > vmax:
-            vmin, vmax = vmax, vmin
-        if len(majorlocs) > 0:
-            t0 = majorlocs[0]
-            tmin = ((vmin - t0) // minorstep + 1) * minorstep
-            tmax = ((vmax - t0) // minorstep + 1) * minorstep
-            locs = np.arange(tmin, tmax, minorstep) + t0
-            cond = np.abs((locs - t0) % majorstep) > minorstep / 10.0
-            locs = locs.compress(cond)
-        else:
-            locs = []
-        return self.raise_if_exceeds(np.array(locs))
+        vmin, vmax = sorted(self.axis.get_view_interval())
+        t0 = getattr(self.axis.get_major_locator(), 'origin', None)
+        if t0 is None:
+            t0 = majorlocs.min()
+        tmin = np.ceil((vmin - t0) / minorstep) * minorstep
+        tmax = np.floor((vmax - t0) / minorstep) * minorstep
+        locs = np.arange(tmin, tmax + minorstep / 2, minorstep) + t0
+        # no minor tick on (or right next to) a major tick
+        distance = np.min(np.abs(locs[:, None] - majorlocs[None, :]), axis=1) \
+            if len(majorlocs) > 0 and len(locs) > 0 else np.full(len(locs), np.inf)
+        locs = locs[distance > minorstep / 10.0]
+        return self.raise_if_exceeds(locs)
 
 
 def _prepare_normalization(norm="lin", vmin=None, vmax=None):
@@ -294,6 +313,7 @@ class BasePlotter(with_metaclass(PlotMeta, object)):
             region = GenomicRegion.from_string(region)
         if self.fix_chromosome:
             region = region.fix_chromosome(copy=True)
+        region = self._resolve_region(region)
         if self.ax is None:
             self.ax = plt.gca()
         self._before_plot(region)
@@ -303,6 +323,13 @@ class BasePlotter(with_metaclass(PlotMeta, object)):
         if plot_output is None:
             return self.fig, self.ax
         return plot_output
+
+    def _resolve_region(self, region):
+        """
+        Fill in a missing start or end of the plotted region (e.g. a whole
+        chromosome), where the plot knows the chromosome length.
+        """
+        return region
 
     @property
     def fig(self):
@@ -317,11 +344,12 @@ class BasePlotter(with_metaclass(PlotMeta, object)):
         """
         Remove all genome coordinate tickmarks.
         """
+        # tick_params only changes this axes; the x locator is shared by all
+        # panels of a GenomicFigure (set_xticks([]) removed every panel's ticks)
         if major:
-            plt.setp(self.ax.xaxis.get_majorticklines(), visible=False)
-            self.ax.set_xticks([])
+            self.ax.xaxis.set_tick_params(which='major', length=0, labelbottom=False)
         if minor:
-            plt.setp(self.ax.xaxis.get_minorticklines(), visible=False)
+            self.ax.xaxis.set_tick_params(which='minor', length=0)
         if major or minor:
             self._draw_ticks = False
 
@@ -600,6 +628,9 @@ class BasePlotterMatrix(with_metaclass(PlotMeta, object)):
 
     def _before_plot(self, region):
         super(BasePlotterMatrix, self)._before_plot(region)
+        # automatic colour limits come from the data of each plotted region;
+        # refreshes (panning, sliders) keep them
+        self._map_norm = None
 
     def _after_plot(self, region):
         super(BasePlotterMatrix, self)._after_plot(region)
@@ -673,7 +704,12 @@ class BasePlotterMatrix(with_metaclass(PlotMeta, object)):
         cmap_data = mpl.cm.ScalarMappable(norm=self._map_norm, cmap=self.colormap)
 
         cmap_data.set_array(np.array([self.vmin, self.vmax]))
-        self.colorbar = plt.colorbar(cmap_data, cax=ax, **kwargs)
+        if ax is None:
+            # plot drawn without a GenomicFigure: take space from the plot axes
+            self.colorbar = self.ax.figure.colorbar(cmap_data, ax=self.ax, **kwargs)
+            self.cax = self.colorbar.ax
+        else:
+            self.colorbar = plt.colorbar(cmap_data, cax=ax, **kwargs)
         self.update_colorbar(vmin=self.vmin, vmax=self.vmax, baseline=baseline)
         return self.colorbar
 
@@ -761,14 +797,13 @@ class BasePlotter2D(BasePlotter):
         """
         Remove all genome coordinate tickmarks.
         """
+        # per-axes tick_params: square plots share their y axis
         if major:
-            plt.setp(self.ax.xaxis.get_majorticklines(), visible=False)
-            plt.setp(self.ax.yaxis.get_majorticklines(), visible=False)
-            self.ax.set_yticks([], minor=False)
+            self.ax.xaxis.set_tick_params(which='major', length=0)
+            self.ax.yaxis.set_tick_params(which='major', length=0, labelleft=False)
         if minor:
-            plt.setp(self.ax.xaxis.get_minorticklines(), visible=False)
-            plt.setp(self.ax.yaxis.get_minorticklines(), visible=False)
-            self.ax.set_yticks([], minor=True)
+            self.ax.xaxis.set_tick_params(which='minor', length=0)
+            self.ax.yaxis.set_tick_params(which='minor', length=0)
         if major or minor:
             self._draw_ticks = False
 
@@ -801,6 +836,9 @@ class BasePlotter2D(BasePlotter):
 
         if isinstance(y_region, string_types):
             y_region = GenomicRegion.from_string(y_region)
+
+        x_region = self._resolve_region(x_region)
+        y_region = self._resolve_region(y_region)
 
         self._current_chromosome_x = x_region.chromosome
         self._current_chromosome_y = y_region.chromosome

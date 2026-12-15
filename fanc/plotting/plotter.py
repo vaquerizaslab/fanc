@@ -593,6 +593,8 @@ class GenomicVectorArrayPlot(BasePlotterMatrix, BasePlotter1D):
 
     def _plot(self, region):
         self._draw(region)
+        if self.collection is None:
+            raise ValueError("No scores in region {}".format(region))
         self.ax.set_yscale(self.y_scale)
         self.ax.set_ylim(min(self.y_edges[0], self.y_edges[-1]),
                          max(self.y_edges[0], self.y_edges[-1]))
