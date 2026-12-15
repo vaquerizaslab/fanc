@@ -639,11 +639,14 @@ def scores_parser():
         help='Range of y-values to plot (<min> <max> inclusive)'
     )
 
+    # no short option: fancplot splits its arguments into plots at '-p'
     parser.add_argument(
-        '-p', '--parameters', dest='parameters',
+        '--parameters', dest='parameters',
         type=str,
         nargs='+',
-        help='List of specific window sizes / parameters to plot.'
+        help='List of specific window sizes / parameters to plot, '
+             'e.g. 10000 20000 or 10kb 20kb. Put this option after the '
+             'scores file.'
     )
 
     parser.add_argument(

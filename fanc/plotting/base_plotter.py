@@ -264,6 +264,8 @@ class BasePlotter(with_metaclass(PlotMeta, object)):
         if self._drawn:
             self._clear()
         self._drawn = True
+        # every plot() call draws on fresh axes (possibly of a new figure)
+        self._has_legend = False
         self.ax.set_title(self.title)
         if self.ylabel and len(self.ylabel) > 0:
             self.ax.set_ylabel(self.ylabel)
@@ -527,6 +529,24 @@ class ScalarDataPlot(BasePlotter1D):
         :return: x, y
         """
         return self._STYLES[self.style](self, regions, attribute)
+
+    def get_plot_values(self, values, regions):
+        """
+        Get x, y coordinates from separate lists of values and regions.
+
+        :param values: list of values, one per region
+        :param regions: list of :class:`~genomic_regions.GenomicRegion` objects
+        :return: x, y
+        """
+        x, y = [], []
+        for region, value in zip(regions, values):
+            if self.style == self._STYLE_STEP:
+                x += [region.start, region.end]
+                y += [value, value]
+            else:
+                x.append(int(region.center))
+                y.append(value)
+        return np.array(x), np.array(y, dtype=float)
 
     _STYLES = {_STYLE_STEP: _get_values_per_step,
                _STYLE_MID: _get_values_per_mid}
