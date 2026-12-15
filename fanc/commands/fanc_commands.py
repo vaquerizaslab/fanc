@@ -2534,7 +2534,8 @@ def pca_parser():
     parser.add_argument(
         'input',
         nargs='+',
-        help='Input Hic files'
+        help='Input Hic files (two or more), or a single PCA results table of an earlier run '
+             'to plot it again (-p).'
     )
 
     parser.add_argument(
@@ -2714,7 +2715,17 @@ def pca(argv, **kwargs):
     else:
         sample_names = argument_sample_names
 
-    if not force and os.path.exists(output_file):
+    if len(input_files) == 1:
+        # a single input is the results table of an earlier run, to plot it again
+        with open(input_files[0], 'rb') as f:
+            is_pca_table = f.readline().startswith(b'sample\t')
+        if not is_pca_table:
+            parser.error("PCA needs at least two matrices. A single input must be the "
+                         "results table of an earlier 'fanc pca' run (to plot it with -p).")
+        if plot_file is None:
+            parser.error("A single input (PCA results table) can only be plotted: use -p")
+
+    if not force and len(input_files) > 1 and os.path.exists(output_file):
         parser.error("Output file {} already exists, use -f to overwrite!".format(output_file))
 
     if not force and plot_file is not None and os.path.exists(plot_file):
@@ -3559,9 +3570,14 @@ def boundaries(argv, **kwargs):
         finally:
             b.close()
 
+    from fanc.matrix import RegionPairsContainer
+
     insulation = None
     try:
         insulation = fanc.load(input_file, mode='r')
+        if isinstance(insulation, RegionPairsContainer):
+            parser.error("Boundaries need insulation scores (fanc insulation) or a region "
+                         "file with scores, not a matrix")
         if isinstance(insulation, InsulationScores) or isinstance(insulation, ComparisonScores):
             if windows is None:
                 windows = insulation.window_sizes
@@ -3700,10 +3716,18 @@ def compare(argv, **kwargs):
     log_matrix = args.log_matrix
     tmp = args.tmp
 
+    if output_format is not None and output_format.lower() not in ('bed', 'bigwig', 'bw', 'gff'):
+        parser.error("Output format (-o) must be one of bed, bigwig, or gff")
+
     import fanc
 
     matrix1 = fanc.load(input_file1, mode='r')
-    matrix2 = fanc.load(input_file2, mode='r')
+    try:
+        matrix2 = fanc.load(input_file2, mode='r')
+    except Exception:
+        if hasattr(matrix1, 'close'):
+            matrix1.close()
+        raise
     try:
         _compare(parser, matrix1, matrix2, output_file, scale, comparison, filter_zero,
                  filter_infinite, output_format, norm, oe, log, log_matrix, tmp)
@@ -4062,6 +4086,7 @@ def _domain_scores(parser, input_file, output_file, output_format, default_outpu
             sub_output_file = None
 
     scores = None
+    matrix = None
     try:
         matrix = fanc.load(input_file, mode='r')
 
@@ -4125,6 +4150,8 @@ def _domain_scores(parser, input_file, output_file, output_format, default_outpu
     finally:
         if scores is not None:
             scores.close()
+        if matrix is not None and matrix is not scores:
+            matrix.close()
 
 
 def compartments_parser():
@@ -4381,10 +4408,14 @@ def compartments(argv, **kwargs):
                              "first argument is already an AB compartment matrix!")
 
             if os.path.exists(output_file) and not recalculate:
-                ab_matrix = fanc.load(output_file)
+                try:
+                    ab_matrix = fanc.load(output_file)
+                except ValueError:
+                    parser.error("Found existing file {}, but it is not an AB compartment matrix. "
+                                 "Use --recalculate to overwrite it.".format(output_file))
                 if not isinstance(ab_matrix, ABCompartmentMatrix):
-                    parser.error("Found existing file {}, but it is not an AB compartment matrix."
-                                 "Use -f to overwrite it.")
+                    parser.error("Found existing file {}, but it is not an AB compartment matrix. "
+                                 "Use --recalculate to overwrite it.".format(output_file))
                 logger.warning("Found existing AB compartment matrix at {}. Will not recalculate - "
                                "use --recalculate to overwrite the existing file!".format(output_file))
             else:
@@ -5032,6 +5063,8 @@ def aggregate(argv, **kwargs):
     try:
         with fanc.load(input_file, mode='r') as matrix:
             if not isinstance(matrix, AggregateMatrix):
+                if regions_file is None:
+                    parser.error("A regions file (BED, BEDPE, ...) is required to aggregate a matrix")
                 regions = fanc.load(regions_file)
 
                 b = matrix.bin_size
@@ -5147,6 +5180,8 @@ def aggregate(argv, **kwargs):
             warnings.simplefilter("ignore")
             if aggregate_matrix is not None:
                 aggregate_matrix.close()
+            if regions is not None and hasattr(regions, 'close'):
+                regions.close()
 
 
 def stats_parser():
