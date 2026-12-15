@@ -4578,58 +4578,43 @@ def expected(argv, **kwargs):
                      "({}) as input files ({})!".format(len(labels), len(input_files)))
 
     expected_values = dict()
-    distances = dict()
-    equal_distances = True
+    bin_size = None
     for label, input_file in zip(labels, input_files):
-        with fanc.load(input_file, mode='a', tmpdir=tmp) as matrix:
+        with _load_matrix(parser, input_file, mode='a', tmpdir=tmp) as matrix:
             if chromosome is not None:
-                expected = matrix.expected_values(force=recalculate, norm=norm, 
+                if chromosome not in matrix.chromosomes():
+                    parser.error("Chromosome {} not found in {}".format(chromosome, input_file))
+                expected = matrix.expected_values(force=recalculate, norm=norm,
                                                   selected_chromosome=chromosome)
             else:
-                expected, _, inter_expected = matrix.expected_values( force=recalculate, norm=norm)
+                expected, _, inter_expected = matrix.expected_values(force=recalculate, norm=norm)
                 logger.info("Inter-chromosomal expected value: {}".format(inter_expected))
-            
+
             if expected is None:
                 parser.error("No expected values found for your settings. Use '--recalculate' to generate them. "
                              "If you are using Juicer files, try setting the '--chromosome', as "
                              "no global expected values are calculated")
 
-            bin_size = matrix.bin_size
-            distance = [i * bin_size for i in range(len(expected))]
+            # one table: all matrices need the same distances
+            if bin_size is None:
+                bin_size = matrix.bin_size
+            elif matrix.bin_size != bin_size:
+                parser.error("Matrices have different bin sizes ({}: {}, {}: {})".format(
+                    labels[0], bin_size, label, matrix.bin_size))
+            if labels[0] in expected_values and len(expected) != len(expected_values[labels[0]]):
+                parser.error("Matrices have different numbers of bins ({}: {}, {}: {}). Use the same "
+                             "chromosomes (or --chromosome) for all matrices.".format(
+                                 labels[0], len(expected_values[labels[0]]), label, len(expected)))
 
             expected_values[label] = expected
-            distances[label] = distance
-
-            equal_d = True
-            for i in range(len(distance)):
-                try:
-                    if distance[i] != distances[labels[0]][i]:
-                        equal_d = False
-                        break
-                except KeyError:
-                    equal_d = False
-                    break
-
-            if not equal_d:
-                equal_distances = False
-                logger.warning("Distances of matrices are not equal. "
-                               "({} vs {}). This may be due to "
-                               "different binning of matrices.".format(labels[0], label))
 
     with open(output_file, 'w') as o:
-        if equal_distances:
-            header = "distance"
+        o.write("\t".join(["distance"] + labels) + "\n")
+        for i in range(len(expected_values[labels[0]])):
+            line = "{}".format(i * bin_size)
             for label in labels:
-                header += "\t{}".format(label)
-            o.write(header + "\n")
-
-            for i in range(len(distances[labels[0]])):
-                line = "{}".format(distances[labels[0]][i])
-                for label in labels:
-                    line += "\t{}".format(expected_values[label][i])
-                o.write(line + "\n")
-        else:
-            logger.warning("Cannot write output file due to unequal distances / bin sizes!")
+                line += "\t{}".format(expected_values[label][i])
+            o.write(line + "\n")
 
     if plot_file is not None:
         import matplotlib
@@ -4637,15 +4622,18 @@ def expected(argv, **kwargs):
         import matplotlib.pyplot as plt
         from fanc.plotting.statistics import distance_decay_plot
 
-        hics = [fanc.load(file_name) for file_name in input_files]
+        hics = []
+        try:
+            for file_name in input_files:
+                hics.append(fanc.load(file_name))
 
-        fig, ax = plt.subplots(figsize=(4, 3), dpi=300)
-        distance_decay_plot(*hics, chromosome=chromosome, norm=norm, ax=ax, labels=labels)
-        fig.savefig(plot_file)
-        plt.close(fig)
-
-        for hic in hics:
-            hic.close()
+            fig, ax = plt.subplots(figsize=(4, 3), dpi=300)
+            distance_decay_plot(*hics, chromosome=chromosome, norm=norm, ax=ax, labels=labels)
+            fig.savefig(plot_file)
+            plt.close(fig)
+        finally:
+            for hic in hics:
+                hic.close()
 
 
 def subset_parser():
@@ -5221,7 +5209,8 @@ def stats(argv, **kwargs):
 
     def stats(maskable, masked_table):
         import tables as t
-        statistics = maskable.mask_statistics(masked_table)
+        # all filters, including the read filters applied while loading pairs
+        statistics = maskable.filter_statistics()
 
         # calculate total
         if isinstance(masked_table, t.Group):
@@ -5249,74 +5238,41 @@ def stats(argv, **kwargs):
 
             with read(fastq_file, 'r') as f:
                 line_count = sum(1 for _ in f)
-            total_count += line_count/4
+            total_count += line_count // 4
 
             with open(output_file, 'a') as o:
-                o.write("fastq\t{}\tcount\t{}\n".format(fastq_file, line_count/4))
+                o.write("fastq\t{}\tcount\t{}\n".format(fastq_file, line_count // 4))
 
         with open(output_file, 'a') as o:
             o.write("fastq\ttotal\tcount\t{}\n".format(total_count))
 
-    # 2. Pairs statistics
-    if args.pairs is not None:
-        logger.info("Processing Pairs files.")
+    # 2. Pairs and 3. Hic statistics
+    for kind, paths, ending in (('pairs', args.pairs, '.pairs'), ('hic', args.hic, '.hic')):
+        if paths is None:
+            continue
+        logger.info("Processing {} files.".format('Pairs' if kind == 'pairs' else 'Hic'))
         import fanc
-        pairs_files = get_files(args.pairs, ('.pairs',))
-        pairs_summary = defaultdict(int)
-        for pairs_file in pairs_files:
-            logger.info("{}".format(pairs_file))
-            pairs = fanc.load(pairs_file, mode='r')
-            statistics, total = stats(pairs, pairs._pairs)
+        summary = defaultdict(int)
+        for file_name in get_files(paths, (ending,)):
+            logger.info("{}".format(file_name))
+            with fanc.load(file_name, mode='r') as maskable:
+                statistics, total = stats(maskable, maskable._edges)
 
             with open(output_file, 'a') as o:
                 for key in sorted(statistics.keys()):
-                    o.write("pairs\t{}\t{}\t{}\n".format(pairs_file, key, statistics[key]))
-                    pairs_summary[key] += statistics[key]
-
-            with open(output_file, 'a') as o:
-                o.write("pairs\t{}\ttotal\t{}\n".format(pairs_file, total))
-                pairs_summary['total'] += total
-
-            pairs_summary['filtered'] += total - statistics['valid']
-            pairs_summary['remaining'] += statistics['valid']
+                    o.write("{}\t{}\t{}\t{}\n".format(kind, file_name, key, statistics[key]))
+                    summary[key] += statistics[key]
+                o.write("{}\t{}\ttotal\t{}\n".format(kind, file_name, total))
+            summary['total'] += total
+            summary['filtered'] += total - statistics['valid']
+            summary['remaining'] += statistics['valid']
 
         with open(output_file, 'a') as o:
-            for key in sorted(pairs_summary.keys()):
+            for key in sorted(summary.keys()):
                 if key != 'filtered' and key != 'remaining':
-                    o.write("pairs\ttotal\t{}\t{}\n".format(key, pairs_summary[key]))
-            o.write("pairs\ttotal\tfiltered\t{}\n".format(pairs_summary['filtered']))
-            o.write("pairs\ttotal\tremaining\t{}\n".format(pairs_summary['remaining']))
-
-    # 3. Hic statistics
-    if args.hic is not None:
-        logger.info("Processing Hic files.")
-        import fanc
-        hic_files = get_files(args.hic, ('.hic',))
-
-        hic_summary = defaultdict(int)
-        for hic_file in hic_files:
-            logger.info("{}".format(hic_file))
-            hic = fanc.load(hic_file, mode='r')
-            statistics, total = stats(hic, hic._edges)
-
-            with open(output_file, 'a') as o:
-                for key in sorted(statistics.keys()):
-                    o.write("hic\t{}\t{}\t{}\n".format(hic_file, key, statistics[key]))
-                    hic_summary[key] += statistics[key]
-
-            with open(output_file, 'a') as o:
-                o.write("hic\t{}\ttotal\t{}\n".format(hic_file, total))
-                hic_summary['total'] = total
-
-            hic_summary['filtered'] += total - statistics['unmasked']
-            hic_summary['remaining'] += statistics['unmasked']
-
-        with open(output_file, 'a') as o:
-            for key in sorted(hic_summary.keys()):
-                if key != 'filtered' and key != 'remaining':
-                    o.write("hic\ttotal\t{}\t{}\n".format(key, hic_summary[key]))
-            o.write("hic\ttotal\tfiltered\t{}\n".format(hic_summary['filtered']))
-            o.write("hic\ttotal\tremaining\t{}\n".format(hic_summary['remaining']))
+                    o.write("{}\ttotal\t{}\t{}\n".format(kind, key, summary[key]))
+            o.write("{}\ttotal\tfiltered\t{}\n".format(kind, summary['filtered']))
+            o.write("{}\ttotal\tremaining\t{}\n".format(kind, summary['remaining']))
 
 
 def write_config_parser():
@@ -5344,7 +5300,9 @@ def write_config(argv, **kwargs):
     parser = write_config_parser()
 
     args = parser.parse_args(argv[2:])
-    file_name = args.config_file
+    file_name = os.path.expanduser(args.config_file if args.config_file is not None else '~/.fanc.conf')
+    if os.path.exists(file_name) and not args.force:
+        parser.error("Config file {} exists. Use -f to overwrite it.".format(file_name))
 
     from fanc.config import write_default_config
     write_default_config(file_name, overwrite=args.force)

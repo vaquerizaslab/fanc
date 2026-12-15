@@ -843,6 +843,8 @@ def auto(argv, **kwargs):
     log_file = kwargs.get("log_file", None)
     if log_file is not None:
         fanc_base_command += ['-l', log_file]
+    if kwargs.get("silent", False):
+        fanc_base_command += ['-s']
 
     bin_sizes = args.bin_sizes
     split_ligation_junction = args.split_ligation_junction
