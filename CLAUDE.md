@@ -63,7 +63,7 @@ Heavy steps use `multiprocessing` worker/queue patterns with a `WorkerMonitor` (
 - `bin/fancplot` follows the same pattern, using `commands/fancplot_commands.py` and `fancplot_command_parsers.py`. Plot classes are in `fanc/plotting/`: `base_plotter.py` and `plotter.py` (`GenomicFigure` stacks plots that share genomic coordinates), and `hic_plotter.py`.
 
 ### Configuration
-`fanc/config.py` merges the YAML file `fanc.conf` from several locations: CWD, `$fanc_CONF`, `~/fanc.conf`, `~/.fanc.conf`, `~/.config/fanc.conf` and `/etc/fanc/fanc.conf`. It covers edge buffer size, HDF5 compression, mapper paths and plotting defaults. Access it with `from fanc.config import config`.
+`fanc/config.py` merges the YAML file `fanc.conf` from several locations: CWD, `$FANC_CONF`, `~/fanc.conf`, `~/.fanc.conf`, `~/.config/fanc.conf` (or `~/.config/fanc/fanc.conf`) and `/etc/fanc/fanc.conf`. It covers edge buffer size, HDF5 compression, mapper paths and plotting defaults. Access it with `from fanc.config import config`.
 
 ## Conventions
 

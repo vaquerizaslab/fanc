@@ -57,13 +57,13 @@ def summary_statistics_plot(stats, ax=None, exclude=None, include=None, **kwargs
         labels.append(key)
         values.append(value)
 
-    sns.barplot(x=np.array(labels), y=np.array(values), ax=ax,
-                palette=palette, **kwargs)
-    sns.despine()
+    # plain bars: seaborn >= 0.13 deprecates palette without hue (removed in 0.14)
+    colors = sns.color_palette(palette, len(labels))
+    ax.bar(np.arange(len(labels)), values, color=colors, **kwargs)
+    sns.despine(ax=ax)
 
-    ax.set_xticklabels([label.get_text()
-                        for label in ax.get_xticklabels()],
-                       rotation=90)
+    ax.set_xticks(np.arange(len(labels)))
+    ax.set_xticklabels(labels, rotation=90)
 
     ax.set_ylabel("Number of read pairs")
     ax.ticklabel_format(axis='y', style='sci', scilimits=(-2, 2))
@@ -145,13 +145,13 @@ def restriction_site_distance_plot(pairs, ax=None, max_percentile=95,
                            in the distribution. The default (95) makes sure
                            the distribution is properly visible.
 
-    :param sample: If this is an integer, only <sample> random number of mate
-                   pairs are plotted in the distribution to save time. If this
-                   is set to None, all mate pairs are plotted. By default, a
-                   sample of 100000 is shown.
+    :param sample: If this is an integer, only the first <sample> mate
+                   pairs (in file order) are plotted in the distribution to
+                   save time. If this is set to None, all mate pairs are
+                   plotted. By default, 100000 pairs are shown.
     :param max_distance: If this is different from None, distances larger
                          than <max_distance> are ignored.
-    :param kwargs: Keyword arguments passed to :code:`seaborn.distplot`
+    :param kwargs: Keyword arguments passed to :code:`seaborn.histplot`
     :return: ax
     """
     if ax is None:
@@ -160,13 +160,11 @@ def restriction_site_distance_plot(pairs, ax=None, max_percentile=95,
     color = kwargs.pop('color', '#FBAFE4')
 
     distances = []
-    for i, pair in enumerate(pairs.pairs(lazy=True)):
+    for pair in itertools.islice(pairs.pairs(lazy=True), sample):
         d = pair.left.re_distance() + pair.right.re_distance()
 
         if max_distance is None or d <= max_distance:
             distances.append(d)
-        if sample is not None and i >= sample:
-            break
 
     distances = np.array(distances)
     if len(distances) == 0:
@@ -181,7 +179,13 @@ def restriction_site_distance_plot(pairs, ax=None, max_percentile=95,
         median_insert = np.nanmedian(distances)
         ax.set_xlim(left=0)
 
-    sns.distplot(distances, ax=ax, color=color, **kwargs)
+    if hasattr(sns, 'histplot'):
+        # distplot is deprecated in seaborn 0.11 and removed in 0.14
+        kwargs.setdefault('kde', True)
+        kwargs.setdefault('stat', 'density')
+        sns.histplot(distances, ax=ax, color=color, **kwargs)
+    else:  # pragma: no cover (seaborn < 0.11)
+        sns.distplot(distances, ax=ax, color=color, **kwargs)
     ax.axvline(x=median_insert, color='grey', linestyle='--')
     ax.set_xlabel("Sum of restriction site distances\n(insert size)")
     ax.set_ylabel("Density")
@@ -378,8 +382,9 @@ def aggregate_plot(aggregate_matrix, labels=None, vmin=None, vmax=None,
     if plot_colorbar:
         plt.colorbar(im, cax=cax)
 
+    # pixel i is centred on i: relative location 0.5 is the central pixel
     pixels = m.shape[0]
-    ticks = [loc * pixels if loc != 1 else pixels - 1 for loc in relative_label_locations]
+    ticks = [loc * (pixels - 1) for loc in relative_label_locations]
 
     ax.set_xticks(ticks)
     ax.set_xticklabels(labels)
@@ -446,7 +451,7 @@ def saddle_plot(ab_enrichment_matrix, cutoffs, colormap='RdBu_r',
             extent = max(abs(cutoffs[0]), abs(cutoffs[-1]))
             barplot_ax.set_yticks([-1 * extent, 0, extent])
         else:
-            barplot_ax.set_yticks([cutoffs[0], cutoffs[int(len(cutoffs) / 2)], cutoffs[1]])
+            barplot_ax.set_yticks([cutoffs[0], cutoffs[int(len(cutoffs) / 2)], cutoffs[-1]])
         barplot_ax.set_xlim(heatmap_ax.get_xlim())
         barplot_ax.get_xaxis().set_visible(False)
         barplot_ax.spines['right'].set_visible(False)
