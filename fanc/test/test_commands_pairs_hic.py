@@ -413,6 +413,13 @@ class TestHicMatrix:
         with fanc.load(out) as h:
             assert h.bin_size == 1000
 
+    # CMD-29 (fixed): intermediate objects are closed twice
+    def test_no_double_close(self, frag_hic, tmpdir):
+        with warnings.catch_warnings(record=True) as w:
+            warnings.simplefilter('always')
+            run_hic(frag_hic, tmpdir.join('o.hic'), '-b', '1kb', '--downsample', '0.5', '-tmp')
+        assert not [x for x in w if 'already closed' in str(x.message)]
+
     def test_bin_chromosomes(self, frag_hic, tmpdir):
         out = str(tmpdir.join('o.hic'))
         run_hic(frag_hic, out, '-b', '2kb', '--chromosomes', 'chr2')

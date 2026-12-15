@@ -611,6 +611,41 @@ class WorkerMonitor(object):
             return not any(self._worker_states.values())
 
 
+# index file suffixes of the supported mappers, in detection order
+# (BWA and BWA-mem2 share .amb/.ann/.pac; Bowtie2 indexes > 4 Gbp use .bt2l)
+_MAPPER_INDEX_SUFFIXES = (
+    ('bwa', ('.amb', '.ann', '.bwt', '.pac', '.sa')),
+    ('bwa-mem2', ('.amb', '.ann', '.bwt.2bit.64', '.pac', '.0123')),
+    ('bowtie2', ('.1.bt2', '.2.bt2', '.3.bt2', '.4.bt2', '.rev.1.bt2', '.rev.2.bt2')),
+    ('bowtie2', ('.1.bt2l', '.2.bt2l', '.3.bt2l', '.4.bt2l', '.rev.1.bt2l', '.rev.2.bt2l')),
+)
+
+MAPPER_TYPES = ('bowtie2', 'bwa', 'bwa-mem2')
+
+
+def mapper_index(index_path, mapper_type=None):
+    """
+    Detect the mapper of a genome index from its files.
+
+    :param index_path: Index prefix (a trailing '.' is ignored)
+    :param mapper_type: 'bowtie2', 'bwa' or 'bwa-mem2' to only look for that
+                        index type, or None to detect it (BWA, then BWA-mem2,
+                        then Bowtie2 and Bowtie2 large indexes)
+    :return: tuple (mapper type, list of index files), or (None, []) if no
+             complete index was found
+    """
+    index_path = os.path.expanduser(index_path)
+    if index_path.endswith('.'):
+        index_path = index_path[:-1]
+    for index_type, suffixes in _MAPPER_INDEX_SUFFIXES:
+        if mapper_type is not None and index_type != mapper_type:
+            continue
+        files = [index_path + suffix for suffix in suffixes]
+        if all(os.path.isfile(f) for f in files):
+            return index_type, files
+    return None, []
+
+
 # programs that write @PG lines without mapping reads
 _SAM_UTILITIES = {'samtools', 'sambamba', 'picard', 'fanc', 'fanc-map', 'gatk', 'bamutil', 'biobambam'}
 

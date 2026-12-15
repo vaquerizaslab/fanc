@@ -200,7 +200,8 @@ def map_parser():
     parser.add_argument(
         '-k', '--max-alignments', dest='max_alignments',
         type=int,
-        help='Maximum number of alignments per read to be reported.'
+        help='Maximum number of alignments per read to be reported '
+             '(Bowtie2 only).'
     )
 
     parser.add_argument(
@@ -259,8 +260,9 @@ def map_parser():
     
     parser.add_argument(
         '--mapper-type', dest='mapper_type',
+        choices=['bowtie2', 'bwa', 'bwa-mem2'],
         help='Manually set mapper type. Currently supported: bowtie2, bwa, and bwa-mem2. '
-             'Not that this is generally auto-detected from the index path.'
+             'Note that this is generally auto-detected from the index path.'
     )
 
     parser.add_argument(
@@ -279,7 +281,7 @@ def map(argv, **kwargs):
     args = parser.parse_args(argv[2:])
 
     # check arguments
-    input_files = args.input
+    input_files = [os.path.expanduser(f) for f in args.input]
     index_path = os.path.expanduser(args.index)
     output_folder = os.path.expanduser(args.output)
 
@@ -295,6 +297,7 @@ def map(argv, **kwargs):
     max_alignments = args.max_alignments
     all_alignments = args.all_alignments
     mapper_type = args.mapper_type
+    split = args.split_fastq
     tmp = args.tmp
 
     if mapper_parallel:
@@ -302,91 +305,66 @@ def map(argv, **kwargs):
     else:
         threads, mapper_threads = args.threads, 1
 
-    if restriction_enzyme is not None:
-        restriction_enzyme = restriction_enzyme.split(",")
-
     import fanc.map as map
-    from fanc.tools.general import mkdir
+    from fanc.tools.general import mapper_index, ligation_site_pattern
     from genomic_regions.files import create_temporary_copy
     from fanc.tools.files import random_name
     from fanc.config import config
     import subprocess
     import tempfile
     import shutil
-    import glob
 
-    additional_arguments = []
-    if memory_map:
-        additional_arguments += ['--mm']
-    if all_alignments:
-        additional_arguments += ['-a']
-    elif max_alignments is not None:
-        additional_arguments += ['-k', str(max_alignments)]
+    if restriction_enzyme is not None:
+        restriction_enzyme = restriction_enzyme.split(",")
+        for enzyme in restriction_enzyme:
+            try:
+                ligation_site_pattern(enzyme)
+            except (AttributeError, ValueError):
+                parser.error("Restriction enzyme '{}' is not recognized".format(enzyme))
 
     if index_path.endswith('.'):
         index_path = index_path[:-1]
 
-    if mapper_type is None:
-        mapper_type = 'bwa'
-        for ending in ('amb', 'ann', 'bwt', 'pac', 'sa'):
-            file_name = index_path + '.{}'.format(ending)
-            if not os.path.isfile(file_name):
-                mapper_type = None
-                break
-    
-    if mapper_type is None:
-        mapper_type = 'bwa-mem2'
-        for ending in ('amb', 'ann', 'bwt.2bit.64', 'pac', '0123'):
-            file_name = index_path + '.{}'.format(ending)
-            if not os.path.isfile(file_name):
-                mapper_type = None
-                break
+    detected_mapper_type, index_files = mapper_index(index_path, mapper_type=mapper_type)
+    if detected_mapper_type is None:
+        if mapper_type is None:
+            raise RuntimeError("Cannot detect mapper type from index "
+                               "(supported are Bowtie2, BWA, and BWA-mem2)")
+        parser.error("Cannot find a {} index at {}".format(mapper_type, index_path))
+    mapper_type = detected_mapper_type
 
-    if mapper_type is None:
-        mapper_type = 'bowtie2'
-        for i in range(1, 5):
-            if not os.path.exists(index_path + '.{}.bt2'.format(i)):
-                mapper_type = None
-                break
-        for i in range(1, 3):
-            if not os.path.exists(index_path + '.rev.{}.bt2'.format(i)):
-                mapper_type = None
-                break
+    if min_quality is None:
+        min_quality = 30 if mapper_type == 'bowtie2' else 3
 
-    if mapper_type is None:
-        raise RuntimeError("Cannot detect mapper type from index (supported are Bowtie2, BWA, and BWA-mem2)")
-    elif min_quality is None:
-        if mapper_type == 'bwa' or mapper_type == 'bwa-mem2':
-            min_quality = 3
-        elif mapper_type == 'bowtie2':
-            min_quality = 30
+    if mapper_type == 'bowtie2':
+        additional_arguments = ['--mm'] if memory_map else []
+        if all_alignments:
+            additional_arguments += ['-a']
+        elif max_alignments is not None:
+            additional_arguments += ['-k', str(max_alignments)]
+    else:
+        if max_alignments is not None:
+            # 'bwa mem -k' is the minimum seed length
+            parser.error("-k is only supported for Bowtie2")
+        additional_arguments = ['-a'] if all_alignments else []
+
+    if split:
+        _map_split_fastq(args, input_files, index_path, output_folder, mapper_type, min_quality)
+        return
 
     index_dir = None
+    mapper = None
     try:
         if tmp:
-            tmp = False
-
             index_dir = tempfile.mkdtemp()
-            index_base = os.path.basename(index_path)
-            if mapper_type == 'bowtie2':
-                for file_name in glob.glob(index_path + '*.bt2'):
-                    shutil.copy(file_name, index_dir)
-            elif mapper_type == 'bwa':
-                index_base = random_name()
-                for ending in ('amb', 'ann', 'bwt', 'pac', 'sa'):
-                    file_name = index_path + '.{}'.format(ending)
-                    shutil.copy(file_name, os.path.join(index_dir, '{}.{}'.format(index_base, ending)))
-            elif mapper_type == 'bwa-mem2':
-                index_base = random_name()
-                for ending in ('amb', 'ann', 'bwt.2bit.64', 'pac', '0123'):
-                    file_name = index_path + '.{}'.format(ending)
-                    shutil.copy(file_name, os.path.join(index_dir, '{}.{}'.format(index_base, ending)))
-
+            # BWA index files must share one prefix, use a fresh one
+            index_base = os.path.basename(index_path) if mapper_type == 'bowtie2' else random_name()
+            for file_name in index_files:
+                suffix = file_name[len(index_path):]
+                shutil.copy(file_name, os.path.join(index_dir, index_base + suffix))
             index_path = os.path.join(index_dir, index_base)
             logger.debug('Index path: {}'.format(index_path))
-            tmp = True
 
-        mapper = None
         if mapper_type == 'bowtie2':
             if iterative:
                 mapper = map.Bowtie2Mapper(index_path, min_quality=min_quality,
@@ -395,106 +373,128 @@ def map(argv, **kwargs):
             else:
                 mapper = map.SimpleBowtie2Mapper(index_path, additional_arguments=additional_arguments,
                                                  threads=mapper_threads)
-        elif mapper_type == 'bwa' or mapper_type == 'bwa-mem2':
+        else:
             mapper_path = config.bwa_path if mapper_type == 'bwa' else config.bwa_mem2_path
-            logger.debug("Using bwa-mem2 at '{}'".format(mapper_path))
-            
+            logger.debug("Using {} at '{}'".format(mapper_type, mapper_path))
+
             if iterative:
                 mapper = map.BwaMapper(index_path, min_quality=min_quality,
+                                       additional_arguments=additional_arguments,
                                        threads=mapper_threads, memory_map=memory_map,
                                        _bwa_path=mapper_path)
             else:
-                mapper = map.SimpleBwaMapper(index_path,
+                mapper = map.SimpleBwaMapper(index_path, additional_arguments=additional_arguments,
                                              threads=mapper_threads, memory_map=memory_map,
                                              _bwa_path=mapper_path)
 
         for input_file in input_files:
-            input_file = os.path.expanduser(input_file)
-            if len(args.input) == 1 and not os.path.isdir(output_folder):
-                output_file = output_folder
-            else:
-                output_folder = mkdir(output_folder)
-                basename, extension = os.path.splitext(os.path.basename(input_file))
-                if basename.endswith('.fastq'):
-                    basename = basename[:-6]
-                if basename.endswith('.fq'):
-                    basename = basename[:-3]
-                output_file = os.path.join(output_folder, basename + '.bam')
+            output_file = _map_output_file(input_file, output_folder, len(input_files))
 
-            if not args.split_fastq:
-                original_output_file = output_file
-                try:
-                    if tmp:
-                        tmp = False
-                        input_file = create_temporary_copy(input_file, preserve_extension=True)
-                        tmp_file = tempfile.NamedTemporaryFile(suffix=os.path.splitext(output_file)[1],
-                                                               prefix='fanc_', delete=False)
-                        tmp_file_name = tmp_file.name
-                        output_file = tmp_file_name
-                        tmp = True
+            tmp_files = []
+            success = copy_started = False
+            try:
+                mapping_input, mapping_output = input_file, output_file
+                if tmp:
+                    mapping_input = create_temporary_copy(input_file, preserve_extension=True)
+                    tmp_files.append(mapping_input)
+                    with tempfile.NamedTemporaryFile(suffix=os.path.splitext(output_file)[1],
+                                                     prefix='fanc_', delete=False) as tmp_file:
+                        mapping_output = tmp_file.name
+                    tmp_files.append(mapping_output)
 
-                    logger.info("Starting mapping for {}".format(input_file))
-                    map.iterative_mapping(input_file, output_file, mapper, threads=threads,
-                                          min_size=min_size, step_size=step_size, batch_size=batch_size,
-                                          trim_front=trim_front, restriction_enzyme=restriction_enzyme)
-                    logger.debug("Mapping complete")
-                finally:
-                    if tmp:
-                        logger.debug("Removing tmp files")
-                        os.remove(input_file)
-                        shutil.copy(output_file, original_output_file)
-                        os.remove(output_file)
-                    logger.debug("Closing mapper")
-                    mapper.close()
-            else:
-                from fanc.tools.files import split_fastq, merge_sam, gzip_splitext
-
-                logger.info("Splitting FASTQ files for mapping")
-                if os.path.isdir(output_folder):
-                    split_tmpdir = tempfile.mkdtemp(dir=output_folder)
-                else:
-                    split_tmpdir = tempfile.mkdtemp(dir=os.path.dirname(output_folder))
-                try:
-                    split_fastq_tmpdir = mkdir(os.path.join(split_tmpdir, 'fastq'))
-                    split_sam_tmpdir = mkdir(os.path.join(split_tmpdir, 'sam'))
-                    split_bam_files = []
-                    split_fastq_results = []
-                    for split_file in split_fastq(input_file, split_fastq_tmpdir):
-                        basename = os.path.basename(gzip_splitext(split_file)[0])
-                        split_bam_file = split_sam_tmpdir + '/{}.bam'.format(basename)
-                        split_bam_files.append(split_bam_file)
-
-                        split_command = ['fanc', 'map', split_file, index_path, split_bam_file,
-                                         '-m', str(min_size), '-s', str(step_size), '-t', str(threads),
-                                         '-q', str(min_quality), '-b', str(batch_size)]
-                        if not iterative:
-                            split_command += ['--no-iterative']
-                        if tmp:
-                            split_command += ['-tmp']
-                        if not mapper_parallel:
-                            split_command += ['--fanc-parallel']
-                        if memory_map:
-                            split_command += ['--memory-map']
-                        if trim_front:
-                            split_command += ['--trim-front']
-                        if restriction_enzyme is not None:
-                            split_command += ['--restriction-enzyme', ",".join(restriction_enzyme)]
-
-                        rt = subprocess.call(split_command)
-                        split_fastq_results.append(rt)
-
-                    for rt in split_fastq_results:
-                        if rt != 0:
-                            raise RuntimeError("Mapping had non-zero exit status")
-
-                    logger.info("Merging BAM files into {}".format(output_file))
-                    merge_sam(split_bam_files, output_file, tmp=tmp)
-                finally:
-                    shutil.rmtree(split_tmpdir, ignore_errors=True)
+                logger.info("Starting mapping for {}".format(input_file))
+                map.iterative_mapping(mapping_input, mapping_output, mapper, threads=threads,
+                                      min_size=min_size, step_size=step_size, batch_size=batch_size,
+                                      trim_front=trim_front, restriction_enzyme=restriction_enzyme)
+                if tmp:
+                    copy_started = True
+                    shutil.copy(mapping_output, output_file)
+                success = True
+                logger.debug("Mapping complete")
+            finally:
+                for tmp_file in tmp_files:
+                    if os.path.exists(tmp_file):
+                        os.remove(tmp_file)
+                if not success and copy_started and os.path.exists(output_file):
+                    # partial copy
+                    os.remove(output_file)
     finally:
-        if tmp:
+        if mapper is not None:
+            logger.debug("Closing mapper")
+            mapper.close()
+        if index_dir is not None:
             logger.debug("Removing index dir")
             shutil.rmtree(index_dir, ignore_errors=True)
+
+
+def _map_output_file(input_file, output_folder, n_inputs):
+    """Output path for an input FASTQ: the output itself, or <folder>/<basename>.bam."""
+    from fanc.tools.general import mkdir
+    if n_inputs == 1 and not os.path.isdir(output_folder):
+        return output_folder
+    output_folder = mkdir(output_folder)
+    basename, extension = os.path.splitext(os.path.basename(input_file))
+    if basename.endswith('.fastq'):
+        basename = basename[:-6]
+    if basename.endswith('.fq'):
+        basename = basename[:-3]
+    return os.path.join(output_folder, basename + '.bam')
+
+
+def _map_split_fastq(args, input_files, index_path, output_folder, mapper_type, min_quality):
+    """
+    'fanc map --split-fastq': map chunks of each FASTQ file in separate
+    'fanc map' processes (with the same options) and merge the results.
+    """
+    import subprocess
+    import shutil
+    import tempfile
+    from fanc.tools.general import mkdir
+    from fanc.tools.files import split_fastq, merge_sam, gzip_splitext
+
+    for input_file in input_files:
+        output_file = _map_output_file(input_file, output_folder, len(input_files))
+
+        logger.info("Splitting FASTQ files for mapping")
+        split_tmpdir = tempfile.mkdtemp(dir=os.path.dirname(os.path.abspath(output_file)))
+        try:
+            split_fastq_tmpdir = mkdir(os.path.join(split_tmpdir, 'fastq'))
+            split_sam_tmpdir = mkdir(os.path.join(split_tmpdir, 'sam'))
+            split_bam_files = []
+            for split_file in split_fastq(input_file, split_fastq_tmpdir):
+                basename = os.path.basename(gzip_splitext(split_file)[0])
+                split_bam_file = os.path.join(split_sam_tmpdir, '{}.bam'.format(basename))
+                split_bam_files.append(split_bam_file)
+
+                split_command = ['fanc', 'map', split_file, index_path, split_bam_file,
+                                 '-m', str(args.min_size), '-s', str(args.step_size),
+                                 '-t', str(args.threads), '-q', str(min_quality),
+                                 '-b', str(args.batch_size), '--mapper-type', mapper_type]
+                if not args.iterative:
+                    split_command += ['--no-iterative']
+                if args.tmp:
+                    split_command += ['-tmp']
+                if not args.mapper_parallel:
+                    split_command += ['--fanc-parallel']
+                if args.memory_map:
+                    split_command += ['--memory-map']
+                if args.trim_front:
+                    split_command += ['--trim-front']
+                if args.all_alignments:
+                    split_command += ['-a']
+                elif args.max_alignments is not None:
+                    split_command += ['-k', str(args.max_alignments)]
+                if args.restriction_enzyme is not None:
+                    split_command += ['--restriction-enzyme', args.restriction_enzyme]
+
+                rt = subprocess.call(split_command)
+                if rt != 0:
+                    raise RuntimeError("Mapping had non-zero exit status")
+
+            logger.info("Merging BAM files into {}".format(output_file))
+            merge_sam(split_bam_files, output_file, tmp=args.tmp)
+        finally:
+            shutil.rmtree(split_tmpdir, ignore_errors=True)
 
 
 def fragments_parser():
@@ -545,25 +545,30 @@ def fragments(argv, **kwargs):
     chromosomes = args.chromosomes
 
     from fanc.regions import genome_regions
-    regions = genome_regions_object = genome_regions(genome_file, re_or_bin_size)
+    genome_regions_object = genome_regions(genome_file, re_or_bin_size)
 
     from fanc.tools.files import write_bed
     import warnings
     from collections import defaultdict
 
-    if chromosomes is not None:
-        chromosomes = chromosomes.split(",")
-        chromosome_regions = defaultdict(list)
-        for region in regions:
-            chromosome_regions[region.chromosome].append(region)
-
-        regions = []
-        for chromosome in chromosomes:
-            if chromosome not in chromosome_regions:
-                raise ValueError("Chromosome {} is not found in genome. Please check your chromosome list!")
-            regions += chromosome_regions[chromosome]
-
     try:
+        # GenomicRegion objects (iterating a BED/GFF file object yields
+        # the file's native records)
+        regions = genome_regions_object.regions
+
+        if chromosomes is not None:
+            chromosomes = chromosomes.split(",")
+            chromosome_regions = defaultdict(list)
+            for region in regions:
+                chromosome_regions[region.chromosome].append(region)
+
+            regions = []
+            for chromosome in chromosomes:
+                if chromosome not in chromosome_regions:
+                    raise ValueError("Chromosome {} is not found in genome. Please check "
+                                     "your chromosome list!".format(chromosome))
+                regions += chromosome_regions[chromosome]
+
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
 
@@ -637,29 +642,30 @@ def sort_sam(argv, **kwargs):
     success = False
     original_input_file = sam_file
     original_output_file = output_file
+    tmp_files = []
     try:
         if tmp:
             tmp = False
             sam_file = create_temporary_copy(sam_file)
+            tmp_files.append(sam_file)
             if output_file is not None:
                 basename, extension = os.path.splitext(output_file)
                 with tempfile.NamedTemporaryFile(delete=False, prefix='fanc_', suffix=extension) as f:
                     output_file = f.name
+                tmp_files.append(output_file)
             tmp = True
-            logger.info("Working in tmp: {}, ".format(sam_file, output_file))
+            logger.info("Working in tmp: {}, {}".format(sam_file, output_file))
 
         output_file = sort_natural_sam(sam_file, output_file, threads=threads, sambamba=use_sambamba)
         success = True
-    finally:
         if tmp:
-            if success:
-                if original_output_file is not None:
-                    shutil.copy(output_file, original_output_file)
-                else:
-                    shutil.copy(output_file, original_input_file)
-            os.remove(sam_file)
-            if os.path.normpath(sam_file) != os.path.normpath(output_file):
-                os.remove(output_file)
+            # without output file, the temporary input copy has been sorted in place
+            shutil.copy(output_file, original_input_file if original_output_file is None
+                        else original_output_file)
+    finally:
+        for tmp_file in tmp_files:
+            if os.path.exists(tmp_file):
+                os.remove(tmp_file)
 
 
 def pairs_parser():
@@ -1470,6 +1476,12 @@ def hic(argv, **kwargs):
             copy += '::' + group
         return copy + file_name[len(name):]
 
+    def close_object(obj):
+        # close once: the finally block closes only what is still open
+        obj.close()
+        if obj in open_objects:
+            open_objects.remove(obj)
+
     def file_path(file_name):
         from fanc.compatibility.hictk import split_at_notation, split_uri
         if os.path.exists(file_name):
@@ -1600,14 +1612,14 @@ def hic(argv, **kwargs):
         if downsample is not None:
             downsample_output = output_file if subset is None else temporary_file()
             downsampled_hic = binned_hic.downsample(downsample, file_name=downsample_output)
-            binned_hic.close()
+            close_object(binned_hic)
             binned_hic = downsampled_hic
             open_objects.append(binned_hic)
 
         if subset is not None:
             subset_regions = subset.split(",")
             subset_hic = binned_hic.subset(*subset_regions, file_name=output_file)
-            binned_hic.close()
+            close_object(binned_hic)
             binned_hic = subset_hic
             open_objects.append(binned_hic)
 
@@ -1718,7 +1730,7 @@ def hic(argv, **kwargs):
                                  intra_chromosomal=not only_interchromosomal,
                                  restore_coverage=restore_coverage)
 
-        binned_hic.close()
+        close_object(binned_hic)
         success = True
     finally:
         for o in open_objects:

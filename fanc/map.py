@@ -552,9 +552,9 @@ class BwaMapper(Mapper):
                         ret2 = subprocess.call([self._path, 'shm', '-d'], stderr=subprocess.STDOUT, stdout=f_null)
                         if ret2 == 0:
                             logger.debug("Deleted memory mapped BWA index")
-
             except FileNotFoundError:
                 pass
+            self._index_in_memory = False
 
 
 class SimpleBwaMapper(BwaMapper):

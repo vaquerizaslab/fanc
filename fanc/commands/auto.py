@@ -3,9 +3,10 @@ import argparse
 import logging
 import subprocess
 import shlex
+import signal
 import uuid
 import threading
-import multiprocessing as mp
+import queue
 import tempfile
 from future.utils import string_types
 from fanc.config import config
@@ -16,11 +17,14 @@ import warnings
 # configure logging
 logger = logging.getLogger(__name__)
 
+# characters allowed in SGE/Slurm job name prefixes
+_JOB_PREFIX_RE = re.compile(r'^[A-Za-z0-9_.-]*$')
+
 
 class CommandTask(object):
     def __init__(self, command):
         if isinstance(command, string_types):
-            self.command = shlex.split(command, posix=False)
+            self.command = shlex.split(command)
         else:
             self.command = command
         self.id = uuid.uuid4()
@@ -54,9 +58,56 @@ class TaskRunner(object):
         raise NotImplementedError("Subclasses of TaskWorker must implement 'run'")
 
 
-def _run_task(task, process_id, completed_queue):
-    res = subprocess.call(task.command)
-    completed_queue.put((task, process_id, res))
+def _shell_command(command):
+    """Command (list of arguments) as a quoted shell command line."""
+    return " ".join(shlex.quote(str(c)) for c in command)
+
+
+def _check_job_prefix(task_prefix):
+    if task_prefix is None:
+        from fanc.tools.files import random_name
+        return 'fanc_' + random_name(6) + '_'
+    if not _JOB_PREFIX_RE.match(task_prefix):
+        raise ValueError("Job prefix '{}' may only contain letters, digits, '_', "
+                         "'.' and '-'".format(task_prefix))
+    return task_prefix
+
+
+def _wait_for_task(task, process, completed_queue):
+    completed_queue.put((task, process.wait()))
+
+
+def _signal_process_group(process, sig):
+    try:
+        os.killpg(process.pid, sig)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def _stop_processes(processes, timeout=10):
+    """
+    Stop running tasks and everything they started (each task runs in its
+    own process group): SIGINT first, so that FAN-C commands can remove
+    their temporary files, then SIGTERM, then SIGKILL.
+    """
+    import time
+    processes = list(processes)
+    for sig, wait in ((signal.SIGINT, timeout), (signal.SIGTERM, 5)):
+        running = [p for p in processes if p.poll() is None]
+        if len(running) == 0:
+            break
+        for p in running:
+            _signal_process_group(p, sig)
+        deadline = time.time() + wait
+        for p in running:
+            try:
+                p.wait(timeout=max(0., deadline - time.time()))
+            except subprocess.TimeoutExpired:
+                pass
+    for p in processes:
+        # leftover children of finished or unresponsive tasks
+        _signal_process_group(p, signal.SIGKILL)
+        p.wait()
 
 
 class ParallelTaskRunner(TaskRunner):
@@ -74,74 +125,117 @@ class ParallelTaskRunner(TaskRunner):
     def run(self, *args, **kwargs):
         completed = set()
         running = set()
-        completed_queue = mp.Queue()
+        completed_queue = queue.Queue()
         processes = dict()
 
-        remaining_tasks = len(self._tasks)
-        while remaining_tasks > 0:
+        # stop the running commands when fanc auto is terminated
+        previous_sigterm_handler = None
+        if threading.current_thread() is threading.main_thread():
+            def _sigterm_handler(signum, frame):
+                raise SystemExit(128 + signum)
+            previous_sigterm_handler = signal.signal(signal.SIGTERM, _sigterm_handler)
 
-            # find tasks that can be executed
-            for task in self._tasks:
-                if task.id in completed:
-                    continue
+        try:
+            remaining_tasks = len(self._tasks)
+            while remaining_tasks > 0:
 
-                if task.id in running:
-                    continue
+                # find tasks that can be executed
+                for task in self._tasks:
+                    if task.id in completed:
+                        continue
 
-                if task.threads > self._threads:
-                    raise RuntimeError("Task requests more threads ({}) than "
-                                       "available in parallel task runner ({})!".format(task.threads,
-                                                                                        self._threads))
+                    if task.id in running:
+                        continue
 
-                available_threads = self._threads - self._active_threads
-                if task.threads > available_threads:
-                    continue
+                    if task.threads > self._threads:
+                        raise RuntimeError("Task requests more threads ({}) than "
+                                           "available in parallel task runner ({})!".format(task.threads,
+                                                                                            self._threads))
 
-                is_executable = True
-                for wait_task in task.wait_for:
-                    if not wait_task.id in completed:
-                        is_executable = False
-                        break
+                    available_threads = self._threads - self._active_threads
+                    if task.threads > available_threads:
+                        continue
 
-                if not is_executable:
-                    continue
+                    is_executable = True
+                    for wait_task in task.wait_for:
+                        if not wait_task.id in completed:
+                            is_executable = False
+                            break
 
-                p_id = uuid.uuid4()
-                if not self._test:
-                    logger.debug("Running task {}".format(task.id))
-                    p = mp.Process(target=_run_task, args=(task, p_id, completed_queue))
-                    p.start()
-                    processes[p_id] = p
+                    if not is_executable:
+                        continue
+
+                    if not self._test:
+                        logger.debug("Running task {}".format(task.id))
+                        # own process group: the task and all its child
+                        # processes can be stopped together
+                        p = subprocess.Popen(task.command, start_new_session=True)
+                        processes[task.id] = p
+                        waiter = threading.Thread(target=_wait_for_task, args=(task, p, completed_queue))
+                        waiter.daemon = True
+                        waiter.start()
+                    else:
+                        print("{} (threads: {}, depends on: {}): {}".format(
+                            self._task_ixs[task.id],
+                            task.threads,
+                            ", ".join([str(self._task_ixs[t.id])
+                                       for t in task.wait_for]),
+                            " ".join(task.command))
+                        )
+
+                        completed_queue.put((task, 0))
+                    running.add(task.id)
+                    self._change_active_threads(task.threads)
+
+                # wait for any task to finish
+                task, res = completed_queue.get(block=True)
+                completed.add(task.id)
+                running.remove(task.id)
+                self._change_active_threads(-task.threads)
+                processes.pop(task.id, None)
+
+                if res != 0:
+                    raise RuntimeError("Task {} had non-zero exit status. "
+                                       "Cancelling execution of all tasks.".format(task.id))
                 else:
-                    print("{} (threads: {}, depends on: {}): {}".format(
-                        self._task_ixs[task.id],
-                        task.threads,
-                        ", ".join([str(self._task_ixs[t.id])
-                                   for t in task.wait_for]),
-                        " ".join(task.command))
-                    )
+                    remaining_tasks -= 1
+        finally:
+            if len(processes) > 0:
+                logger.info("Stopping {} running task(s)".format(len(processes)))
+                _stop_processes(processes.values())
+            if previous_sigterm_handler is not None:
+                signal.signal(signal.SIGTERM, previous_sigterm_handler)
 
-                    completed_queue.put((task, p_id, 0))
-                running.add(task.id)
-                self._change_active_threads(task.threads)
 
-            # wait for any task to finish
-            task, p_id, res = completed_queue.get(block=True)
-            completed.add(task.id)
-            running.remove(task.id)
-            self._change_active_threads(-task.threads)
-            if not self._test:
-                processes[p_id].join()
-                del processes[p_id]
+def _write_job_body(tmp_file, task, failed_log, cancel_command, cleanup_commands_file):
+    """
+    Command, failure handling and cleanup of a cluster job script. On
+    failure, the failed job is logged, cleanup commands run, and then all
+    jobs of the run are cancelled. The script exits with the command's
+    exit status. Cleanup commands can use $res ("failed" or "succeeded").
+    """
+    tmp_file.write(_shell_command(task.command) + "\n")
+    tmp_file.write("OUT=$?\n")
+    tmp_file.write("if [ $OUT -ne 0 ]; then\n")
+    tmp_file.write('    (>&2 echo "Job {} had non-zero exit status")\n'.format(failed_log[1]))
+    if failed_log[0] is not None:
+        tmp_file.write('    echo "Failed job ID: {}" >> {}\n'.format(failed_log[2], shlex.quote(failed_log[0])))
+    tmp_file.write('    res="failed"\n')
+    tmp_file.write('else\n')
+    tmp_file.write('    res="succeeded"\n')
+    tmp_file.write("fi\n\n")
 
-            if res != 0:
-                for p in processes.values():
-                    p.terminate()
-                    p.join()
-                raise RuntimeError("Task {} had non-zero exit status. "
-                                   "Cancelling execution of all tasks.".format(task.id))
-            else:
-                remaining_tasks -= 1
+    if cleanup_commands_file is not None:
+        with open(cleanup_commands_file) as f:
+            cleanup_commands = f.read()
+        tmp_file.write(cleanup_commands)
+        tmp_file.write("\n")
+
+    if cancel_command is not None:
+        tmp_file.write("if [ $OUT -ne 0 ]; then\n")
+        tmp_file.write("    {}\n".format(cancel_command))
+        tmp_file.write("fi\n")
+    tmp_file.write("exit $OUT\n")
 
 
 class SgeTaskRunner(TaskRunner):
@@ -151,11 +245,7 @@ class SgeTaskRunner(TaskRunner):
                  cleanup_commands_file=None,
                  buffer_python_output=False):
         TaskRunner.__init__(self)
-        if task_prefix is None:
-            from fanc.tools.files import random_name
-            self._task_prefix = 'fanc_' + random_name(6) + '_'
-        else:
-            self._task_prefix = task_prefix
+        self._task_prefix = _check_job_prefix(task_prefix)
 
         self._log_dir = log_dir
         if log_dir is None:
@@ -185,27 +275,12 @@ class SgeTaskRunner(TaskRunner):
                 tmp_file.write(startup_commands)
                 tmp_file.write("\n")
 
-            tmp_file.write(" ".join(task.command) + "\n")
-            tmp_file.write("OUT=$?\n")
-            tmp_file.write("if [ $OUT -ne 0 ]; then\n")
-            tmp_file.write('    (>&2 echo "Job $JOB_ID / $JOB_NAME had non-zero exit status")\n')
-            if kill is not None:
-                if self._log_dir is not None:
-                    tmp_file.write(
-                        '    echo "Failed job ID: {}" >> {}\n'.format(
-                            job_id, os.path.join(self._log_dir, self._task_prefix + "FAILED")
-                        ))
-                tmp_file.write('    {} "{}*"\n'.format(config.sge_qdel_path, self._task_prefix))
-            tmp_file.write('    res="failed"\n')
-            tmp_file.write('else\n')
-            tmp_file.write('    res="succeeded"\n')
-            tmp_file.write("fi\n\n")
-
-            if self._cleanup_commands_file is not None:
-                with open(self._cleanup_commands_file) as f:
-                    cleanup_commands = f.read()
-                tmp_file.write(cleanup_commands)
-                tmp_file.write("\n")
+            failed_log = os.path.join(self._log_dir, self._task_prefix + "FAILED") \
+                if self._log_dir is not None else None
+            cancel_command = '{} "{}*"'.format(shlex.quote(config.sge_qdel_path),
+                                               self._task_prefix) if kill else None
+            _write_job_body(tmp_file, task, (failed_log, '$JOB_ID / $JOB_NAME', job_id),
+                            cancel_command, self._cleanup_commands_file)
 
             tmp_file.flush()
 
@@ -252,11 +327,7 @@ class SlurmTaskRunner(TaskRunner):
                  cleanup_commands_file=None,
                  buffer_python_output=False):
         TaskRunner.__init__(self)
-        if task_prefix is None:
-            from fanc.tools.files import random_name
-            self._task_prefix = 'fanc_' + random_name(6) + '_'
-        else:
-            self._task_prefix = task_prefix
+        self._task_prefix = _check_job_prefix(task_prefix)
 
         self._log_dir = log_dir
         if log_dir is None:
@@ -271,7 +342,10 @@ class SlurmTaskRunner(TaskRunner):
         self._buffer_python_output = buffer_python_output
 
     def _submit_batch_command(self, task, kill=True):
+        # all jobs of a run share the job name, so that they can be cancelled together
         job_name = self._task_prefix
+        task_ix = self._task_ixs[task.id]
+        log_prefix = self._task_prefix + str(task_ix)
         with tempfile.NamedTemporaryFile('w', prefix='fanc_auto_', suffix='.sh') as tmp_file:
             tmp_file.write("#!{}\n".format(config.slurm_shell if config.slurm_shell is not None else "/bin/bash"))
             tmp_file.write("#SBATCH --nodes=1\n")
@@ -279,8 +353,6 @@ class SlurmTaskRunner(TaskRunner):
             tmp_file.write("#SBATCH --cpus-per-task={}\n".format(task.threads))
             tmp_file.write("#SBATCH --job-name={}\n".format(job_name))
             if self._log_dir is not None:
-                task_ix = self._task_ixs[task.id]
-                log_prefix = self._task_prefix + str(task_ix)
                 tmp_file.write("#SBATCH --output={}\n".format(os.path.join(self._log_dir, log_prefix + '_o')))
                 tmp_file.write("#SBATCH --error={}\n".format(os.path.join(self._log_dir, log_prefix + '_e')))
             else:
@@ -315,36 +387,19 @@ class SlurmTaskRunner(TaskRunner):
                 tmp_file.write("trap notify_handler SIGUSR1\n")
                 tmp_file.write("trap notify_handler SIGUSR2\n\n")
 
-            tmp_file.write(" ".join(task.command) + "\n")
-            tmp_file.write("OUT=$?\n")
-            tmp_file.write("if [ $OUT -ne 0 ]; then\n")
-            tmp_file.write('    (>&2 echo "Job $JOB_ID / $JOB_NAME had non-zero exit status")\n')
-            if kill is not None:
-                if self._log_dir is not None:
-                    tmp_file.write(
-                        '    echo "Failed job ID: {}" >> {}\n'.format(
-                            job_name, os.path.join(self._log_dir,
-                                                   self._task_prefix + "FAILED")
-                        ))
-                tmp_file.write('    {} --signal=USR1 -n "{}"\n'.format(config.slurm_scancel_path,
-                                                                       self._task_prefix))
-            tmp_file.write('    res="failed"\n')
-            tmp_file.write('else\n')
-            tmp_file.write('    res="succeeded"\n')
-            tmp_file.write("fi\n\n")
-
-            if self._cleanup_commands_file is not None:
-                with open(self._cleanup_commands_file) as f:
-                    cleanup_commands = f.read()
-                tmp_file.write(cleanup_commands)
-                tmp_file.write("\n")
+            failed_log = os.path.join(self._log_dir, self._task_prefix + "FAILED") \
+                if self._log_dir is not None else None
+            # cancels the pending jobs, whose dependencies can no longer be met
+            cancel_command = '{} -n "{}"'.format(shlex.quote(config.slurm_scancel_path),
+                                                 self._task_prefix) if kill else None
+            _write_job_body(tmp_file, task, (failed_log, '$SLURM_JOB_ID / $SLURM_JOB_NAME', log_prefix),
+                            cancel_command, self._cleanup_commands_file)
 
             tmp_file.flush()
 
-            with open(tmp_file.name, 'r') as f:
-                for line in f:
-                    line = line.rstrip()
-                    print(line)
+            if logger.isEnabledFor(logging.DEBUG):
+                with open(tmp_file.name, 'r') as f:
+                    logger.debug("Job script {}:\n{}".format(log_prefix, f.read()))
 
             command = [config.slurm_sbatch_path] + config.slurm_sbatch_options.split()
 
@@ -703,6 +758,9 @@ def auto_parser():
 
 
 def file_type(file_name):
+    if os.path.getsize(file_name) == 0:
+        return None
+
     # try to see if this is a valid pairs file
     from fanc.pairs import HicProPairGenerator, FourDNucleomePairGenerator
     try:
@@ -729,6 +787,37 @@ def file_type(file_name):
     if extension in ['.fq', '.fastq']:
         return 'fastq'
     return None
+
+
+def _fanc_file_type(file_name):
+    """
+    Type of a file by its content: ('hic', None) for FAN-C Hic, ('pairs', None)
+    for FAN-C pairs, (None, 'Juicer' or 'Cooler') for other matrix files,
+    and (None, None) otherwise.
+    """
+    import fanc
+    from fanc.compatibility.cooler import CoolerHic
+    from fanc.compatibility.juicer import JuicerHic
+    ds = None
+    try:
+        ds = fanc.load(file_name, mode='r')
+        if isinstance(ds, (fanc.Hic, fanc.hic.LegacyHic)):
+            return 'hic', None
+        if isinstance(ds, fanc.ReadPairs):
+            return 'pairs', None
+        if isinstance(ds, JuicerHic):
+            return None, 'Juicer'
+        if isinstance(ds, CoolerHic):
+            return None, 'Cooler'
+    except Exception:
+        pass
+    finally:
+        if ds is not None and hasattr(ds, 'close'):
+            try:
+                ds.close()
+            except Exception:
+                pass
+    return None, None
 
 
 def file_basename(file_name):
@@ -791,6 +880,10 @@ def auto(argv, **kwargs):
     output_folder = os.path.expanduser(args.output_folder)
 
     file_names = [os.path.expanduser(file_name) for file_name in args.input]
+    for file_name in file_names:
+        if not os.path.isfile(file_name):
+            parser.error("File '{}' does not exist!".format(file_name))
+
     file_types = [file_type(file_name) for file_name in file_names]
     file_basenames = [file_basename(file_name) for file_name in file_names]
 
@@ -798,9 +891,8 @@ def auto(argv, **kwargs):
         warnings.warn("The --ice option is deprecated. Please use '--norm-method ice' instead!")
         norm_method = 'ice'
 
-    for file_name in file_names:
-        if not os.path.exists(file_name):
-            parser.error("File '{}' does not exist!".format(file_name))
+    if job_prefix is not None and not _JOB_PREFIX_RE.match(job_prefix):
+        parser.error("--job-prefix may only contain letters, digits, '_', '.' and '-'")
 
     runner = None
     if run_with == 'parallel':
@@ -835,84 +927,63 @@ def auto(argv, **kwargs):
         parser.error("Runner '{}' is not valid. See --run-with "
                      "parameter for options".format(run_with))
 
+    # FAN-C Hic and pairs files (any extension): check the file contents
     for i in range(len(file_types)):
-        if file_types[i] not in ('fastq', 'sam', 'pairs_txt', 'pairs', 'hic'):
-            import fanc
-            try:
-                ds = fanc.load(file_names[i], mode='r')
-                if isinstance(ds, fanc.Hic):
-                    file_types[i] = 'hic'
-                elif isinstance(ds, fanc.ReadPairs):
-                    file_types[i] = 'pairs'
-                else:
-                    raise ValueError("Could not detect file type using fanc load.")
-            except ValueError:
-                parser.error("Not a valid input file type: {}".format(file_types[i]))
+        if file_types[i] in ('fastq', 'sam', 'pairs_txt'):
+            continue
+        detected, other = _fanc_file_type(file_names[i])
+        if detected is None:
+            if other is not None:
+                parser.error("{} is a {} file. fanc auto only works on FAN-C Hic files, "
+                             "convert it with 'fanc to-fanc' first.".format(file_names[i], other))
+            parser.error("Not a valid input file type: {}".format(file_names[i]))
+        file_types[i] = detected
 
     if basename is None:
         if len(file_basenames) == 1:
             basename = file_basenames[0]
         else:
-            basename = []
-            for pair in zip(*file_basenames):
-                if pair[0] == pair[1]:
-                    basename.append(pair[0])
-                else:
-                    break
+            # common prefix of all input files
+            basename = os.path.commonprefix(file_basenames).rstrip('._-')
             if len(basename) == 0:
                 basename = file_basenames[0]
-            else:
-                if basename[-1] in ['.', '_']:
-                    basename = "".join(basename[:-1])
-                else:
-                    basename = "".join(basename)
 
     if not output_folder[-1] == '/':
         output_folder += '/'
 
     # 0. Do some sanity checks on required flags
     is_bwa = False
-    is_bowtie2 = False
     if 'fastq' in file_types:
         if args.genome_index is None:
             parser.error("Must provide genome index (-i) when mapping FASTQ files!")
         else:
             from fanc.config import config
-            check_path = os.path.expanduser(genome_index)
-            if check_path.endswith('.'):
-                check_path = check_path[:-1]
-
-            is_bowtie2 = True
-            for i in range(1, 5):
-                if not os.path.exists(check_path + '.{}.bt2'.format(i)):
-                    is_bowtie2 = False
-            for i in range(1, 3):
-                if not os.path.exists(check_path + '.rev.{}.bt2'.format(i)):
-                    is_bowtie2 = False
-
-            is_bwa = True
-            for ending in ('amb', 'ann', 'bwt', 'pac', 'sa'):
-                if not os.path.exists(check_path + '.{}'.format(ending)):
-                    is_bwa = False
-                    
-            is_bwa2 = True
-            for ending in ('amb', 'ann', 'bwt.2bit.64', 'pac', '0123'):
-                if not os.path.exists(check_path + '.{}'.format(ending)):
-                    is_bwa2 = False
-
-            if not is_bowtie2 and not is_bwa and not is_bwa2:
+            from fanc.tools.general import mapper_index
+            mapper_type, _ = mapper_index(genome_index)
+            if mapper_type is None:
                 parser.error("Cannot detect Bowtie2, BWA or BWA-mem2 index.")
 
-            if is_bowtie2 and not which(config.bowtie2_path):
-                parser.error("bowtie2 must be in PATH or defined on config file for mapping!")
+            mapper_path = {'bowtie2': config.bowtie2_path, 'bwa': config.bwa_path,
+                           'bwa-mem2': config.bwa_mem2_path}[mapper_type]
+            if not which(mapper_path):
+                parser.error("{} must be in PATH or defined on config file "
+                             "for mapping!".format(mapper_type))
+            is_bwa = mapper_type in ('bwa', 'bwa-mem2')
 
-            if is_bwa and not which(config.bwa_path):
-                parser.error("bwa must be in PATH or defined on config file for mapping!")
-            
-            if is_bwa2 and not which(config.bwa_mem2_path):
-                parser.error("bwa-mem2 must be in PATH or defined on config file for mapping!")
+        if split_ligation_junction and restriction_enzyme is None:
+            parser.error("--split-ligation-junction requires a restriction enzyme (-r)!")
 
-    if 'fastq' in file_types or 'sam' in file_types:
+    if quality_cutoff is not None and 0 < quality_cutoff < 1:
+        # alignment score fraction: BWA only (see fanc pairs -q)
+        from fanc.tools.general import get_sam_mapper
+        for i in range(len(file_names)):
+            if (file_types[i] == 'fastq' and not is_bwa) or \
+                    (file_types[i] == 'sam' and get_sam_mapper(file_names[i]) not in ('bwa', 'bwa-mem2')):
+                parser.error("A quality cutoff (-q) between 0 and 1 (alignment score fraction) "
+                             "requires BWA alignments ({}). Use a MAPQ cutoff (> 1) "
+                             "instead.".format(file_names[i]))
+
+    if 'fastq' in file_types or 'sam' in file_types or 'pairs_txt' in file_types:
         if genome is None:
             parser.error("Must provide genome (-g) to process read pair files!")
 
@@ -1043,6 +1114,7 @@ def auto(argv, **kwargs):
         sam_sort_tasks = mapping_tasks
 
     total_pairs = 0
+    generated_pairs = set()  # pairs files created by this run
     pairs_txt_tasks = []
     # sort SAM files
     pairs_txt_files = []
@@ -1063,6 +1135,7 @@ def auto(argv, **kwargs):
                 parser.error("File exists ({}), use -f to force overwriting it.".format(pairs_file))
 
             pairs_files.append(pairs_file)
+            generated_pairs.add(pairs_file)
 
             pairs_command = fanc_base_command + ['pairs', '-f',
                                                  # loading
@@ -1071,8 +1144,6 @@ def auto(argv, **kwargs):
 
             if restriction_enzyme is not None:
                 pairs_command += ['-r', restriction_enzyme]
-            if is_bwa:
-                pairs_command.append('--bwa')
             if tmp:
                 pairs_command.append('-tmp')
             if sam_sort:
@@ -1125,7 +1196,8 @@ def auto(argv, **kwargs):
                 pairs_command += ['-r', restriction_enzyme]
             if quality_cutoff is not None:
                 pairs_command += ['-q', str(quality_cutoff)]
-            if is_bwa:
+            if is_bwa and sam_created[i]:
+                # mapped here with BWA (other files: detected from the SAM header)
                 pairs_command.append('--bwa')
             if tmp:
                 pairs_command.append('-tmp')
@@ -1139,6 +1211,7 @@ def auto(argv, **kwargs):
             sam_to_pairs_tasks.append(pairs_task)
 
             pairs_files.append(pairs_file)
+            generated_pairs.add(pairs_file)
 
         for ix, sam_pair in enumerate(reversed(sam_file_pairs)):
             file_names[sam_pair[0]] = pairs_files[ix]
@@ -1159,6 +1232,23 @@ def auto(argv, **kwargs):
         pairs_tasks = []
         for ix in pairs_files:
             pair_basename = os.path.basename(os.path.splitext(file_names[ix])[0])
+
+            filter_wait_for = sam_to_pairs_tasks
+            if file_names[ix] not in generated_pairs:
+                # input pairs file: filter a copy, never the input itself
+                pairs_copy = os.path.join(output_folder, 'pairs', pair_basename + '.pairs')
+                if pairs_copy in generated_pairs:
+                    parser.error("Output file name clash: {} would be the copy of input {} and "
+                                 "another output. Please choose a different basename "
+                                 "(-n)".format(pairs_copy, file_names[ix]))
+                if not (os.path.exists(pairs_copy) and os.path.samefile(pairs_copy, file_names[ix])):
+                    if not force_overwrite and os.path.exists(pairs_copy):
+                        parser.error("File exists ({}), use -f to force overwriting it.".format(pairs_copy))
+                    copy_task = CommandTask(['cp', file_names[ix], pairs_copy])
+                    runner.add_task(copy_task, threads=1)
+                    filter_wait_for = sam_to_pairs_tasks + [copy_task]
+                    file_names[ix] = pairs_copy
+                generated_pairs.add(pairs_copy)
 
             pairs_stats_file = output_folder + 'plots/stats/' + pair_basename + '.pairs.stats.pdf'
             ligation_error_file = output_folder + 'plots/stats/' + pair_basename + '.pairs.ligation_error.pdf'
@@ -1185,7 +1275,7 @@ def auto(argv, **kwargs):
 
             pairs_command += ['--statistics-plot', pairs_stats_file, file_names[ix]]
             pairs_task = CommandTask(pairs_command)
-            runner.add_task(pairs_task, wait_for=sam_to_pairs_tasks, threads=1)
+            runner.add_task(pairs_task, wait_for=filter_wait_for, threads=1)
             pairs_tasks.append(pairs_task)
 
             ligation_error_command = fanc_base_command + ['pairs', '--ligation-error-plot',
