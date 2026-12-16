@@ -732,6 +732,42 @@ class RegionsTable(RegionBasedWithBins, FileGroup):
 
         self._flush_regions()
 
+    def _add_regions_from_table(self, other, chunk_size=1000000):
+        """
+        Append all regions of another :class:`~RegionsTable` in one write.
+
+        Same result as :code:`add_regions(other.regions(), preserve_attributes=False)`:
+        regions get consecutive indices after the existing ones; chromosome,
+        start, end and (non-zero) strand are copied and all other fields get
+        their default values.
+
+        :param other: :class:`~RegionsTable`
+        :param chunk_size: Number of regions copied at a time
+        """
+        self._flush_regions()
+        other._flush_regions()
+        n = len(other._regions)
+        if n == 0:
+            return
+        offset = len(self._regions)
+
+        for chunk_start in range(0, n, chunk_size):
+            source = other._regions.read(chunk_start, min(n, chunk_start + chunk_size))
+            rows = np.empty(len(source), dtype=self._regions.dtype)
+            for name in rows.dtype.names:
+                rows[name] = self._regions.coldflts[name]
+            rows['ix'] = np.arange(offset + chunk_start, offset + chunk_start + len(source))
+            for name in ('chromosome', 'start', 'end'):
+                rows[name] = source[name]
+            # strand 0 means "no strand": the field keeps its default
+            stranded = source['strand'] != 0
+            rows['strand'][stranded] = source['strand'][stranded]
+            self._regions.append(rows)
+
+        self._max_region_ix = offset + n - 1
+        self._regions_dirty = True
+        self._flush_regions()
+
     def region_data(self, key, value=None):
         """
         Retrieve or add vector-data to this object. If there is existing data in this

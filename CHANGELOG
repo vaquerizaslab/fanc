@@ -39,6 +39,13 @@
   binned contacts are identical when the random assignment of integer contacts split between
   two bins is fixed; it is random as before. Hic.bin(threads=) and fanc hic -t no longer have
   an effect. Custom overlap methods and unsorted regions use the previous edge-by-edge code
+- Converting read pairs to a fragment-level Hic (fanc hic with a pairs file, fanc auto,
+  ReadPairs.to_hic) copies the regions in one table write and counts pairs per fragment pair
+  with numpy instead of row by row (1.5x faster on local storage; on network file systems
+  most of the time is spent creating the HDF5 edge tables). Fixed contacts being written to
+  edge tables that are never read when the read pairs and the Hi-C object have different
+  partitions (e.g. ReadPairs with a non-default partition_strategy, or LegacyHic output), and
+  the edge tables of the converted Hic having no mask index (edge_table[k] failed)
 - Workaround for a hictk bug: Cooler queries starting on a chromosome with a single bin
   returned no pixels; these pixels are read directly from the file
 - multiprocessing managers (mapping, read pair loading) now start with the spawn

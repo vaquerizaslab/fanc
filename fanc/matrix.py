@@ -1967,6 +1967,40 @@ class RegionPairsTable(RegionPairsContainer, Maskable, RegionsTable):
             self._edges_dirty = True
             self._disable_edge_indexes()
 
+        for _ in self._append_edge_arrays(sources, sinks, weights):
+            pass
+
+    def _append_edge_arrays(self, sources, sinks, weights=None, finished=False):
+        """
+        Append edges given as arrays to the edge tables, grouped by table.
+
+        Low-level part of :func:`~RegionPairsTable._add_edge_arrays`: it does
+        not mark the edges as changed. Yields each edge table after appending
+        its rows, so the caller can finish it while it is open.
+
+        :param sources: source region indices (int64 array)
+        :param sinks: sink region indices (int64 array)
+        :param weights: edge weights, or None for the default weight
+        :param finished: If False, new edge tables are created without
+                         indexes (for many appends; see
+                         :func:`~RegionPairsTable._enable_edge_indexes`).
+                         If True, each table must receive all its rows in
+                         this call: new tables are created with their
+                         indexes, which are updated when the rows are
+                         flushed, and the mask index and mask attributes
+                         are set for unmasked rows
+        """
+        sources = np.asarray(sources, dtype=np.int64)
+        sinks = np.asarray(sinks, dtype=np.int64)
+        if len(sources) == 0:
+            return
+
+        if self._regions_dirty:
+            self._flush_regions()
+        edge_buffer = self._edge_buffer
+        if not edge_buffer._is_initialised:
+            edge_buffer.initialise_buffers()
+
         breaks = np.asarray(self._partition_breaks, dtype=np.int64)
         source_partitions = np.searchsorted(breaks, np.minimum(sources, sinks), side='right')
         sink_partitions = np.searchsorted(breaks, np.maximum(sources, sinks), side='right')
@@ -1984,9 +2018,21 @@ class RegionPairsTable(RegionPairsContainer, Maskable, RegionsTable):
             if weights is not None:
                 rows[colnames[edge_buffer._weight_field]] = np.asarray(weights)[ix]
             edge_table = self._edge_table(int(source_partitions[start]), int(sink_partitions[start]),
-                                          create_index=False)
-            edge_table.append(rows)
+                                          create_index=finished)
+            if finished:
+                if edge_table._original_len() > 0:
+                    raise ValueError("Edge table {} already has rows".format(edge_table._v_name))
+                # what MaskedTable._update_ix sets for unmasked rows
+                mask_ixs, masked_length, stats = edge_table._mask_ixs_and_stats_from_masks(
+                    rows[edge_table._mask_field])
+                rows[edge_table._mask_index_field] = mask_ixs
+                edge_table.append(rows)
+                edge_table.attrs['masked_length'] = masked_length
+                edge_table.attrs['mask_stats'] = stats
+            else:
+                edge_table.append(rows)
             edge_table.flush(update_index=False)
+            yield edge_table
 
     def add_edges(self, edges, flush=True, *args, **kwargs):
         if self._regions_dirty:

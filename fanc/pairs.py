@@ -23,7 +23,7 @@ import msgpack
 import numpy as np
 import pysam
 import tables as t
-from future.utils import with_metaclass, viewitems, string_types
+from future.utils import with_metaclass, string_types
 
 from genomic_regions import GenomicRegion, RegionBased
 from .config import config
@@ -2149,43 +2149,51 @@ class ReadPairs(RegionPairsTable):
         """
         Convert this :class:`~ReadPairs` to a :class:`~fanc.Hic` object.
 
+        Each pair of fragments becomes a contact whose weight is the number
+        of valid (unfiltered) read pairs between them.
+
         :param file_name: Path to the :class:`~fanc.Hic` output file
         :param tmpdir: If True (or path to temporary directory) will
                        work in temporary directory until closed
         """
         hic = _hic_class(file_name=file_name, mode='w', tmpdir=tmpdir)
-        hic.add_regions(self.regions(), preserve_attributes=False)
+        hic._add_regions_from_table(self)
+        n_regions = np.int64(len(hic.regions))
 
-        hic._disable_edge_indexes()
+        def contacts(pairs_edge_table):
+            # number of valid read pairs per fragment pair
+            valid = pairs_edge_table.col(pairs_edge_table._mask_field) == 0
+            sources = pairs_edge_table.col('source')[valid].astype(np.int64)
+            sinks = pairs_edge_table.col('sink')[valid].astype(np.int64)
+            return np.unique(sources * n_regions + sinks, return_counts=True)
 
-        n_pairs = len(self)
-        pairs_counter = 0
-        with RareUpdateProgressBar(max_value=n_pairs, silent=config.hide_progressbars,
-                                   prefix="Hi-C convert") as pb:
-            for _, pairs_edge_table in self._iter_edge_tables():
+        n_partitions = len(self._partition_breaks or []) + 1
+        progress = RareUpdateProgressBar(max_value=n_partitions * (n_partitions + 1) // 2,
+                                         silent=config.hide_progressbars, prefix="Hi-C convert")
 
-                partition_edge_buffer = defaultdict(lambda: defaultdict(int))
-                for row in pairs_edge_table:
-                    key = (row['source'], row['sink'])
-                    source_partition = self._get_partition_ix(key[0])
-                    sink_partition = self._get_partition_ix(key[1])
-                    partition_edge_buffer[(source_partition, sink_partition)][key] += 1
-                    pb.update(pairs_counter)
-                    pairs_counter += 1
-
-                for hic_partition_key, edge_buffer in viewitems(partition_edge_buffer):
-                    hic_edge_table = hic._edge_table(hic_partition_key[0], hic_partition_key[1])
-                    row = hic_edge_table.row
-
-                    for (source, sink), weight in viewitems(edge_buffer):
-                        row['source'] = source
-                        row['sink'] = sink
-                        row[hic._default_score_field] = float(weight)
-                        row.append()
-                    hic_edge_table.flush(update_index=False)
+        if list(hic._partition_breaks or []) == list(self._partition_breaks or []):
+            # each pairs table fills exactly one Hi-C table: write it complete, with indexes
+            with progress as pb:
+                for (i, j), pairs_edge_table in self._iter_edge_tables():
+                    pb.update(i * n_partitions - i * (i - 1) // 2 + j - i)
+                    keys, counts = contacts(pairs_edge_table)
+                    for _ in hic._append_edge_arrays(keys // n_regions, keys % n_regions,
+                                                     counts.astype(np.float64), finished=True):
+                        pass
+        else:
+            # a Hi-C table can receive rows from several pairs tables
+            parts = []
+            with progress as pb:
+                for (i, j), pairs_edge_table in self._iter_edge_tables():
+                    pb.update(i * n_partitions - i * (i - 1) // 2 + j - i)
+                    parts.append(contacts(pairs_edge_table))
+            if parts:
+                keys = np.concatenate([k for k, _ in parts])
+                counts = np.concatenate([c for _, c in parts])
+                for _ in hic._append_edge_arrays(keys // n_regions, keys % n_regions,
+                                                 counts.astype(np.float64), finished=True):
+                    pass
         hic.flush()
-
-        hic._enable_edge_indexes()
 
         return hic
 

@@ -1105,3 +1105,205 @@ def test_sam_read_filters_on_text_reads(read_filter):
     # AUDIT PAIRS-18: clear error instead of AttributeError
     with pytest.raises(ValueError, match='SAM/BAM'):
         read_filter.valid_read(MinimalRead('chr1', 10, '+'))
+
+
+# ---------------------------------------------------------------------------
+# PERF-2: vectorised ReadPairs.to_hic
+# ---------------------------------------------------------------------------
+
+from collections import Counter
+from functools import partial
+
+from fanc.hic import Hic, LegacyHic
+from fanc.pairs import FragmentReadPairFilter, MinimalRead
+
+
+def _random_read_pairs(partition_strategy=20, n_pairs=3000, seed=0, strands=False):
+    """ReadPairs on unequal fragments of three chromosomes, with repeated fragment pairs."""
+    rng = np.random.default_rng(seed)
+    regions = []
+    for chromosome, n in (('chr1', 60), ('chr2', 45), ('chr3', 25)):
+        ends = np.cumsum(rng.integers(50, 400, n))
+        starts = np.concatenate([[1], ends[:-1] + 1])
+        for i, (start, end) in enumerate(zip(starts, ends)):
+            strand = [1, -1][i % 2] if strands and i % 3 else None
+            regions.append(GenomicRegion(chromosome, int(start), int(end), strand=strand))
+    lengths = {c: max(r.end for r in regions if r.chromosome == c) for c in ('chr1', 'chr2', 'chr3')}
+
+    pairs = ReadPairs(partition_strategy=partition_strategy)
+    pairs.add_regions(regions, preserve_attributes=False)
+    chromosomes = list(lengths)
+    for _ in range(n_pairs):
+        c1, c2 = (str(c) for c in rng.choice(chromosomes, 2))
+        # 0-based read positions
+        p1 = int(rng.integers(0, lengths[c1]))
+        # mostly close pairs on the same chromosome
+        if rng.random() < 0.6:
+            c2, p2 = c1, min(lengths[c1] - 1, p1 + int(rng.integers(0, 2000)))
+        else:
+            p2 = int(rng.integers(0, lengths[c2]))
+        pairs.add_read_pair((MinimalRead(c1, p1, '+'), MinimalRead(c2, p2, '+')), flush=False)
+    pairs.flush()
+    return pairs
+
+
+class _DropEveryFourth(FragmentReadPairFilter):
+    def valid_pair(self, fr_pair):
+        return True
+
+    def valid(self, row):
+        return row['ix'] % 4 != 0
+
+
+def _reference_contacts(pairs):
+    """Contacts of the previous to_hic: valid read pairs counted per (source, sink)."""
+    counts = Counter()
+    for _, table in pairs._iter_edge_tables():
+        for row in table:
+            counts[(int(row['source']), int(row['sink']))] += 1
+    return counts
+
+
+def _stored_contacts(hic):
+    contacts = {}
+    for _, table in hic._iter_edge_tables():
+        rows = table.read()
+        for s, t, w, m in zip(rows['source'], rows['sink'], rows['weight'], rows['_mask']):
+            assert m == 0
+            assert (int(s), int(t)) not in contacts
+            contacts[(int(s), int(t))] = float(w)
+    return contacts
+
+
+class TestToHic:
+    @pytest.mark.parametrize("pairs_partitions, hic_partitions",
+                             [(20, 20), (20, 'auto'), (17, 20), ('chromosome', 'chromosome'), ('auto', 'auto')])
+    def test_contacts(self, pairs_partitions, hic_partitions):
+        pairs = _random_read_pairs(partition_strategy=pairs_partitions)
+        try:
+            n_all = len(pairs.edges)
+            pairs.filter(_DropEveryFourth())
+            reference = _reference_contacts(pairs)
+            assert max(reference.values()) > 1 and 0 < sum(reference.values()) < n_all
+            hic = pairs.to_hic(_hic_class=partial(Hic, partition_strategy=hic_partitions))
+            try:
+                assert _stored_contacts(hic) == {k: float(v) for k, v in reference.items()}
+                m = np.asarray(hic.matrix(norm=False))
+                # the matrix (queried by region) sees every contact
+                assert np.triu(m).sum() == sum(reference.values())
+                # every row is in the edge table of its partitions
+                for (i, j), table in hic._iter_edge_tables():
+                    rows = table.read()
+                    assert all(hic._get_partition_ix(int(s)) == i and hic._get_partition_ix(int(t)) == j
+                               for s, t in zip(rows['source'], rows['sink']))
+            finally:
+                hic.close()
+        finally:
+            pairs.close()
+
+    def test_regions(self):
+        pairs = _random_read_pairs(strands=True)
+        reference = Hic()
+        try:
+            reference.add_regions(pairs.regions(), preserve_attributes=False)
+            hic = pairs.to_hic()
+            try:
+                a, b = reference._regions.read(), hic._regions.read()
+                assert a.dtype == b.dtype
+                for name in a.dtype.names:
+                    np.testing.assert_array_equal(a[name], b[name])
+                assert set(b['strand'].tolist()) == {0, 1, -1}
+                np.testing.assert_array_equal(reference._chromosomes_info.read(), hic._chromosomes_info.read())
+                assert hic.chromosomes() == ['chr1', 'chr2', 'chr3']
+            finally:
+                hic.close()
+        finally:
+            reference.close()
+            pairs.close()
+
+    def test_mask_index_and_indexes(self):
+        """The previous to_hic left the mask index at 0, so table[k] failed for k > 0."""
+        pairs = _random_read_pairs()
+        try:
+            hic = pairs.to_hic(_hic_class=partial(Hic, partition_strategy=20))
+            try:
+                n_tables = 0
+                for _, table in hic._iter_edge_tables():
+                    n = table._original_len()
+                    np.testing.assert_array_equal(table.col('_mask_ix'), np.arange(n))
+                    assert table.attrs['masked_length'] == n == len(table)
+                    assert table[n - 1]['source'] == table.read(n - 1, n)['source'][0]
+                    assert all(table.colindexed[c] for c in ('source', 'sink', '_mask_ix'))
+                    n_tables += 1
+                assert n_tables > 10
+            finally:
+                hic.close()
+        finally:
+            pairs.close()
+
+    def test_different_partitions(self):
+        # LegacyHic partitions by chromosome, the pairs in blocks of 20 fragments
+        pairs = _random_read_pairs(partition_strategy=20)
+        try:
+            reference = _reference_contacts(pairs)
+            hic = pairs.to_hic(_hic_class=LegacyHic)
+            try:
+                assert type(hic) is LegacyHic
+                assert hic._partition_breaks != pairs._partition_breaks
+                assert _stored_contacts(hic) == {k: float(v) for k, v in reference.items()}
+                for c1, c2 in (('chr1', 'chr1'), ('chr1', 'chr3'), ('chr2', 'chr3')):
+                    s1, e1 = hic.chromosome_bins[c1]
+                    s2, e2 = hic.chromosome_bins[c2]
+                    expected = sum(v for (s, t), v in reference.items()
+                                   if (s1 <= s < e1 and s2 <= t < e2) or (s2 <= s < e2 and s1 <= t < e1))
+                    assert sum(e.weight for e in hic.edges((c1, c2), lazy=True, norm=False)) == expected
+                for _, table in hic._iter_edge_tables():
+                    assert table.attrs['masked_length'] == table._original_len()
+                    assert all(table.colindexed[c] for c in ('source', 'sink', '_mask_ix'))
+            finally:
+                hic.close()
+        finally:
+            pairs.close()
+
+    def test_file_output(self, tmpdir):
+        pairs = _random_read_pairs()
+        file_name = str(tmpdir.join('out.hic'))
+        try:
+            reference = _reference_contacts(pairs)
+            pairs.to_hic(file_name=file_name).close()
+        finally:
+            pairs.close()
+        import fanc
+        with fanc.load(file_name, mode='r') as hic:
+            assert type(hic) is Hic
+            assert len(hic.edges) == len(reference)
+            assert _stored_contacts(hic) == {k: float(v) for k, v in reference.items()}
+
+    def test_empty_and_fully_masked(self):
+        pairs = _random_read_pairs(n_pairs=0)
+        try:
+            hic = pairs.to_hic()
+            try:
+                assert len(hic.regions) == len(pairs.regions)
+                assert len(hic.edges) == 0
+            finally:
+                hic.close()
+        finally:
+            pairs.close()
+
+        class DropAll(FragmentReadPairFilter):
+            def valid_pair(self, fr_pair):
+                return False
+
+            def valid(self, row):
+                return False
+        pairs = _random_read_pairs(n_pairs=200)
+        try:
+            pairs.filter(DropAll())
+            hic = pairs.to_hic()
+            try:
+                assert len(hic.edges) == 0
+            finally:
+                hic.close()
+        finally:
+            pairs.close()
