@@ -13,7 +13,6 @@ import fanc.plotting as fancplot
 
 TEST_DIR = os.path.dirname(os.path.realpath(__file__))
 HIC_FILE = os.path.join(TEST_DIR, 'test_matrix', 'cerevisiae.chrI.HindIII_upgrade.hic')
-FANCPLOT = os.path.join(TEST_DIR, '..', '..', 'bin', 'fancplot')
 REGION = 'chrI:20000-120000'
 CUSTOM_CMAPS = ('RdBuWhitespace_r', 'germany', 'germany_r', 'white_red', 'white_red_r')
 
@@ -111,7 +110,7 @@ def test_fancplot_cli(tmpdir):
     out = str(tmpdir.join('triangular.png'))
     env = dict(os.environ, MPLBACKEND='Agg')
     result = subprocess.run(
-        [sys.executable, FANCPLOT, '-o', out, REGION, '-p', 'triangular', HIC_FILE],
+        [sys.executable, '-m', 'fanc.commands.fancplot_cli', '-o', out, REGION, '-p', 'triangular', HIC_FILE],
         env=env, capture_output=True, text=True, timeout=300,
     )
     assert result.returncode == 0, result.stderr

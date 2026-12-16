@@ -22,7 +22,7 @@ Example
 
 FAN-C comes with a few example datasets that can be used to explore the basic
 functionalities of the plotting module. The paths in this example are relative
-to the top-level fanc directory where the setup.py file is located.
+to the top-level fanc directory where the pyproject.toml file is located.
 
 .. note::
     The paths to the example datasets can be accessed easily using the

@@ -10,14 +10,15 @@ From: condaforge/miniforge3:latest
     run it from the repository root so the working copy is used.
 
     One-time (and after changing fanc/tools/sambam.pyx), build the Cython extension in place:
-        apptainer exec fanc.sif python setup.py build_ext --inplace
+        apptainer exec fanc.sif python -c "from setuptools import setup; setup()" build_ext --inplace
 
     Run the tests:
         apptainer exec fanc.sif pytest
         apptainer exec fanc.sif pytest -n 4 --cov=fanc --cov-report=term-missing
 
     Run the CLIs from the working copy:
-        apptainer exec fanc.sif python bin/fanc --help
+        apptainer exec fanc.sif python -m fanc --help
+        apptainer exec fanc.sif python -m fanc.commands.fancplot_cli --help
 
 %files
     # Source archive of genomic_regions 0.1.0 (not on PyPI yet). Create it from

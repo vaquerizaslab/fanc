@@ -12,14 +12,17 @@ FAN-C (Framework for the ANalysis of C-like data) is a Python library plus two C
 # Install for development. This builds the Cython extension fanc.tools.sambam (needs cython + a C compiler)
 pip install -e .
 
-# Run the tests (setup.cfg sets testpaths = fanc/test)
+# Rebuild only the extension in place (e.g. after editing sambam.pyx or natural_cmp.c without installing)
+python -c "from setuptools import setup; setup()" build_ext --inplace
+
+# Run the tests (pyproject.toml sets testpaths = fanc/test)
 pytest
 pytest fanc/test/test_matrix.py
 pytest fanc/test/test_matrix.py::TestRegionMatrix::test_foo   # a single test
 pytest -k "insulation"
 
 # Clean build artifacts
-python setup.py clean
+rm -rf build dist *.egg-info
 
 # Build docs (Sphinx sources in docsrc/; docs/ holds pre-built HTML output)
 cd docsrc && make html
@@ -58,9 +61,10 @@ Because analysis code is written against the container interfaces, new analyses 
 Heavy steps use `multiprocessing` worker/queue patterns with a `WorkerMonitor` (see `map.py`, `pairs.py`, `hic.py`).
 
 ### CLIs
-- `bin/fanc` parses global options and then dispatches by name: `fanc <subcommand>` calls `fanc.commands.fanc_commands.<subcommand>(argv)`, with `-` replaced by `_`. Each subcommand is a pair of functions, `<name>_parser()` and `<name>(argv, **kwargs)`, and the heavy imports happen inside the command function to keep CLI startup fast. **To add a subcommand, add both functions.** No other registration is needed, but also add the name to the help text in `fanc_parser()`.
+- Packaging is configured entirely in `pyproject.toml` (setuptools backend; there is no `setup.py`). The `fanc` and `fancplot` executables are `[project.scripts]` entry points to `main()` in `fanc/commands/fanc_cli.py` and `fanc/commands/fancplot_cli.py`. Without installing, run them as `python -m fanc` and `python -m fanc.commands.fancplot_cli`.
+- `fanc_cli.py` parses global options and then dispatches by name: `fanc <subcommand>` calls `fanc.commands.fanc_commands.<subcommand>(argv)`, with `-` replaced by `_`. Each subcommand is a pair of functions, `<name>_parser()` and `<name>(argv, **kwargs)`, and the heavy imports happen inside the command function to keep CLI startup fast. **To add a subcommand, add both functions.** No other registration is needed, but also add the name to the help text in `fanc_parser()`.
 - `fanc auto` (`commands/auto.py`) builds and runs a whole pipeline of `fanc` subcommands, with task dependencies and parallelism.
-- `bin/fancplot` follows the same pattern, using `commands/fancplot_commands.py` and `fancplot_command_parsers.py`. Plot classes are in `fanc/plotting/`: `base_plotter.py` and `plotter.py` (`GenomicFigure` stacks plots that share genomic coordinates), and `hic_plotter.py`.
+- `fancplot_cli.py` follows the same pattern, using `commands/fancplot_commands.py` and `fancplot_command_parsers.py`. Plot classes are in `fanc/plotting/`: `base_plotter.py` and `plotter.py` (`GenomicFigure` stacks plots that share genomic coordinates), and `hic_plotter.py`.
 
 ### Configuration
 `fanc/config.py` merges the YAML file `fanc.conf` from several locations: CWD, `$FANC_CONF`, `~/fanc.conf`, `~/.fanc.conf`, `~/.config/fanc.conf` (or `~/.config/fanc/fanc.conf`) and `/etc/fanc/fanc.conf`. It covers edge buffer size, HDF5 compression, mapper paths and plotting defaults. Access it with `from fanc.config import config`.
@@ -68,4 +72,4 @@ Heavy steps use `multiprocessing` worker/queue patterns with a `WorkerMonitor` (
 ## Conventions
 
 - Test data lives next to the tests in `fanc/test/test_<module>/` and is located via `os.path.dirname(os.path.realpath(__file__))`.
-- On release, bump `fanc/version.py` and add an entry at the top of `CHANGELOG`. Commits usually read "Version bump and changelog update".
+- The version is defined only in `pyproject.toml` (`[project] version`). `fanc.__version__` reads it from there in a source checkout and from the installed package metadata otherwise. On release, bump it there and add an entry at the top of `CHANGELOG`. Commits usually read "Version bump and changelog update".

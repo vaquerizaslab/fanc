@@ -1,4 +1,6 @@
-#!/usr/bin/env python
+"""
+The ``fancplot`` command line tool (installed as a console script).
+"""
 
 import warnings
 import sys
@@ -36,7 +38,7 @@ class FancPlot(object):
         if global_args.print_version:
             import fanc
             print(fanc.__version__)
-            exit()
+            sys.exit()
             
         # configure logger
         verbosity = global_args.verbosity
@@ -270,5 +272,9 @@ class FancPlot(object):
         return self._parse_argument_vector(parameters)
 
 
-if __name__ == '__main__':
+def main():
     FancPlot()
+
+
+if __name__ == '__main__':
+    main()

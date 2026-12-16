@@ -1,12 +1,10 @@
 """
 Track plots in fanc/plotting/plotter.py, the fancplot plot commands
-(fanc/commands/fancplot_commands.py) and the bin/fancplot launcher.
+(fanc/commands/fancplot_commands.py) and the fancplot launcher (fanc/commands/fancplot_cli.py).
 
 Regression tests name their finding ID (AUDIT.md section 18).
 """
 import contextlib
-import importlib.machinery
-import importlib.util
 import logging
 import os
 import subprocess
@@ -23,11 +21,10 @@ import pytest
 import fanc
 import fanc.plotting as fancplot
 from fanc.architecture.domains import InsulationScores
-from fanc.commands import fancplot_commands
+from fanc.commands import fancplot_cli, fancplot_commands
 
 TEST_DIR = os.path.dirname(os.path.realpath(__file__))
 HIC_FILE = os.path.join(TEST_DIR, 'test_matrix', 'cerevisiae.chrI.HindIII_upgrade.hic')
-BIN_FANCPLOT = os.path.join(TEST_DIR, '..', '..', 'bin', 'fancplot')
 REGION = 'chrI:20000-120000'
 WINDOWS = [10000, 20000, 30000]
 
@@ -503,23 +500,18 @@ class TestPlotCommands:
         assert not matrix.file.isopen
 
 
-# -- bin/fancplot -------------------------------------------------------------
+# -- fancplot launcher ----------------------------------------------------------
 
 @pytest.fixture
 def fancplot_main(monkeypatch):
-    """Run bin/fancplot in-process: main(*argv). Restores the root logger."""
-    loader = importlib.machinery.SourceFileLoader('fancplot_bin', BIN_FANCPLOT)
-    spec = importlib.util.spec_from_loader('fancplot_bin', loader)
-    module = importlib.util.module_from_spec(spec)
-    loader.exec_module(module)
-
+    """Run the fancplot CLI in-process: main(*argv). Restores the root logger."""
     root = logging.getLogger('')
     handlers, level = list(root.handlers), root.level
 
     def main(*argv):
         monkeypatch.setattr(sys, 'argv', ['fancplot'] + [str(a) for a in argv])
         try:
-            module.FancPlot()
+            fancplot_cli.FancPlot()
         finally:
             fancplot_commands.close_files()
 
@@ -586,7 +578,7 @@ def test_fancplot_closes_files(data, tmp_path):
     out = str(tmp_path / 'c.png')
     env = dict(os.environ, MPLBACKEND='Agg')
     result = subprocess.run(
-        [sys.executable, BIN_FANCPLOT, '-o', out, REGION, '-p', 'triangular', HIC_FILE,
+        [sys.executable, '-m', 'fanc.commands.fancplot_cli', '-o', out, REGION, '-p', 'triangular', HIC_FILE,
          '-p', 'scores', data['ins']],
         env=env, capture_output=True, text=True, timeout=300,
     )

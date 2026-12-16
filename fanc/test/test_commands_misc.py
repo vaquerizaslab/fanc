@@ -1,19 +1,16 @@
 """
 Tests for ``fanc expected``, ``fanc stats``, ``fanc write-config``, the
-top-level parser (``fanc_parser``) and the ``bin/fanc`` dispatcher (audit
-batch 5).
+top-level parser (``fanc_parser``) and the ``fanc`` dispatcher
+(``fanc.commands.fanc_cli``, audit batch 5).
 
-Commands are called in-process with an argv list. ``bin/fanc`` is loaded as
-a module and run with a patched ``sys.argv``; e-mails are recorded instead
-of sent.
+Commands are called in-process with an argv list. The ``fanc`` dispatcher is
+run with a patched ``sys.argv``; e-mails are recorded instead of sent.
 
 Regression tests for bugs found in the audit are marked with their audit
 ID (CMD-n, see AUDIT.md).
 """
 import contextlib
 import gzip
-import importlib.machinery
-import importlib.util
 import io
 import logging
 import os
@@ -25,12 +22,10 @@ import pytest
 import tables
 
 import fanc
-from fanc.commands import fanc_commands
+from fanc.commands import fanc_cli, fanc_commands
 from fanc.test.test_commands_pairs_hic import write_hic, run_pairs, run_hic, SAM1, SAM2, FASTA
 
 TEST_DIR = os.path.dirname(os.path.realpath(__file__))
-REPO_DIR = os.path.dirname(os.path.dirname(TEST_DIR))
-BIN_FANC = os.path.join(REPO_DIR, 'bin', 'fanc')
 
 pytestmark = pytest.mark.filterwarnings("ignore::DeprecationWarning",
                                         "ignore::FutureWarning",
@@ -62,17 +57,12 @@ def hic_files(tmpdir):
 
 
 # ---------------------------------------------------------------------------
-# bin/fanc and fanc_parser
+# fanc dispatcher and fanc_parser
 # ---------------------------------------------------------------------------
 
 @pytest.fixture
 def fanc_main(monkeypatch):
-    """Run bin/fanc in-process: main(*argv) -> stdout. Restores the root logger."""
-    loader = importlib.machinery.SourceFileLoader('fanc_bin', BIN_FANC)
-    spec = importlib.util.spec_from_loader('fanc_bin', loader)
-    module = importlib.util.module_from_spec(spec)
-    loader.exec_module(module)
-
+    """Run the fanc CLI in-process: main(*argv) -> stdout. Restores the root logger."""
     root = logging.getLogger('')
     handlers, level = list(root.handlers), root.level
 
@@ -81,7 +71,7 @@ def fanc_main(monkeypatch):
         out = io.StringIO()
         try:
             with contextlib.redirect_stdout(out):
-                module.Fanc()
+                fanc_cli.Fanc()
         finally:
             main.output = out.getvalue()
         return main.output

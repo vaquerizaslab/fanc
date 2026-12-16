@@ -1,4 +1,6 @@
-#!/usr/bin/env python
+"""
+The ``fanc`` command line tool (installed as a console script).
+"""
 
 import os.path
 import sys
@@ -91,12 +93,12 @@ class Fanc(object):
         if args.print_version:
             import fanc
             print(fanc.__version__)
-            exit()
+            sys.exit()
 
         if args.command is None or not _is_command(args.command):
             print('Unrecognized command')
             parser.print_help()
-            exit(1)
+            sys.exit(1)
 
         # echo parameters back to user (without the SMTP password)
         fanc_command = _redacted_command(sys.argv)
@@ -149,5 +151,9 @@ class Fanc(object):
         logger.debug("Finished '{}' in {}".format(fanc_command, end_time - start_time))
 
 
-if __name__ == '__main__':
+def main():
     Fanc()
+
+
+if __name__ == '__main__':
+    main()

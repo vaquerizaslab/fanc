@@ -1,5 +1,15 @@
-Unreleased
+0.10.0
 
+- Packaging moved from setup.py/setup.cfg to pyproject.toml (setuptools backend). Install
+  with pip as before ("pip install ." or "pip install -e ."); "python setup.py ..." commands
+  no longer exist. To rebuild the Cython extension in place, run
+  python -c "from setuptools import setup; setup()" build_ext --inplace
+- The version is now defined only in pyproject.toml; fanc/version.py was removed.
+  fanc.__version__ still works (read from pyproject.toml in a source checkout, otherwise
+  from the installed package metadata)
+- The fanc and fancplot executables are now console-script entry points
+  (fanc.commands.fanc_cli:main and fanc.commands.fancplot_cli:main) instead of the scripts
+  in bin/, which was removed. "python -m fanc" runs fanc
 - Cooler (.cool, .mcool) and Juicer (.hic) files are now read with hictkpy (new dependency,
   hictkpy>=1.4) instead of the cooler package and FAN-C's own .hic parser. CoolerHic and
   JuicerHic share one implementation (fanc.compatibility.hictk.HictkHic). The cooler package

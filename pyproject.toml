@@ -1,0 +1,62 @@
+[build-system]
+# setuptools >= 74.1 reads [tool.setuptools.ext-modules]; with Cython installed,
+# setuptools compiles the .pyx sources of the extension itself
+requires = ["setuptools>=74.1", "cython"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fanc"
+# The only place the version is defined: fanc.__version__ reads it from here
+# (source checkout) or from the installed package metadata
+version = "0.10.0"
+description = "Framework for the ANalysis of C-data."
+dependencies = [
+    "numpy>=1.16.0",
+    "scipy",
+    "pillow",
+    "matplotlib>=3.1.0",
+    "pandas>=0.15.0",
+    "pysam>=0.9.1",
+    "biopython",
+    "pytest",
+    "msgpack>=1.0.0",
+    "msgpack-numpy>=0.4.6.1",
+    "scikit-learn",
+    "progressbar2",
+    "pybedtools",
+    "pyBigWig",
+    "PyYAML>=5.1",
+    "tables>=3.5.1",
+    "seaborn",
+    "future",
+    "gridmap>=0.14.0",
+    "intervaltree",
+    "genomic_regions>=0.1.0",
+    "scikit-image>=0.15.0",
+    "cooler>=0.8.0",
+    "hictkpy[numpy,pandas]>=1.4.0",
+    "h5py",
+    "Deprecated",
+]
+
+[project.scripts]
+fanc = "fanc.commands.fanc_cli:main"
+fancplot = "fanc.commands.fancplot_cli:main"
+
+[tool.setuptools]
+include-package-data = true
+
+[tool.setuptools.packages.find]
+include = ["fanc*"]
+# only directories with an __init__.py (as find_packages() did)
+namespaces = false
+
+[tool.setuptools.package-data]
+fanc = ["test/data/*/*"]
+
+[[tool.setuptools.ext-modules]]
+name = "fanc.tools.sambam"
+sources = ["fanc/tools/sambam.pyx", "fanc/tools/natural_cmp.c"]
+
+[tool.pytest.ini_options]
+testpaths = ["fanc/test"]

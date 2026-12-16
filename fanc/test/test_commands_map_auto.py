@@ -136,11 +136,10 @@ def indexes(tmpdir_factory):
 
 @pytest.fixture
 def fanc_on_path(tmpdir, monkeypatch):
-    """A 'fanc' executable on PATH that runs bin/fanc with this Python."""
+    """A 'fanc' executable on PATH that runs the fanc CLI with this Python."""
     bin_dir = tmpdir.mkdir('bin')
     shim = bin_dir.join('fanc')
-    shim.write('#!/bin/sh\nexec "{}" "{}" "$@"\n'.format(sys.executable,
-                                                          os.path.join(REPO_DIR, 'bin', 'fanc')))
+    shim.write('#!/bin/sh\nexec "{}" -m fanc "$@"\n'.format(sys.executable))
     shim.chmod(0o755)
     monkeypatch.setenv('PATH', str(bin_dir) + os.pathsep + os.environ.get('PATH', ''))
     return str(shim)

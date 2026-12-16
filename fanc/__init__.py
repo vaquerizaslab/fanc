@@ -30,8 +30,36 @@ from .pairs import ReadPairs
 from .peaks import RaoPeakInfo, RaoPeakCaller, RaoPeakFilter
 from .regions import Genome, Chromosome
 from .registry import class_id_dict
-from .version import __version__
 from .tools.load import load
+
+
+def _get_version():
+    """
+    The FAN-C version, which is defined only in pyproject.toml.
+
+    A source checkout (run from the working copy, or installed in editable
+    mode) reads it from its pyproject.toml, so a version bump shows without
+    reinstalling. Otherwise it comes from the installed package metadata.
+    """
+    pyproject = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                             'pyproject.toml')
+    try:
+        import tomllib  # Python >= 3.11
+        with open(pyproject, 'rb') as f:
+            project = tomllib.load(f).get('project', {})
+        if project.get('name') == 'fanc':
+            return project['version']
+    except (ImportError, OSError, ValueError, KeyError):
+        pass
+
+    from importlib.metadata import version, PackageNotFoundError
+    try:
+        return version('fanc')
+    except PackageNotFoundError:
+        return 'unknown'
+
+
+__version__ = _get_version()
 
 # configure logging
 logger = logging.getLogger(__name__)
