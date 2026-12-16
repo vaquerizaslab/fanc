@@ -53,6 +53,12 @@
   regions: merging matrices or read pairs, binning, copies) writes the regions table column
   by column instead of creating and copying a region object per region (6.7M fragments:
   ~55 s -> ~6 s); the stored regions are the same
+- Expected values and region mappability, recalculated after every change to a matrix
+  (binning, filtering, normalisation, merging), are summed from the edge tables with numpy
+  instead of edge by edge, with identical results. The number of possible contacts per
+  distance is counted with an autocorrelation instead of a loop that grew with the square of
+  the regions per chromosome. On a mouse MboI genome: 5 kb matrix 104 s -> 26 s per
+  recalculation, fragment-level matrix 624 s -> 38 s
 - Workaround for a hictk bug: Cooler queries starting on a chromosome with a single bin
   returned no pixels; these pixels are read directly from the file
 - multiprocessing managers (mapping, read pair loading) now start with the spawn

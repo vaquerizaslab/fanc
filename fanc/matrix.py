@@ -28,6 +28,29 @@ from .tools.load import load
 logger = logging.getLogger(__name__)
 
 
+def mappable_pairs_by_distance(mappable):
+    """
+    Number of region pairs in which both regions are mappable, by distance.
+
+    :param mappable: boolean vector, one entry per region of a chromosome
+    :return: float array c with c[k] = number of regions i with both i and
+             i + k mappable, for k = 0 .. len(mappable) - 1
+    """
+    m = np.asarray(mappable).astype(bool).astype(np.float64)
+    d = len(m)
+    if d == 0:
+        return np.zeros(0)
+    if d <= 2048:
+        counts = np.correlate(m, m, mode='full')[d - 1:]
+    else:
+        # autocorrelation by FFT; the counts are integers far below the
+        # float64 precision, so rounding gives them exactly
+        n = 1 << int(np.ceil(np.log2(2 * d)))
+        f = np.fft.rfft(m, n)
+        counts = np.rint(np.fft.irfft(f * np.conj(f), n)[:d])
+    return counts + 0.0  # no negative zeros
+
+
 def _is_index(key):
     """True for a single integer index (including numpy integers), not for bool."""
     return isinstance(key, numbers.Integral) and not isinstance(key, (bool, np.bool_))
@@ -1147,27 +1170,14 @@ class RegionMatrixContainer(RegionPairsContainer, RegionBasedWithBins):
             mappable_chromosome = np.array(mappability[chromosome_start_bin:chromosome_end_bin])
             max_distance = max(max_distance, chromosome_end_bin - chromosome_start_bin)
 
-            possible_by_distance = np.zeros(chromosome_end_bin - chromosome_start_bin)
-            sub = np.ones(chromosome_end_bin - chromosome_start_bin)
-            d = len(mappable_chromosome)
-            for i, mappable in enumerate(mappable_chromosome):
-                if mappable:
-                    possible_by_distance[:(d - i)] += np.ones(d - i)
-                else:
-                    # subtract vertical
-                    sub[i] = 0
-                    possible_by_distance[:(i+1)] -= sub[:(i+1)][::-1]
-
-            chromosome_intra_total[chromosome] = possible_by_distance
+            chromosome_intra_total[chromosome] = mappable_pairs_by_distance(mappable_chromosome)
             chromosome_mappable_counts[chromosome] = np.sum(mappable_chromosome)
 
-        possible_by_distance_whole_matrix = defaultdict(int)
+        # whole genome: sum over chromosomes (exact, the counts are integers)
+        intra_total = np.zeros(max_distance)
         for possible_by_distance in chromosome_intra_total.values():
-            for distance, count in enumerate(possible_by_distance):
-                possible_by_distance_whole_matrix[distance] += count
-
-        intra_total = [possible_by_distance_whole_matrix[i]
-                       for i in range(max_distance)]
+            intra_total[:len(possible_by_distance)] += possible_by_distance
+        intra_total = list(intra_total)
 
         inter_total = 0
         for i in range(len(chromosomes)):
@@ -2678,6 +2688,141 @@ class RegionMatrixTable(RegionMatrixContainer, RegionPairsTable):
                 self.file.remove_node(self._expected_value_group, 'uncorrected', recursive=True)
             except tables.NoSuchNodeError:
                 pass
+
+    def _edge_arrays_in_query_order(self, weight_field):
+        """
+        Source, sink and stored weight of all unmasked edges, in the order in
+        which :code:`edges()` (without a key) returns them: chromosome pairs
+        in upper-triangle order and, for each pair, the edge tables of the
+        pair's partitions, read whole or with the conditions of
+        :func:`~RegionPairsTable._edge_subset_rows_from_regions`.
+
+        :return: tuple of arrays (sources, sinks, weights), or None if an edge
+                 table has no float64 weight column
+        """
+        tables_rows = {}
+        for key, edge_table in self._iter_edge_tables():
+            if weight_field not in edge_table.colnames or \
+                    edge_table.coldtypes[weight_field] != np.float64:
+                return None
+            unmasked = edge_table.col(edge_table._mask_field) == 0
+            tables_rows[key] = (edge_table.col('source')[unmasked].astype(np.int64),
+                                edge_table.col('sink')[unmasked].astype(np.int64),
+                                edge_table.col(weight_field)[unmasked])
+
+        pieces = []
+        chromosome_bins = self.chromosome_bins
+        chromosomes = list(chromosome_bins)
+        for a in range(len(chromosomes)):
+            row_start, row_end = chromosome_bins[chromosomes[a]][0], chromosome_bins[chromosomes[a]][1] - 1
+            for b in range(a, len(chromosomes)):
+                col_start, col_end = chromosome_bins[chromosomes[b]][0], chromosome_bins[chromosomes[b]][1] - 1
+                overlap = range_overlap(row_start, row_end, col_start, col_end)
+
+                extracted = set()
+                for pa in range(self._get_partition_ix(row_start), self._get_partition_ix(row_end) + 1):
+                    for pb in range(self._get_partition_ix(col_start), self._get_partition_ix(col_end) + 1):
+                        key = (pb, pa) if pb < pa else (pa, pb)
+                        if key in extracted:
+                            continue
+                        extracted.add(key)
+                        rows = tables_rows.get(key)
+                        if rows is None:
+                            continue
+                        sources, sinks, _ = rows
+
+                        if self._is_partition_covered(pa, row_start, row_end) and \
+                                self._is_partition_covered(pb, col_start, col_end):
+                            pieces.append((key, slice(None)))
+                            continue
+
+                        in_rows = lambda x: (row_start - 1 < x) & (x < row_end + 1)
+                        in_cols = lambda x: (col_start - 1 < x) & (x < col_end + 1)
+                        condition1 = in_rows(sources) & in_cols(sinks)
+                        condition2 = in_cols(sources) & in_rows(sinks)
+                        if row_start > col_start:
+                            condition1, condition2 = condition2, condition1
+                        if overlap is not None:
+                            condition2 &= ~((overlap[0] <= sources) & (sources <= overlap[1]) &
+                                            (overlap[0] <= sinks) & (sinks <= overlap[1]))
+                        pieces.append((key, np.flatnonzero(condition1)))
+                        pieces.append((key, np.flatnonzero(condition2)))
+
+        if not pieces:
+            empty = np.zeros(0, dtype=np.int64)
+            return empty, empty, np.zeros(0, dtype=np.float64)
+        return tuple(np.concatenate([tables_rows[key][k][ix] for key, ix in pieces]) for k in range(3))
+
+    def _expected_value_sums(self, norm=True):
+        """
+        Vectorised :func:`~RegionMatrixContainer._expected_value_sums`.
+
+        Edges are read from the edge tables and summed in the same order as
+        the edge iterator, so the sums are identical (floating point
+        additions in the same order). Falls back to the edge iterator for
+        tables without a float64 weight column.
+        """
+        weight_field = getattr(self, '_default_score_field', None)
+        edges = self._edge_arrays_in_query_order(weight_field) if weight_field is not None else None
+        if edges is None:
+            return RegionMatrixContainer._expected_value_sums(self, norm=norm)
+        sources, sinks, weights = edges
+
+        n_regions = len(self.regions)
+        if weight_field == 'weight':
+            # LazyEdge.weight applies the bias of both regions (other fields are raw)
+            if norm and hasattr(self, 'bias_vector'):
+                bias = np.asarray(self.bias_vector(), dtype=np.float64)
+            else:
+                bias = np.ones(n_regions)
+            weights = weights * (bias[sources] * bias[sinks])
+
+        chromosome_bins = self.chromosome_bins
+        chromosome_of = np.zeros(n_regions, dtype=np.int64)
+        chromosome_max_distance = defaultdict(int)
+        max_distance = 0
+        offsets = {}
+        offset = 0
+        for c, (chromosome, (start, stop)) in enumerate(chromosome_bins.items()):
+            chromosome_of[start:stop] = c
+            max_distance = max(max_distance, stop - start)
+            chromosome_max_distance[chromosome] = max(chromosome_max_distance[chromosome], stop - start)
+            offsets[chromosome] = offset
+            offset += stop - start
+
+        # marginals: source, then sink (unless the same region), edge by edge
+        marginal_ix = np.column_stack([sources, sinks]).ravel()
+        marginal_weights = np.repeat(weights, 2)
+        keep = np.ones(len(marginal_ix), dtype=bool)
+        keep[1::2] = sources != sinks
+        marginals = np.zeros(n_regions)
+        np.add.at(marginals, marginal_ix[keep], marginal_weights[keep])
+
+        valid = np.zeros(n_regions, dtype=bool)
+        non_default = weights != self._default_value
+        valid[sources[non_default]] = True
+        valid[sinks[non_default]] = True
+
+        source_chromosomes = chromosome_of[sources]
+        intra = source_chromosomes == chromosome_of[sinks]
+        inter_weights = weights[~intra]
+        # sequential sum starting at 0.0, as in the edge loop
+        inter_sums = float(np.cumsum(np.concatenate([[0.0], inter_weights]))[-1])
+
+        distances = np.abs(sinks[intra] - sources[intra])
+        intra_weights = weights[intra]
+        intra_sums = np.zeros(max_distance)
+        np.add.at(intra_sums, distances, intra_weights)
+
+        chromosome_offsets = np.array([offsets[c] for c in chromosome_bins], dtype=np.int64)
+        flat_sums = np.zeros(offset)
+        np.add.at(flat_sums, chromosome_offsets[source_chromosomes[intra]] + distances, intra_weights)
+        chromosome_intra_sums = {chromosome: flat_sums[offsets[chromosome]:offsets[chromosome] + d].tolist()
+                                 for chromosome, d in chromosome_max_distance.items()}
+
+        return dict(intra_sums=intra_sums.tolist(), chromosome_intra_sums=chromosome_intra_sums,
+                    inter_sums=inter_sums, marginals=marginals.tolist(), valid=valid.tolist(),
+                    max_distance=max_distance, chromosome_max_distance=chromosome_max_distance)
 
     def _flush_edges(self, **kwargs):
         if self._edges_dirty:

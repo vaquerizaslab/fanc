@@ -1537,3 +1537,167 @@ class TestUpdateMappabilityVectorised:
             assert not any(pairs.region_data('valid'))
         finally:
             pairs.close()
+
+
+class TestExpectedValueSumsVectorised:
+    """PERF-5: RegionMatrixTable._expected_value_sums gives exactly the edge-loop sums."""
+
+    @staticmethod
+    def _matrix(partition_strategy, seed=0, n_edges=600, special=False, cls=None):
+        rng = np.random.default_rng(seed)
+        spec = (('chr1', 40), ('chr2', 30), ('chr3', 20), ('chr4', 5))
+        regions = make_regions(spec=spec, bin_size=100)
+        cls = cls or Hic
+        m = cls(partition_strategy=partition_strategy)
+        m.add_regions(regions)
+        edges = set()
+        while len(edges) < n_edges:
+            i, j = sorted(rng.integers(0, 90, 2).tolist())   # chr4 (90-94) has no edges
+            if rng.random() < 0.6:
+                j = min(89, i + int(rng.integers(0, 6)))
+            edges.add((i, j))
+        weights = rng.uniform(0.01, 9.7, len(edges))
+        if special:
+            weights[:6] = [0.0, -0.0, np.nan, 1e-300, 1e300, -3.3]
+        m.add_edges([Edge(i, j, weight=float(w)) for (i, j), w in zip(sorted(edges), weights)])
+        return m
+
+    @staticmethod
+    def _assert_identical(a, b):
+        assert set(a) == set(b)
+        for key in a:
+            x, y = a[key], b[key]
+            if isinstance(x, dict):
+                assert set(x) == set(y)
+                for c in x:
+                    np.testing.assert_array_equal(np.asarray(x[c], dtype=float), np.asarray(y[c], dtype=float))
+                    assert np.array_equal(np.signbit(np.asarray(x[c], dtype=float)),
+                                          np.signbit(np.asarray(y[c], dtype=float)))
+            elif isinstance(x, (list, np.ndarray)):
+                np.testing.assert_array_equal(np.asarray(x), np.asarray(y), err_msg=key)
+            else:
+                assert (x == y) or (np.isnan(x) and np.isnan(y)), key
+
+    @pytest.mark.parametrize("partition_strategy", [7, 13, 'chromosome', 'auto'])
+    @pytest.mark.parametrize("norm", [True, False])
+    @pytest.mark.parametrize("special", [False, True])
+    def test_identical_to_edge_loop(self, partition_strategy, norm, special):
+        m = self._matrix(partition_strategy, special=special)
+        try:
+            rng = np.random.default_rng(1)
+            m.region_data('bias', rng.uniform(0.2, 3.0, len(m.regions)))
+            m.filter(DropRegion(11))
+            fast = m._expected_value_sums(norm=norm)
+            reference = RegionMatrixContainer._expected_value_sums(m, norm=norm)
+            self._assert_identical(fast, reference)
+            assert fast['valid'][11] is False and fast['valid'][92] is False
+        finally:
+            m.close()
+
+    @pytest.mark.parametrize("norm", [True, False])
+    def test_other_score_fields(self, norm):
+        """Score fields other than 'weight' are summed without biases; missing ones count as default."""
+        rng = np.random.default_rng(3)
+        m = Hic(partition_strategy=7, additional_edge_fields={'other': tables.Float64Col(pos=1)})
+        m.add_regions(make_regions(spec=(('chr1', 20), ('chr2', 10)), bin_size=100))
+        m.add_edges([Edge(i, j, weight=float(rng.uniform(1, 5)), other=float(rng.uniform(-1, 1)))
+                     for i in range(30) for j in range(i, 30) if rng.random() < 0.3])
+        try:
+            m.region_data('bias', rng.uniform(0.5, 2, 30))
+            for field in ('other', 'missing'):
+                m._default_score_field = field
+                self._assert_identical(m._expected_value_sums(norm=norm),
+                                       RegionMatrixContainer._expected_value_sums(m, norm=norm))
+        finally:
+            m.close()
+
+    def test_no_edges(self):
+        m = Hic()
+        m.add_regions(make_regions())
+        try:
+            self._assert_identical(m._expected_value_sums(), RegionMatrixContainer._expected_value_sums(m))
+        finally:
+            m.close()
+
+    def test_not_float64_falls_back(self, monkeypatch):
+        m = self._matrix(7)
+        calls = []
+        original = RegionMatrixContainer._expected_value_sums
+
+        def spy(self, *args, **kwargs):
+            calls.append(1)
+            return original(self, *args, **kwargs)
+        try:
+            monkeypatch.setattr(RegionMatrixContainer, '_expected_value_sums', spy)
+            m._expected_value_sums()
+            assert calls == []
+            m._default_score_field = None
+            m._expected_value_sums()
+            assert calls == [1]
+        finally:
+            m.close()
+
+    def test_expected_values_unchanged(self):
+        m = self._matrix(13)
+        try:
+            m.region_data('bias', np.random.default_rng(2).uniform(0.5, 2, len(m.regions)))
+            fast = m.expected_values_and_marginals(force=True)
+            m._expected_value_sums = lambda norm=True: RegionMatrixContainer._expected_value_sums(m, norm=norm)
+            reference = m.expected_values_and_marginals(force=True)
+            for x, y in zip(fast, reference):
+                if isinstance(x, dict):
+                    for c in x:
+                        np.testing.assert_array_equal(x[c], y[c])
+                else:
+                    np.testing.assert_array_equal(np.asarray(x), np.asarray(y))
+        finally:
+            m.close()
+
+
+def _reference_possible_by_distance(mappable_chromosome):
+    """Previous loop of possible_contacts."""
+    mappable_chromosome = np.array(mappable_chromosome)
+    d = len(mappable_chromosome)
+    possible_by_distance = np.zeros(d)
+    sub = np.ones(d)
+    for i, mappable in enumerate(mappable_chromosome):
+        if mappable:
+            possible_by_distance[:(d - i)] += np.ones(d - i)
+        else:
+            sub[i] = 0
+            possible_by_distance[:(i + 1)] -= sub[:(i + 1)][::-1]
+    return possible_by_distance
+
+
+class TestPossibleContactsVectorised:
+    """PERF-5: possible_contacts counts mappable pairs exactly, without a quadratic Python loop."""
+
+    @pytest.mark.parametrize("d", [0, 1, 2, 7, 2048, 2049, 5000, 30000])
+    @pytest.mark.parametrize("density", [0.0, 0.3, 0.9, 1.0])
+    def test_counts(self, d, density):
+        from fanc.matrix import mappable_pairs_by_distance
+        m = np.random.default_rng(d).random(d) < density
+        counts = mappable_pairs_by_distance(m)
+        reference = _reference_possible_by_distance(m)
+        np.testing.assert_array_equal(counts, reference)
+        assert not np.any(np.signbit(counts))
+        if d:
+            assert counts[0] == m.sum()
+
+    def test_truthy_values(self):
+        from fanc.matrix import mappable_pairs_by_distance
+        values = [1, 0, 2.5, np.nan, 0.0, True, False, 1]
+        np.testing.assert_array_equal(mappable_pairs_by_distance(values),
+                                      _reference_possible_by_distance(values))
+
+    def test_possible_contacts(self, hic):
+        valid = [i not in (1, 6) for i in range(N)]
+        intra, chromosome_intra, inter = hic.possible_contacts(mappability=valid)
+        expected = {c: _reference_possible_by_distance(valid[s:e]) for c, (s, e) in CHROMOSOME_BINS.items()}
+        for c in expected:
+            np.testing.assert_array_equal(chromosome_intra[c], expected[c])
+        whole = np.zeros(5)
+        for c in expected:
+            whole[:len(expected[c])] += expected[c]
+        assert list(intra) == list(whole)
+        assert inter == 4 * 2 + 4 * 2 + 2 * 2
