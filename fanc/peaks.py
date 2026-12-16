@@ -9,6 +9,7 @@ from collections import defaultdict, OrderedDict
 import tables as t
 from genomic_regions import GenomicRegion
 from .matrix import RegionMatrixTable, Edge, LazyEdge
+from .regions import all_regions
 from .general import MaskFilter
 import msgpack
 import msgpack_numpy
@@ -477,7 +478,7 @@ class RaoPeakInfo(RegionMatrixTable):
         :return: :class:`~PeakInfo`
         """
         merged_peaks = PeakInfo(file_name=file_name, mode='w')
-        merged_peaks.add_regions(self.regions(lazy=True), preserve_attributes=False)
+        merged_peaks.add_regions(all_regions(self), preserve_attributes=False)
 
         bin_size = self.bin_size
         max_distance = euclidian_distance / bin_size

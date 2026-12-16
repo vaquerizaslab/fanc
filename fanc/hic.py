@@ -1,5 +1,5 @@
 from .config import config
-from .regions import Chromosome, Genome, RegionsTable
+from .regions import Chromosome, Genome, RegionsTable, all_regions
 from .matrix import RegionMatrixTable, RegionMatrixContainer, RegionPairsTable, LazyEdge
 from abc import abstractmethod, ABCMeta
 from future.utils import with_metaclass
@@ -564,7 +564,7 @@ class Hic(RegionMatrixTable):
         # binned legacy matrices are stored in the current format
         cls = Hic if isinstance(self, LegacyHic) else self.__class__
         hic = cls(*args, **kwargs)
-        hic.add_regions(regions.regions(lazy=True), preserve_attributes=False)
+        hic.add_regions(all_regions(regions), preserve_attributes=False)
         regions.close()
         hic.load_from_hic(self, threads=threads, chromosomes=chromosomes)
 

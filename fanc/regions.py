@@ -725,30 +725,80 @@ class RegionsTable(RegionBasedWithBins, FileGroup):
         :param regions: List (or any iterator) with objects that
                         describe a genomic region. See
                         :class:`~RegionsTable.add_region` for options.
+                        All regions of another :class:`~RegionsTable`
+                        (the table itself or its :code:`regions`) are
+                        copied column by column, which is much faster.
         """
+        other = regions if isinstance(regions, RegionsTable) else getattr(regions, '_region_based', None)
+        if isinstance(other, RegionsTable) and other is not self and len(args) <= 1 and \
+                set(kwargs) <= {'preserve_attributes'}:
+            preserve_attributes = args[0] if args else kwargs.get('preserve_attributes', True)
+            if self._add_regions_from_table(other, preserve_attributes=preserve_attributes,
+                                            lazy=getattr(regions, '_lazy', False)):
+                return
+
         self._regions_dirty = True
         for i, region in enumerate(regions):
             self.add_region(region, *args, **kwargs)
 
         self._flush_regions()
 
-    def _add_regions_from_table(self, other, chunk_size=1000000):
+    def _region_copy_columns(self, other, preserve_attributes, lazy=False):
+        """
+        Columns of this regions table that :func:`~RegionsTable._add_region`
+        would fill from the regions of other (besides ix, chromosome, start,
+        end and strand), or None if this cannot be done column by column.
+
+        :param lazy: The regions of other would be iterated lazily
+        """
+        if type(self)._add_region is not RegionsTable._add_region or \
+                type(self).add_region is not RegionBased.add_region or \
+                type(other)._row_to_region is not RegionsTable._row_to_region or \
+                type(other)._region_iter is not RegionsTable._region_iter:
+            return None
+        if not preserve_attributes or len(other._regions) == 0:
+            return []
+
+        # what add_region stores is a copy of each region: its attributes
+        # are the same for every row of other (lazy regions copy all columns
+        # of other, others all but the region description fields)
+        sample = next(iter(other.regions(lazy=lazy))).copy()
+        columns = []
+        for name in self._regions.colnames[5:]:
+            if not hasattr(sample, name):
+                continue
+            if name in other._regions.colnames and name not in ('ix', 'chromosome', 'start', 'end', 'strand'):
+                columns.append(name)
+            else:
+                # filled from a GenomicRegion attribute of that name
+                return None
+        return columns
+
+    def _add_regions_from_table(self, other, preserve_attributes=False, lazy=False, chunk_size=1000000):
         """
         Append all regions of another :class:`~RegionsTable` in one write.
 
-        Same result as :code:`add_regions(other.regions(), preserve_attributes=False)`:
+        Same result as :code:`add_regions(list(other.regions), preserve_attributes=...)`:
         regions get consecutive indices after the existing ones; chromosome,
-        start, end and (non-zero) strand are copied and all other fields get
-        their default values.
+        start, end and (non-zero) strand are copied. With preserve_attributes,
+        the other fields that both tables have (and the mask index) are
+        copied as well; all other fields get their default values.
 
         :param other: :class:`~RegionsTable`
+        :param preserve_attributes: Copy the fields both tables have
+        :param lazy: Same result as adding :code:`other.regions(lazy=True)`
+                     (lazy regions also carry the mask index)
         :param chunk_size: Number of regions copied at a time
+        :return: False if the regions cannot be copied column by column
+                 (nothing was added), True otherwise
         """
+        columns = self._region_copy_columns(other, preserve_attributes, lazy=lazy)
+        if columns is None:
+            return False
+
         self._flush_regions()
         other._flush_regions()
         n = len(other._regions)
-        if n == 0:
-            return
         offset = len(self._regions)
 
         for chunk_start in range(0, n, chunk_size):
@@ -762,11 +812,15 @@ class RegionsTable(RegionBasedWithBins, FileGroup):
             # strand 0 means "no strand": the field keeps its default
             stranded = source['strand'] != 0
             rows['strand'][stranded] = source['strand'][stranded]
+            for name in columns:
+                rows[name] = source[name]
             self._regions.append(rows)
 
-        self._max_region_ix = offset + n - 1
+        if n > 0:
+            self._max_region_ix = offset + n - 1
         self._regions_dirty = True
         self._flush_regions()
+        return True
 
     def region_data(self, key, value=None):
         """
@@ -1251,3 +1305,33 @@ class Genome(FileGroup):
         if selection_region.start is None:
             return res_chromosome.sequence
         return res_chromosome.sequence[selection_region.start - 1:selection_region.end]
+
+
+class _LazyTableRegions(object):
+    """
+    All regions of a :class:`~RegionsTable`, iterated lazily, which
+    :func:`~RegionsTable.add_regions` copies column by column.
+    """
+    _lazy = True
+
+    def __init__(self, regions_table):
+        self._region_based = regions_table
+
+    def __len__(self):
+        return len(self._region_based.regions)
+
+    def __iter__(self):
+        return self._region_based.regions(lazy=True)
+
+
+def all_regions(region_based):
+    """
+    All regions of an object, iterated lazily, as an argument for
+    :func:`~RegionsTable.add_regions`.
+
+    Same result as :code:`region_based.regions(lazy=True)`, but the regions of
+    a :class:`~RegionsTable` are copied column by column.
+    """
+    if isinstance(region_based, RegionsTable):
+        return _LazyTableRegions(region_based)
+    return region_based.regions(lazy=True)

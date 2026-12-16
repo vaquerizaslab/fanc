@@ -2157,7 +2157,7 @@ class ReadPairs(RegionPairsTable):
                        work in temporary directory until closed
         """
         hic = _hic_class(file_name=file_name, mode='w', tmpdir=tmpdir)
-        hic._add_regions_from_table(self)
+        hic.add_regions(self.regions, preserve_attributes=False)
         n_regions = np.int64(len(hic.regions))
 
         def contacts(pairs_edge_table):

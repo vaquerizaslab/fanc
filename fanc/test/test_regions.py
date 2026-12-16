@@ -858,3 +858,165 @@ class TestRegionExportCoordinates:
         assert [l[:6] for l in self._read(out)] == [
             ['chr1', '10000', '11000', 'chr1', '30000', '31000'],
             ['chr1', '20000', '21000', 'chr1', '40000', '41000']]
+
+
+# ---------------------------------------------------------------------------
+# PERF-4: add_regions copies the regions of another RegionsTable column by column
+# ---------------------------------------------------------------------------
+
+from fanc.regions import all_regions
+
+
+def _source_table(n=50, extra=True, seed=0):
+    rng = np.random.default_rng(seed)
+    fields = {'score': t.Float32Col(), 'name': t.StringCol(10), 'valid': t.BoolCol(dflt=True)} if extra else None
+    table = RegionsTable(additional_fields=fields)
+    regions = []
+    for i in range(n):
+        chromosome = 'chr1' if i < n // 2 else 'chrX'
+        start = (i % (n // 2)) * 100 + 1
+        kwargs = {'score': float(rng.uniform(-1, 1)), 'name': 'r{}'.format(i), 'valid': bool(i % 3)} if extra else {}
+        regions.append(GenomicRegion(chromosome, start, start + 99, strand=[None, 1, -1][i % 3], **kwargs))
+    table.add_regions(regions)
+    # non-zero mask indices
+    table._regions.modify_column(colname='_mask_ix', column=np.arange(n) * 2)
+    return table
+
+
+def _target_table(kind, existing=0):
+    if kind == 'plain':
+        table = RegionsTable()
+    elif kind == 'shared':
+        table = RegionsTable(additional_fields={'score': t.Float64Col(), 'valid': t.BoolCol(),
+                                                'other': t.Int32Col(dflt=7)})
+    else:  # a Hic matrix: bias and valid columns
+        from fanc.hic import Hic
+        table = Hic()
+    if existing:
+        table.add_regions([GenomicRegion('chr0', i * 10 + 1, i * 10 + 10) for i in range(existing)],
+                          preserve_attributes=False)
+    return table
+
+
+class TestAddRegionsFromTable:
+    @pytest.mark.parametrize("kind", ['plain', 'shared', 'hic'])
+    @pytest.mark.parametrize("preserve_attributes", [True, False])
+    @pytest.mark.parametrize("existing", [0, 4])
+    @pytest.mark.parametrize("extra", [True, False])
+    def test_same_as_region_by_region(self, kind, preserve_attributes, existing, extra):
+        source = _source_table(extra=extra)
+        targets = [_target_table(kind, existing) for _ in range(4)]
+        try:
+            # column by column (RegionIter / all_regions), and region by region from generators
+            targets[0].add_regions(source.regions, preserve_attributes=preserve_attributes)
+            targets[1].add_regions(source.regions(), preserve_attributes=preserve_attributes)
+            targets[2].add_regions(all_regions(source), preserve_attributes=preserve_attributes)
+            targets[3].add_regions(source.regions(lazy=True), preserve_attributes=preserve_attributes)
+            fast, by_region, fast_lazy, lazy = (tg._regions.read() for tg in targets)
+            for a, b in ((fast, by_region), (fast_lazy, lazy)):
+                assert a.dtype == b.dtype
+                for name in a.dtype.names:
+                    np.testing.assert_array_equal(a[name], b[name], err_msg=name)
+            np.testing.assert_array_equal(targets[0]._chromosomes_info.read(), targets[1]._chromosomes_info.read())
+            assert len(targets[0].regions) == existing + len(source.regions)
+            assert targets[0].chromosomes() == (['chr0'] if existing else []) + ['chr1', 'chrX']
+            if preserve_attributes and kind == 'shared' and extra:
+                np.testing.assert_allclose(fast['score'][existing:], source._regions.col('score'), rtol=1e-6)
+            # lazy regions also carry the mask index
+            assert (fast_lazy['_mask_ix'][existing:] != 0).any() == preserve_attributes
+            assert not fast['_mask_ix'].any()
+        finally:
+            source.close()
+            for tg in targets:
+                tg.close()
+
+    def test_table_itself_and_positional_argument(self):
+        source = _source_table()
+        a, b = _target_table('shared'), _target_table('shared')
+        try:
+            a.add_regions(source, False)
+            b.add_regions(list(source.regions()), False)
+            np.testing.assert_array_equal(a._regions.read(), b._regions.read())
+        finally:
+            for x in (source, a, b):
+                x.close()
+
+    def test_attribute_column_falls_back(self, monkeypatch):
+        """A column only in the target with the name of a GenomicRegion attribute is filled from it."""
+        source = _source_table()
+        fast = RegionsTable(additional_fields={'center': t.Float64Col()})
+        slow = RegionsTable(additional_fields={'center': t.Float64Col()})
+        calls = []
+        original = RegionsTable.add_region
+
+        def spy(self, *args, **kwargs):
+            calls.append(1)
+            return original(self, *args, **kwargs)
+        try:
+            monkeypatch.setattr(RegionsTable, 'add_region', spy)
+            fast.add_regions(source.regions)
+            assert len(calls) == len(source.regions)
+            monkeypatch.undo()
+            slow.add_regions(source.regions())
+            np.testing.assert_array_equal(fast._regions.read(), slow._regions.read())
+            assert fast._regions.col('center')[0] == source.regions[0].center
+        finally:
+            for x in (source, fast, slow):
+                x.close()
+
+    def test_one_region_object(self, monkeypatch):
+        """Only one sample region is created, not one per row."""
+        source = _source_table(n=200)
+        target = _target_table('hic')
+        calls = []
+        original = RegionsTable._row_to_region
+
+        def spy(self, *args, **kwargs):
+            calls.append(1)
+            return original(self, *args, **kwargs)
+        monkeypatch.setattr(RegionsTable, '_row_to_region', spy)
+        try:
+            target.add_regions(source.regions, preserve_attributes=True)
+            assert len(target.regions) == 200
+            assert len(calls) == 1
+        finally:
+            monkeypatch.undo()
+            source.close()
+            target.close()
+
+    def test_empty_source(self):
+        source = RegionsTable()
+        target = _target_table('plain', existing=3)
+        try:
+            target.add_regions(source.regions)
+            assert len(target.regions) == 3
+            assert target.chromosomes() == ['chr0']
+        finally:
+            source.close()
+            target.close()
+
+    def test_chunks(self):
+        source = _source_table(n=50)
+        a, b = _target_table('shared'), _target_table('shared')
+        try:
+            a._add_regions_from_table(source, preserve_attributes=True, chunk_size=7)
+            b.add_regions(source.regions(), preserve_attributes=True)
+            np.testing.assert_array_equal(a._regions.read(), b._regions.read())
+        finally:
+            for x in (source, a, b):
+                x.close()
+
+    def test_all_regions(self):
+        source = _source_table()
+        try:
+            regions = all_regions(source)
+            assert regions._region_based is source and regions._lazy
+            assert len(regions) == 50
+            assert [r.start for r in regions] == [r.start for r in source.regions]
+        finally:
+            source.close()
+
+        class NotATable(object):
+            def regions(self, lazy=False):
+                return iter(['lazy' if lazy else 'not lazy'])
+        assert list(all_regions(NotATable())) == ['lazy']

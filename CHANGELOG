@@ -49,6 +49,10 @@
 - Updating which regions have contacts (after loading and filtering read pairs, fanc pairs)
   reads the edge columns directly instead of iterating over edges, which created an object
   for every region and opened every edge table twice (3x faster on a mouse MboI genome)
+- Copying the regions of one FAN-C object into another (add_regions with another object's
+  regions: merging matrices or read pairs, binning, copies) writes the regions table column
+  by column instead of creating and copying a region object per region (6.7M fragments:
+  ~55 s -> ~6 s); the stored regions are the same
 - Workaround for a hictk bug: Cooler queries starting on a chromosome with a single bin
   returned no pixels; these pixels are read directly from the file
 - multiprocessing managers (mapping, read pair loading) now start with the spawn

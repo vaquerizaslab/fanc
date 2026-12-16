@@ -21,7 +21,7 @@ from future.utils import string_types
 from genomic_regions import RegionBased, GenomicRegion
 from .config import config
 from .general import Maskable, MaskedTable
-from .regions import LazyGenomicRegion, RegionsTable, RegionBasedWithBins
+from .regions import LazyGenomicRegion, RegionsTable, RegionBasedWithBins, all_regions
 from .tools.general import RareUpdateProgressBar, create_col_index, range_overlap, str_to_int
 from .tools.load import load
 
@@ -858,7 +858,7 @@ class RegionPairsContainer(RegionBased):
         if not RegionPairsContainer.regions_identical(pairs):
             raise ValueError("Regions in pair objects are not identical, cannot perform merge!")
 
-        merged_pairs.add_regions(pairs[0].regions(lazy=True))
+        merged_pairs.add_regions(all_regions(pairs[0]))
 
         # non-lazy, unnormalised edges, so that all edge attributes are copied as stored
         for pair_object in pairs:
@@ -1421,7 +1421,7 @@ class RegionMatrixContainer(RegionPairsContainer, RegionBasedWithBins):
         cls = self.__class__ if target_class is None else target_class
 
         copy = cls(**kwargs)
-        copy.add_regions(self.regions(lazy=True))
+        copy.add_regions(all_regions(self))
 
         total = len(self.edges)
         with RareUpdateProgressBar(max_value=total) as pb:
@@ -2489,7 +2489,7 @@ class RegionPairsTable(RegionPairsContainer, Maskable, RegionsTable):
         kwargs['partition_strategy'] = [int(b) for b in breaks[0]]
         new_pairs = cls._new_with_fields_of(pairs[0], *args, **kwargs)
 
-        new_pairs.add_regions(pairs[0].regions(lazy=True))
+        new_pairs.add_regions(all_regions(pairs[0]))
         new_pairs._disable_edge_indexes()
 
         # create edge tables
@@ -2543,7 +2543,7 @@ class RegionPairsTable(RegionPairsContainer, Maskable, RegionsTable):
         kwargs = dict(kwargs)
         kwargs['mode'] = 'w'
         merged_pairs = cls._new_with_fields_of(pairs[0], *args, **kwargs)
-        merged_pairs.add_regions(pairs[0].regions(lazy=True))
+        merged_pairs.add_regions(all_regions(pairs[0]))
 
         # non-lazy, unnormalised edges, so that all edge attributes are copied as stored
         for pair_object in pairs:
@@ -2842,7 +2842,7 @@ class RegionMatrixTable(RegionMatrixContainer, RegionPairsTable):
         new_matrix = cls(*args, **kwargs)
 
         logger.info("Adding regions to merged matrix")
-        new_matrix.add_regions(matrices[0].regions(lazy=True))
+        new_matrix.add_regions(all_regions(matrices[0]))
 
         if hasattr(new_matrix, 'bias_vector'):
             # the merged contacts are raw counts: the biases of the inputs do
@@ -2920,7 +2920,7 @@ class RegionMatrixTable(RegionMatrixContainer, RegionPairsTable):
         kwargs = dict(kwargs)
         kwargs['mode'] = 'w'
         merged_matrix = cls(*args, **kwargs)
-        merged_matrix.add_regions(matrices[0].regions(lazy=True), preserve_attributes=False)
+        merged_matrix.add_regions(all_regions(matrices[0]), preserve_attributes=False)
 
         default_field = getattr(merged_matrix, '_default_score_field', 'weight')
 
