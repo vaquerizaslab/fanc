@@ -309,11 +309,7 @@ def _load_paired_sam_worker(monitor, input_file_queue, output_file_queue, fi, fe
         monitor.set_worker_idle(worker_uuid)
         logger.debug("Worker {} waiting for input".format(worker_uuid))
         s = datetime.now()
-        input_data = input_file_queue.get(True)
-        if isinstance(input_data, Exception):
-            output_file_queue.put(input_data)
-            break
-        read_pairs_file, chunk_size, unmappable = input_data
+        read_pairs_file, chunk_size, unmappable = input_file_queue.get(True)
         w = datetime.now() - s
         logger.debug("Worker {} wait time: {}".format(worker_uuid, w))
         cumulative_wait_time += w.total_seconds()
@@ -998,6 +994,9 @@ class SamBamReadPairGenerator(ReadPairGenerator):
                         self._unmappable_count += 1
                     next_read = next(iterator)
             except StopIteration:
+                # every read taken from the iterator has been handled; keeping
+                # the last one as 'next_read' would return it again as a group
+                next_read = None
                 if len(reads) == 0:
                     raise
             return reads[0].qname.encode(), reads, next_read
@@ -1507,12 +1506,6 @@ class ReadPairs(RegionPairsTable):
                     right_fragment_chromosome=f_chromosome_ix2)
 
         self._add_pair(edge)
-
-    def _default_edge_list(self):
-        record = [None] * len(self._field_names_dict)
-        for name, ix in self._field_names_dict.items():
-            record[ix] = self._edge_field_defaults[name]
-        return record
 
     def add_read_pair(self, read_pair, flush=True):
         fi1, fi2 = self._read_pair_fragment_info(read_pair)
@@ -2226,8 +2219,25 @@ class ReadPairs(RegionPairsTable):
     
     @classmethod
     def merge(cls, pairs, *args, **kwargs):
+        """
+        Merge two or more :class:`~ReadPairs` objects.
+
+        Only read pairs that pass the filters of their input object are
+        merged; the merged object has no pair filters applied. Read filter
+        statistics are summed. Pairs are numbered anew, so that each pair
+        index (used e.g. by the PCR duplicate filter) is unique.
+
+        :param pairs: list of :class:`~ReadPairs`
+        :param args: Positional arguments passed to the constructor of
+                     the merged object
+        :param kwargs: Keyword arguments passed to the constructor of
+                       the merged object
+        :return: merged :class:`~ReadPairs`
+        """
+        pairs = list(pairs)
         merged_pairs = super(ReadPairs, cls).merge(pairs, *args, **kwargs)
-        
+        merged_pairs._renumber_pairs()
+
         read_stats = defaultdict(int)
         for pair in pairs:
             try:
@@ -2235,10 +2245,25 @@ class ReadPairs(RegionPairsTable):
                     read_stats[key] += value
             except AttributeError:
                 pass
-            
+
         merged_pairs.meta.read_filter_stats = read_stats
-        
+
         return merged_pairs
+
+    def _renumber_pairs(self):
+        """
+        Assign consecutive pair indexes to all stored pairs (in edge table
+        order, including masked pairs), and continue from there for pairs
+        added later.
+        """
+        offset = 0
+        for _, edge_table in self._iter_edge_tables():
+            n = edge_table._original_len()
+            if n > 0:
+                edge_table.modify_column(colname='ix', column=np.arange(offset, offset + n))
+            offset += n
+        self._pair_count = offset
+        self.flush()
 
 
 class FragmentReadPair(object):
