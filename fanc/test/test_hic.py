@@ -91,18 +91,19 @@ class TestDiagonalFilter:
 # --------------------------------------------------------------------------
 
 import os
-import queue
-import threading
+import random
 
-import msgpack
 import tables
 
+import fanc.hic as hic_module
 from fanc.hic import (Hic, LegacyHic, HicEdgeFilter, LowCoverageFilter, kr_balancing,
                       vanilla_coverage_norm, sqrt_vanilla_coverage_norm, correct_matrix,
                       get_bias_vector, _get_overlap_map, _edge_overlap_split_rao,
-                      _bin_hic_partition_worker, _marginal_error)
+                      _marginal_error, _chromosome_codes, _region_arrays, _overlap_ranges,
+                      _rao_split_arrays, _sum_pairs)
 from fanc.matrix import Edge
-from test_matrix_core import (make_matrix, make_regions, make_list_matrix, dense, all_pairs,
+from test_matrix_core import (make_matrix, make_regions, make_list_matrix, make_pairs, DropRegion,
+                              dense, all_pairs,
                               weight, N, ListMatrix)
 
 
@@ -200,32 +201,6 @@ class TestOverlapMap:
             [[], [], [], [0], [0], [0], [1], [1], [1], [1]]
 
 
-class TestBinWorker:
-    """_bin_hic_partition_worker run in this process (it normally runs in child processes)."""
-    def _run(self, file_name, partitions, overlap_map):
-        qin, qout = queue.Queue(), queue.Queue()
-        for p in partitions:
-            qin.put(p)
-        qin.put(None)
-        _bin_hic_partition_worker(file_name, qin, qout, msgpack.dumps(overlap_map),
-                                  _edge_overlap_split_rao, threading.Lock())
-        return [qout.get() for _ in partitions]
-
-    def test_worker(self, fine_hic_file):
-        with Hic(fine_hic_file, mode='r') as source:
-            new = make_regions(spec=(('chr1', 4), ('chr2', 3), ('chr3', 2)), bin_size=1000)
-            overlap_map = _get_overlap_map(source.regions(lazy=False), new)
-            n = len(source.regions)
-            raw_total = contact_count(source, norm=False)
-        out = self._run(fine_hic_file, [([0, n], [0, n])], overlap_map)
-        edges = msgpack.loads(out[0], use_list=False, strict_map_key=False)
-        assert sum(edges.values()) == raw_total
-
-    def test_worker_error(self, tmpdir):
-        out = self._run(str(tmpdir.join('missing.hic')), [([0, 1], [0, 1])], {})
-        assert isinstance(out[0], Exception)
-
-
 class TestLoadFromHic:
     def test_bin_preserves_contacts(self, fine_hic_file):
         with Hic(fine_hic_file, mode='r') as source:
@@ -262,13 +237,20 @@ class TestLoadFromHic:
             finally:
                 binned.close()
 
-    def test_small_partitions(self, fine_hic_file):
-        with Hic(fine_hic_file, mode='r') as source:
+    def test_small_partitions(self, tmpdir):
+        # edge tables of 7 regions, crossing chromosome boundaries
+        file_name = str(tmpdir.join('p7.hic'))
+        fine_hic(file_name=file_name, partition_strategy=7).close()
+        with Hic(file_name, mode='r') as source:
+            assert len(source._partition_breaks) > 10
             target = Hic()
             target.add_regions(make_regions(spec=(('chr1', 4), ('chr2', 3), ('chr3', 2)), bin_size=1000))
-            target.load_from_hic(source, threads=2, _regions_soft_max=5)
+            target.load_from_hic(source, threads=2)
             try:
                 assert contact_count(target, norm=False) == contact_count(source, norm=False)
+                m_fine = np.asarray(source.matrix(norm=False))
+                m_binned = np.asarray(target.matrix(norm=False))
+                assert m_binned[4, 8] == m_fine[40:50, 80:90].sum()  # chr2 bin 0 x chr3 bin 1
             finally:
                 target.close()
 
@@ -698,3 +680,535 @@ class TestHicAuditRegressions:
     def test_get_bias_vector_fl(self):
         x = get_bias_vector(dense(), fl=1)
         np.testing.assert_allclose((x[:, None] * dense() * x).sum(axis=1), 1, rtol=1e-5)
+
+
+# ---------------------------------------------------------------------------
+# PERF-1: vectorised binning of fragment-level matrices
+# ---------------------------------------------------------------------------
+
+def fragment_regions(spec=(('chr1', 15000), ('chr2', 11000), ('chr3', 2500)), mean_size=150,
+                     seed=0, large=3):
+    """
+    Restriction-fragment-like regions: random sizes, so that fragments
+    cross bin boundaries; `large` fragments per chromosome span several kb.
+    """
+    rng = np.random.default_rng(seed)
+    regions = []
+    for chromosome, length in spec:
+        cuts = set(rng.choice(np.arange(2, length - 1), size=length // mean_size, replace=False).tolist())
+        # remove all cuts in a few windows to create large fragments
+        if length > 4 * 2500:
+            for start in rng.choice(np.arange(1, length - 3000), size=large, replace=False):
+                cuts -= set(range(int(start), int(start) + 2500))
+        cuts = np.array(sorted(cuts), dtype=np.int64)
+        starts = np.concatenate([[1], cuts + 1])
+        ends = np.concatenate([cuts, [length]])
+        for start, end in zip(starts, ends):
+            regions.append(GenomicRegion(chromosome, int(start), int(end), ix=len(regions)))
+    return regions
+
+
+def fragment_hic(file_name=None, n_edges=4000, seed=0, float_weights=False, regions=None, **kwargs):
+    """Fragment-level Hic with random contacts (unique pairs) and weights."""
+    rng = np.random.default_rng(seed)
+    regions = fragment_regions(seed=seed) if regions is None else regions
+    hic = Hic(file_name=file_name, mode='w', **kwargs) if file_name else Hic(**kwargs)
+    hic.add_regions(regions)
+    n = len(regions)
+    pairs = set()
+    while len(pairs) < n_edges:
+        i, j = sorted(rng.integers(0, n, 2).tolist())
+        # contacts close to the diagonal are most common, as in Hi-C
+        if rng.random() < 0.7:
+            j = min(n - 1, i + int(rng.integers(0, 20)))
+        pairs.add((i, j))
+    edges = []
+    for i, j in sorted(pairs):
+        w = float(rng.integers(1, 12)) if not float_weights else float(rng.uniform(0.1, 9.0))
+        edges.append(Edge(i, j, weight=w))
+    hic.add_edges(edges)
+    return hic
+
+
+def _reference(edge, overlap_map):
+    """Same as the default overlap method, but forces the per-edge reference path."""
+    return _edge_overlap_split_rao(edge, overlap_map)
+
+
+def edge_dict(matrix):
+    edges = {}
+    for e in matrix.edges(lazy=True, norm=False):
+        assert (e.source, e.sink) not in edges
+        edges[(e.source, e.sink)] = e.weight
+    return edges
+
+
+def bin_fast_and_reference(source, bin_size, chromosomes=None):
+    """Bin with the vectorised path (Hic.bin) and with the per-edge reference."""
+    fast = source.bin(bin_size, chromosomes=chromosomes)
+    reference = Hic()
+    reference.add_regions(fast.regions(lazy=False), preserve_attributes=False)
+    reference.load_from_hic(source, chromosomes=chromosomes, _edges_by_overlap_method=_reference)
+    return fast, reference
+
+
+@pytest.fixture
+def deterministic_split(monkeypatch):
+    """
+    Integer remainders go to the first pairs in both implementations (the
+    reference shuffles the parts with random.shuffle, the vectorised one
+    ranks them by random priorities).
+    """
+    monkeypatch.setattr(random, 'shuffle', lambda x: None)
+    monkeypatch.setattr(hic_module, '_remainder_priorities', lambda shape, rng: np.zeros(shape))
+
+
+def _assert_same_edges(a, b, exact=True):
+    ea, eb = edge_dict(a), edge_dict(b)
+    assert set(ea) == set(eb)
+    keys = sorted(ea)
+    if exact:
+        assert [ea[k] for k in keys] == [eb[k] for k in keys]
+    else:
+        np.testing.assert_allclose([ea[k] for k in keys], [eb[k] for k in keys], rtol=1e-12)
+
+
+class TestChromosomeCodes:
+    def test_codes(self):
+        codes, names, contiguous = _chromosome_codes(np.array([b'chr2', b'chr2', b'chr1', b'chrX']))
+        assert codes.tolist() == [0, 0, 1, 2]
+        assert names == ['chr2', 'chr1', 'chrX']
+        assert contiguous
+
+    def test_not_contiguous(self):
+        codes, names, contiguous = _chromosome_codes(np.array(['chr1', 'chr2', 'chr1'], dtype=object))
+        assert codes.tolist() == [0, 1, 0]
+        assert names == ['chr1', 'chr2']
+        assert not contiguous
+
+    def test_empty(self):
+        codes, names, contiguous = _chromosome_codes(np.array([]))
+        assert len(codes) == 0 and names == [] and contiguous
+
+    def test_region_arrays_table_and_list(self):
+        regions = fragment_regions(spec=(('chr1', 2000), ('chr2', 1000)))
+        hic = Hic()
+        hic.add_regions(regions)
+        try:
+            from_table = _region_arrays(hic)
+            from_list = _region_arrays(make_list_matrix())
+        finally:
+            hic.close()
+        assert from_table[1] == ['chr1', 'chr2'] and from_table[2]
+        assert from_table[3].tolist() == [r.start for r in regions]
+        assert from_table[4].tolist() == [r.end for r in regions]
+        assert from_list[1] == ['chr1', 'chr2', 'chr3']
+        assert from_list[3].tolist() == [r.start for r in make_regions()]
+
+
+class TestOverlapRanges:
+    def _check(self, old, new):
+        """_overlap_ranges agrees with the first/last regions of _get_overlap_map."""
+        overlap_map = _get_overlap_map(old, new)
+        hic_old, hic_new = Hic(), Hic()
+        hic_old.add_regions(old, preserve_attributes=False)
+        hic_new.add_regions(new, preserve_attributes=False)
+        try:
+            first, last = _overlap_ranges(_region_arrays(hic_old), _region_arrays(hic_new))
+        finally:
+            hic_old.close()
+            hic_new.close()
+        assert first.tolist() == [m[0][0] if m else -1 for m in (overlap_map[i] for i in range(len(old)))]
+        assert last.tolist() == [m[-1][0] if m else -1 for m in (overlap_map[i] for i in range(len(old)))]
+
+    @pytest.mark.parametrize("bin_size", [100, 250, 1000, 5000])
+    def test_fragments(self, bin_size):
+        old = fragment_regions()
+        new = make_regions(spec=(('chr1', 15000 // bin_size + 1), ('chr2', 11000 // bin_size + 1),
+                                 ('chr3', 2500 // bin_size + 1)), bin_size=bin_size)
+        self._check(old, new)
+
+    def test_gaps_missing_and_extra_chromosomes(self):
+        old = [GenomicRegion('chr1', i * 100 + 1, (i + 1) * 100) for i in range(10)] + \
+              [GenomicRegion('chr9', 1, 100)]
+        new = [GenomicRegion('chr0', 1, 100), GenomicRegion('chr1', 1, 300),
+               GenomicRegion('chr1', 601, 1000)]
+        self._check(old, new)
+
+    def test_new_regions_start_later_and_single_base(self):
+        old = [GenomicRegion('chr1', i * 100 + 1, (i + 1) * 100) for i in range(10)] + \
+              [GenomicRegion('chr1', 1000, 1000)]
+        new = [GenomicRegion('chr1', 301, 600), GenomicRegion('chr1', 601, 1000)]
+        self._check(old, new)
+
+    def test_unsorted_or_overlapping_regions(self):
+        regions = lambda spec: (np.zeros(len(spec), dtype=np.int64), ['chr1'], True,
+                                np.array([s for s, _ in spec]), np.array([e for _, e in spec]))
+        sorted_bins = regions([(1, 100), (101, 200)])
+        # old regions not sorted by start
+        assert _overlap_ranges(regions([(101, 150), (1, 100)]), sorted_bins) is None
+        # overlapping or unsorted new regions
+        assert _overlap_ranges(regions([(1, 100)]), regions([(1, 150), (101, 200)])) is None
+        assert _overlap_ranges(regions([(1, 100)]), regions([(101, 200), (1, 100)])) is None
+        # region ending before it starts
+        assert _overlap_ranges(regions([(100, 1)]), sorted_bins) is None
+        assert _overlap_ranges(regions([(1, 100)]), sorted_bins) is not None
+
+
+class TestRaoSplitArrays:
+    def _reference_edges(self, sources, sinks, weights, overlap_map):
+        edges = []
+        for s, t, w in zip(sources, sinks, weights):
+            for new_source, new_sink, new_weight in _edge_overlap_split_rao([s, t, w], overlap_map):
+                if new_weight != 0:
+                    edges.append((new_source, new_sink, new_weight))
+        return edges
+
+    @pytest.mark.parametrize("weights", ['int', 'float', 'mixed'])
+    def test_matches_reference(self, deterministic_split, weights):
+        rng = np.random.default_rng(1)
+        # region 0..n-1 map to random first/last bins: 0, 1, 2 or 3 bins (middle bins ignored)
+        n = 60
+        first = rng.integers(0, 40, n)
+        last = first + rng.choice([0, 0, 1, 2], n)
+        first[rng.random(n) < 0.1] = -1
+        last[first < 0] = -1
+        overlap_map = {i: ([] if first[i] < 0 else
+                           [[int(b), 1.0] for b in range(first[i], last[i] + 1)]) for i in range(n)}
+        sources = rng.integers(0, n, 3000)
+        sinks = rng.integers(0, n, 3000)
+        sinks[:300] = sources[:300]  # same-region contacts
+        if weights == 'int':
+            w = rng.integers(-3, 12, 3000).astype(float)
+        elif weights == 'float':
+            w = rng.uniform(-2, 9, 3000)
+        else:
+            w = np.where(rng.random(3000) < 0.5, rng.integers(0, 12, 3000), rng.uniform(0, 9, 3000))
+            w[:5] = [np.nan, np.inf, -np.inf, 0.0, 2 ** 40 + 1]
+
+        new_sources, new_sinks, new_weights = _rao_split_arrays(sources, sinks, w, first, last,
+                                                                np.random.default_rng())
+        got = sorted(zip(new_sources.tolist(), new_sinks.tolist(), new_weights.tolist()),
+                     key=lambda x: (x[0], x[1], str(x[2])))
+        expected = sorted(((int(s), int(t), float(x)) for s, t, x in
+                           self._reference_edges(sources, sinks, w, overlap_map)),
+                          key=lambda x: (x[0], x[1], str(x[2])))
+        assert len(got) == len(expected)
+        for (s1, t1, w1), (s2, t2, w2) in zip(got, expected):
+            assert (s1, t1) == (s2, t2)
+            assert w1 == w2 or (np.isnan(w1) and np.isnan(w2))
+
+    def test_remainder_is_random_and_balanced(self):
+        # a weight of 1 split over two bins goes to either bin with equal probability
+        first, last = np.array([0, 2]), np.array([1, 2])
+        n = 4000
+        sources, sinks, weights = _rao_split_arrays(np.zeros(n, dtype=int), np.ones(n, dtype=int),
+                                                    np.ones(n), first, last, np.random.default_rng(3))
+        assert len(sources) == n and np.all(weights == 1)
+        assert set(zip(sources.tolist(), sinks.tolist())) == {(0, 2), (1, 2)}
+        assert abs(np.mean(sources == 0) - 0.5) < 0.05
+
+        # weight 5 over the three pairs of a same-region contact: parts 2, 2, 1 in random order
+        sources, sinks, weights = _rao_split_arrays(np.zeros(n, dtype=int), np.zeros(n, dtype=int),
+                                                    np.full(n, 5.0), first, last, np.random.default_rng(4))
+        pairs = list(zip(sources.tolist(), sinks.tolist()))
+        assert set(pairs) == {(0, 0), (0, 1), (1, 1)}
+        ones = [p for p, w in zip(pairs, weights) if w == 1]
+        assert len(ones) == n and sorted(set(weights.tolist())) == [1.0, 2.0]
+        counts = [ones.count(p) / n for p in [(0, 0), (0, 1), (1, 1)]]
+        assert all(abs(c - 1 / 3) < 0.05 for c in counts)
+
+    def test_unmapped_and_empty(self):
+        first, last = np.array([-1, 0]), np.array([-1, 0])
+        out = _rao_split_arrays([0, 1], [1, 1], [3, 4], first, last, np.random.default_rng())
+        assert [x.tolist() for x in out] == [[0], [0], [4.0]]
+        out = _rao_split_arrays([], [], [], first, last, np.random.default_rng())
+        assert all(len(x) == 0 for x in out)
+
+    def test_sum_pairs(self):
+        keys, sums = _sum_pairs(np.array([1, 0, 1, 2]), np.array([3, 2, 3, 2]), np.array([1., 2., 3., 4.]), 10)
+        assert keys.tolist() == [2, 13, 22] and sums.tolist() == [2., 4., 4.]
+
+
+class TestAddEdgeArrays:
+    def test_matches_add_edge_simple(self):
+        rng = np.random.default_rng(0)
+        regions = make_regions(spec=(('chr1', 30), ('chr2', 25)), bin_size=100)
+        sources = rng.integers(0, len(regions), 500)
+        sinks = rng.integers(0, len(regions), 500)
+        weights = rng.uniform(0, 5, 500)
+        a, b = Hic(partition_strategy=7), Hic(partition_strategy=7)
+        try:
+            for m in (a, b):
+                m.add_regions(regions)
+            for s, t, w in zip(sources, sinks, weights):
+                a.add_edge_simple(int(s), int(t), weight=float(w))
+            a.flush()
+            b._add_edge_arrays(sources, sinks, weights)
+            b.flush()
+            rows = lambda m: sorted((ij, int(r['source']), int(r['sink']), float(r['weight']), int(r['_mask']))
+                                    for ij, t in m._iter_edge_tables() for r in t.iterrows())
+            assert rows(a) == rows(b)
+            assert b._edges_dirty is False
+            np.testing.assert_allclose(np.asarray(a.matrix(norm=False)), np.asarray(b.matrix(norm=False)))
+        finally:
+            a.close()
+            b.close()
+
+    def test_empty_and_no_weight_field(self):
+        pairs = make_pairs(additional_edge_fields={'foo': tables.Int32Col(pos=0)})
+        try:
+            pairs._add_edge_arrays([], [])
+            with pytest.raises(ValueError):
+                pairs._add_edge_arrays([0], [1], [2.0])
+        finally:
+            pairs.close()
+
+
+class TestVectorisedBinning:
+    """PERF-1: Hic.bin / load_from_hic give the same result as the per-edge reference."""
+
+    @pytest.mark.parametrize("bin_size", [100, 500, 1000, 3000])
+    @pytest.mark.parametrize("partition_strategy", ['auto', 'chromosome', 40])
+    def test_same_as_reference(self, deterministic_split, tmpdir, bin_size, partition_strategy):
+        file_name = str(tmpdir.join('fragments.hic'))
+        fragment_hic(file_name=file_name, partition_strategy=partition_strategy).close()
+        with Hic(file_name, mode='r') as source:
+            fast, reference = bin_fast_and_reference(source, bin_size)
+            try:
+                _assert_same_edges(fast, reference)
+                assert contact_count(fast, norm=False) == contact_count(source, norm=False)
+            finally:
+                fast.close()
+                reference.close()
+
+    def test_float_weights(self, deterministic_split):
+        source = fragment_hic(float_weights=True, partition_strategy=40)
+        try:
+            fast, reference = bin_fast_and_reference(source, 700)
+            try:
+                _assert_same_edges(fast, reference, exact=False)
+            finally:
+                fast.close()
+                reference.close()
+        finally:
+            source.close()
+
+    def test_masked_edges(self, deterministic_split):
+        source = fragment_hic(partition_strategy=40)
+        try:
+            source.filter(DropRegion(5))
+            source.filter(DiagonalFilter(source, distance=2))
+            fast, reference = bin_fast_and_reference(source, 1000)
+            try:
+                _assert_same_edges(fast, reference)
+                all_rows = sum(float(r['weight']) for _, t in source._iter_edge_tables()
+                               for r in t._iter_visible_and_masked())
+                assert contact_count(fast, norm=False) == contact_count(source, norm=False) < all_rows
+            finally:
+                fast.close()
+                reference.close()
+        finally:
+            source.close()
+
+    def test_chromosomes(self, deterministic_split):
+        source = fragment_hic(partition_strategy=40)
+        try:
+            fast, reference = bin_fast_and_reference(source, 1000, chromosomes=['chr3', 'chr1'])
+            try:
+                assert [c for c in fast.chromosomes()] == ['chr3', 'chr1']
+                _assert_same_edges(fast, reference)
+            finally:
+                fast.close()
+                reference.close()
+        finally:
+            source.close()
+
+    def test_bands_written_at_end_when_not_contiguous(self, deterministic_split, monkeypatch):
+        source = fragment_hic(partition_strategy=40)
+        try:
+            fast = source.bin(1000)
+            target = Hic()
+            target.add_regions(fast.regions(lazy=False), preserve_attributes=False)
+            codes, names, _, starts, ends = _region_arrays(source)
+            ranges = _overlap_ranges((codes, names, True, starts, ends), _region_arrays(target))
+            target._bin_edge_tables(source, ranges, (codes, names, False, starts, ends))
+            target.flush()
+            try:
+                _assert_same_edges(fast, target)
+            finally:
+                fast.close()
+                target.close()
+        finally:
+            source.close()
+
+    def test_bands_written_early(self, monkeypatch):
+        """Each chromosome band is written once, after the edge tables of its chromosome."""
+        source = fragment_hic(partition_strategy=40)
+        writes = []
+        original = Hic._add_summed_pairs
+
+        def spy(self, keys, sums):
+            n = len(self.regions)
+            writes.append(sorted({self.regions[int(k // n)].chromosome for k in keys}))
+            return original(self, keys, sums)
+        monkeypatch.setattr(Hic, '_add_summed_pairs', spy)
+        try:
+            source.bin(1000).close()
+        finally:
+            source.close()
+        assert writes == [['chr1'], ['chr2'], ['chr3']]
+
+    def test_unsorted_regions_use_reference(self, deterministic_split, monkeypatch):
+        calls = []
+        original = Hic._bin_in_process
+
+        def spy(self, *args, **kwargs):
+            calls.append(args[3])
+            return original(self, *args, **kwargs)
+        monkeypatch.setattr(Hic, '_bin_in_process', spy)
+
+        source = fine_hic()
+        targets = []
+        try:
+            for method in (_edge_overlap_split_rao, _reference):
+                target = Hic()
+                # overlapping target regions
+                target.add_regions([GenomicRegion('chr1', 1, 2000), GenomicRegion('chr1', 1001, 4000)])
+                target.load_from_hic(source, _edges_by_overlap_method=method)
+                targets.append(target)
+            assert calls == [_edge_overlap_split_rao, _reference]
+            _assert_same_edges(*targets)
+            assert edge_dict(targets[0])[(0, 1)] > 0
+        finally:
+            source.close()
+            for target in targets:
+                target.close()
+
+    def test_custom_method_uses_reference(self, monkeypatch):
+        calls = []
+        source = fine_hic()
+        target = Hic()
+        target.add_regions(make_regions(spec=(('chr1', 4), ('chr2', 3), ('chr3', 2)), bin_size=1000))
+
+        def method(edge, overlap_map):
+            calls.append(edge)
+            return _edge_overlap_split_rao(edge, overlap_map)
+        try:
+            target.load_from_hic(source, _edges_by_overlap_method=method)
+            assert len(calls) == len(source.edges)
+            assert contact_count(target, norm=False) == contact_count(source, norm=False)
+        finally:
+            source.close()
+            target.close()
+
+    def test_non_fanc_source_same_as_reference(self, deterministic_split):
+        source = make_list_matrix()
+        targets = []
+        try:
+            for method in (_edge_overlap_split_rao, _reference):
+                target = Hic()
+                target.add_regions([GenomicRegion(c, s, s + 2499) for c in ('chr1', 'chr2', 'chr3')
+                                    for s in (1, 2501)])
+                target.load_from_hic(source, _edges_by_overlap_method=method)
+                targets.append(target)
+            _assert_same_edges(*targets)
+        finally:
+            for target in targets:
+                target.close()
+
+    def test_legacy_source(self, deterministic_split):
+        hic = make_legacy(np.ones(N))
+        try:
+            fast, reference = bin_fast_and_reference(hic, 2000)
+            try:
+                _assert_same_edges(fast, reference)
+            finally:
+                fast.close()
+                reference.close()
+        finally:
+            hic.close()
+
+    def test_random_split_preserves_contacts(self):
+        """Without the deterministic patch: totals and per-region sums are preserved."""
+        source = fragment_hic(partition_strategy=40)
+        try:
+            a, b = source.bin(1000), source.bin(1000)
+            try:
+                ma, mb = np.asarray(a.matrix(norm=False)), np.asarray(b.matrix(norm=False))
+                assert np.triu(ma).sum() == np.triu(mb).sum() == contact_count(source, norm=False)
+                assert np.all(ma == np.round(ma))
+            finally:
+                a.close()
+                b.close()
+        finally:
+            source.close()
+
+
+class TestVectorisedBinningEdgeCases:
+    """PERF-1: edge tables without binned regions or unmasked rows, zero weights, empty pairs."""
+
+    def test_unselected_chromosomes_and_masked_tables(self, deterministic_split, monkeypatch):
+        source = fragment_hic(partition_strategy='chromosome')
+        read_tables = []
+        original_read = tables.Table.read
+
+        def spy(table, *args, **kwargs):
+            if table._v_file is source.file and table._v_name.startswith('chrpair_'):
+                read_tables.append(table._v_name)
+            return original_read(table, *args, **kwargs)
+        try:
+            # all chr3 contacts masked
+            chr3_start = source.chromosome_bins['chr3'][0]
+
+            class DropChr3(HicEdgeFilter):
+                def valid_edge(self, edge):
+                    return edge.sink < chr3_start
+            source.filter(DropChr3())
+            monkeypatch.setattr(tables.Table, 'read', spy)
+            fast, reference = bin_fast_and_reference(source, 1000, chromosomes=['chr2', 'chr3'])
+            monkeypatch.undo()
+            try:
+                # chromosome partitions: chr1 = 0, chr2 = 1, chr3 = 2; tables with chr1 are skipped
+                assert sorted(read_tables) == ['chrpair_1_1', 'chrpair_1_2', 'chrpair_2_2']
+                _assert_same_edges(fast, reference)
+                assert len(edge_dict(fast)) > 0
+                assert all(fast.regions[s].chromosome == 'chr2' == fast.regions[t].chromosome
+                           for s, t in edge_dict(fast))
+            finally:
+                fast.close()
+                reference.close()
+        finally:
+            source.close()
+
+    def test_zero_weights(self):
+        source = Hic()
+        source.add_regions(fragment_regions(spec=(('chr1', 3000),)))
+        source.add_edges([Edge(i, i + 1, weight=0.0) for i in range(10)])
+        try:
+            binned = source.bin(1000)
+            try:
+                assert len(binned.edges) == 0
+            finally:
+                binned.close()
+        finally:
+            source.close()
+
+    def test_non_fanc_source_empty_chromosome_pair(self, deterministic_split):
+        # no contacts between chr1 (regions 0-4) and chr3 (regions 8-9)
+        source = ListMatrix(make_regions())
+        for i, j in all_pairs():
+            if not (i < 5 and j >= 8):
+                source.add_edge(Edge(i, j, weight=weight(i, j)))
+        targets = []
+        try:
+            for method in (_edge_overlap_split_rao, _reference):
+                target = Hic()
+                target.add_regions([GenomicRegion(c, 1, 5000) for c in ('chr1', 'chr2', 'chr3')])
+                target.load_from_hic(source, _edges_by_overlap_method=method)
+                targets.append(target)
+            _assert_same_edges(*targets)
+            assert (0, 2) not in edge_dict(targets[0])
+        finally:
+            for target in targets:
+                target.close()

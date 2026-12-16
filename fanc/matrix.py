@@ -1935,6 +1935,59 @@ class RegionPairsTable(RegionPairsContainer, Maskable, RegionsTable):
     def add_edge_from_edge(self, edge, *args, **kwargs):
         self._edge_buffer.add_edge(edge, **kwargs)
 
+    def _add_edge_arrays(self, sources, sinks, weights=None):
+        """
+        Add many edges given as arrays of region indices (and weights).
+
+        Equivalent to :func:`~RegionPairsTable.add_edge_simple` for each
+        edge (other edge fields get their default values), but each edge
+        table is written once. Source and sink are stored as given; the
+        edge table is chosen by the smaller index, as for single edges.
+
+        :param sources: source region indices
+        :param sinks: sink region indices
+        :param weights: edge weights, or None for the default weight
+        """
+        sources = np.asarray(sources, dtype=np.int64)
+        sinks = np.asarray(sinks, dtype=np.int64)
+        if len(sources) == 0:
+            return
+
+        if self._regions_dirty:
+            # partitions are only defined once the regions are written
+            self._flush_regions()
+
+        edge_buffer = self._edge_buffer
+        if not edge_buffer._is_initialised:
+            edge_buffer.initialise_buffers()
+        if weights is not None and edge_buffer._weight_field is None:
+            raise ValueError("Cannot add an edge weight: this object has no weight field")
+
+        if not self._edges_dirty:
+            self._edges_dirty = True
+            self._disable_edge_indexes()
+
+        breaks = np.asarray(self._partition_breaks, dtype=np.int64)
+        source_partitions = np.searchsorted(breaks, np.minimum(sources, sinks), side='right')
+        sink_partitions = np.searchsorted(breaks, np.maximum(sources, sinks), side='right')
+        order = np.lexsort((sink_partitions, source_partitions))
+        source_partitions, sink_partitions = source_partitions[order], sink_partitions[order]
+        run_starts = np.flatnonzero((np.diff(source_partitions) != 0) | (np.diff(sink_partitions) != 0)) + 1
+        run_starts = np.concatenate([[0], run_starts, [len(order)]])
+
+        colnames = edge_buffer._colnames
+        for start, end in zip(run_starts[:-1], run_starts[1:]):
+            ix = order[start:end]
+            rows = np.repeat(edge_buffer._template_row, end - start)
+            rows[colnames[edge_buffer._source_field]] = sources[ix]
+            rows[colnames[edge_buffer._sink_field]] = sinks[ix]
+            if weights is not None:
+                rows[colnames[edge_buffer._weight_field]] = np.asarray(weights)[ix]
+            edge_table = self._edge_table(int(source_partitions[start]), int(sink_partitions[start]),
+                                          create_index=False)
+            edge_table.append(rows)
+            edge_table.flush(update_index=False)
+
     def add_edges(self, edges, flush=True, *args, **kwargs):
         if self._regions_dirty:
             self._flush_regions()

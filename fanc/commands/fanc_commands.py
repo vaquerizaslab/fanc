@@ -1422,7 +1422,7 @@ def hic_parser():
         '-t', '--threads', dest='threads',
         type=int,
         default=1,
-        help="Number of threads (currently used for binning only)"
+        help="Not used (binning runs in a single process); kept for compatibility"
     )
 
     parser.add_argument(

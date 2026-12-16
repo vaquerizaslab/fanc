@@ -29,9 +29,19 @@
   genome-wide and inter-chromosomal values, instead of the vectors stored in the .hic file
 - CoolerHic no longer subclasses cooler.Cooler; JuicerHic no longer has the low-level parser
   methods (expected_value_vector(s), region_by_ix, ...). Use hic.file for the hictkpy.File
+- Binning (fanc hic -b, fanc auto, Hic.bin, Hic.load_from_hic) is much faster and needs
+  less memory. Contacts are read edge table by edge table and binned with numpy in a single
+  process, instead of building a region object for every fragment of every chromosome pair
+  in worker processes that each held a copy of the fragment-to-bin map and read the file one
+  at a time. On a mouse MboI genome (6.7M fragments, 2.4M contacts) binning to 1 Mb took
+  742 s with the previous code and now takes 32 s (5 kb: 936 s -> 217 s, most of it now
+  indexing and expected values of the new matrix), with less than half the memory. The
+  binned contacts are identical when the random assignment of integer contacts split between
+  two bins is fixed; it is random as before. Hic.bin(threads=) and fanc hic -t no longer have
+  an effect. Custom overlap methods and unsorted regions use the previous edge-by-edge code
 - Workaround for a hictk bug: Cooler queries starting on a chromosome with a single bin
   returned no pixels; these pixels are read directly from the file
-- multiprocessing managers (mapping, read pair loading, binning) now start with the spawn
+- multiprocessing managers (mapping, read pair loading) now start with the spawn
   method, like the worker pools, and local loop calling (fanc loops) runs its jobs in a spawn
   pool instead of gridmap's fork pool: forking a process that has loaded hictkpy can deadlock.
   hictkpy is only imported when a file looks like a Cooler or Juicer file

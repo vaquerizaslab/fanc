@@ -1,21 +1,17 @@
 from .config import config
-from .regions import Chromosome, Genome
-from .matrix import RegionMatrixTable, RegionMatrixContainer, LazyEdge
+from .regions import Chromosome, Genome, RegionsTable
+from .matrix import RegionMatrixTable, RegionMatrixContainer, RegionPairsTable, LazyEdge
 from abc import abstractmethod, ABCMeta
 from future.utils import with_metaclass
-from .tools.load import load
-from .tools.general import RareUpdateProgressBar, spawn_manager
+from .tools.general import RareUpdateProgressBar
 from .tools.matrix import restore_sparse_rows, remove_sparse_rows
 from .general import MaskFilter
 from collections import defaultdict
-import multiprocessing as mp
 import numpy as np
-import os
 import random
 import tables
 import warnings
 import logging
-import msgpack
 
 logger = logging.getLogger(__name__)
 
@@ -116,64 +112,198 @@ def _get_overlap_map(old_regions, new_regions):
     return old_to_new
 
 
-def _bin_hic_partition_worker(hic_file, qin, qout,
-                              overlap_map, _edges_by_overlap_method,
-                              access_lock):
-
-    try:
-        overlap_map = msgpack.loads(overlap_map, strict_map_key=False)
-        while True:
-            worker_input = qin.get()
-            if worker_input is None:
-                logger.debug("Received stop signal, worker terminating.")
-                break
-
-            partition1, partition2 = worker_input
-            logger.debug("Received {}-{}".format(partition1, partition2))
-
-            with access_lock:
-                hic = None
-                try:
-                    hic = load(hic_file)
-                    _weight_field = hic._default_score_field
-                    all_edges = []
-                    key = slice(partition1[0], partition1[1], 1), slice(partition2[0], partition2[1], 1)
-                    for edge in hic.edges_dict(key, lazy=True):
-                        try:
-                            all_edges.append([edge['source'], edge['sink'], edge[_weight_field]])
-                        except KeyError:
-                            all_edges.append([edge['source'], edge['sink'], edge['weight']])
-
-                finally:
-                    if hic is not None:
-                        hic.close()
-
-            edges = defaultdict(int)
-            for old_source, old_sink, old_weight in all_edges:
-                try:
-                    for new_source, new_sink, new_weight in _edges_by_overlap_method(
-                            [old_source, old_sink, old_weight], overlap_map):
-                        if new_weight != 0:
-                            edges[(new_source, new_sink)] += new_weight
-                except KeyError:
-                    warnings.warn("Edge {}-{} could not be binned".format(old_source, old_sink))
-
-            qout.put(msgpack.dumps(edges))
-    except Exception as e:
-        qout.put(e)
-
-
-def _readable_by_worker_processes(hic):
+def _chromosome_codes(chromosomes):
     """
-    True if worker processes can open the file of this matrix themselves:
-    a FAN-C matrix in a file on disk that is opened read-only (HDF5 does not
-    allow other processes to read a file that is open for writing).
+    Integer codes for the chromosome names of a sequence of regions.
+
+    :param chromosomes: array of chromosome names (str or bytes), one per region
+    :return: tuple (codes, names, contiguous): codes is an int64 array with
+             one code per region, numbered by first appearance; names lists
+             the (str) chromosome name of each code; contiguous is True if
+             the regions of every chromosome are consecutive
     """
-    if not isinstance(hic, RegionMatrixTable):
-        return False
-    hdf5_file = hic.file
-    in_memory = getattr(hdf5_file, 'params', {}).get('DRIVER') == 'H5FD_CORE'
-    return hdf5_file.mode == 'r' and not in_memory and os.path.exists(hdf5_file.filename)
+    chromosomes = np.asarray(chromosomes)
+    n = len(chromosomes)
+    if n == 0:
+        return np.zeros(0, dtype=np.int64), [], True
+
+    run_starts = np.concatenate([[0], np.flatnonzero(chromosomes[1:] != chromosomes[:-1]) + 1])
+    code_of = {}
+    run_codes = []
+    for name in chromosomes[run_starts]:
+        if isinstance(name, bytes):
+            name = name.decode()
+        run_codes.append(code_of.setdefault(str(name), len(code_of)))
+    run_lengths = np.diff(np.append(run_starts, n))
+    codes = np.repeat(np.array(run_codes, dtype=np.int64), run_lengths)
+    return codes, list(code_of), len(run_codes) == len(code_of)
+
+
+def _region_arrays(regions_object):
+    """
+    Chromosome codes, starts and ends of all regions of an object.
+
+    Regions in a FAN-C file are read column by column; other region
+    containers are iterated.
+
+    :return: tuple (codes, names, contiguous, starts, ends), see
+             :func:`~_chromosome_codes`
+    """
+    table = getattr(regions_object, '_regions', None)
+    if isinstance(regions_object, RegionsTable) and isinstance(table, tables.Table):
+        regions_object._flush_regions()
+        chromosomes = table.col('chromosome')
+        starts = table.col('start')
+        ends = table.col('end')
+    else:
+        chromosomes, starts, ends = [], [], []
+        for region in regions_object.regions(lazy=True):
+            chromosomes.append(region.chromosome)
+            starts.append(region.start)
+            ends.append(region.end)
+        chromosomes = np.array(chromosomes, dtype=object)
+    codes, names, contiguous = _chromosome_codes(chromosomes)
+    return (codes, names, contiguous,
+            np.asarray(starts, dtype=np.int64), np.asarray(ends, dtype=np.int64))
+
+
+def _overlap_ranges(old_regions, new_regions):
+    """
+    First and last new region overlapping each old region.
+
+    Vectorised equivalent of :func:`~_get_overlap_map` (followed by keeping
+    only the first and last overlapping region, as
+    :func:`~_edge_overlap_split_rao` does). The new regions of each
+    chromosome must be sorted and must not overlap each other, and the old
+    regions of each chromosome must be sorted by start. Otherwise the
+    result of :func:`~_get_overlap_map` depends on the region order, and
+    this function returns None so that it can be used instead.
+
+    :param old_regions: output of :func:`~_region_arrays` for the old regions
+    :param new_regions: output of :func:`~_region_arrays` for the new regions
+    :return: tuple of int64 arrays (first, last) with one entry per old
+             region (-1 if it overlaps no new region), or None
+    """
+    old_codes, old_names, _, old_starts, old_ends = old_regions
+    new_codes, new_names, _, new_starts, new_ends = new_regions
+
+    first = np.full(len(old_starts), -1, dtype=np.int64)
+    last = np.full(len(old_starts), -1, dtype=np.int64)
+    if np.any(old_ends < old_starts) or np.any(new_ends < new_starts):
+        return None
+
+    old_code_by_name = {name: code for code, name in enumerate(old_names)}
+    for new_code, name in enumerate(new_names):
+        new_ix = np.flatnonzero(new_codes == new_code)
+        ns, ne = new_starts[new_ix], new_ends[new_ix]
+        if np.any(ns[1:] <= ne[:-1]):
+            return None
+
+        old_code = old_code_by_name.get(name)
+        if old_code is None:
+            continue
+        old_ix = np.flatnonzero(old_codes == old_code)
+        o_starts, o_ends = old_starts[old_ix], old_ends[old_ix]
+        if np.any(o_starts[1:] < o_starts[:-1]):
+            return None
+
+        # first new region ending at or after the old start,
+        # last new region starting at or before the old end
+        f = np.searchsorted(ne, o_starts, side='left')
+        l = np.searchsorted(ns, o_ends, side='right') - 1
+        overlapping = f <= l
+        first[old_ix[overlapping]] = new_ix[f[overlapping]]
+        last[old_ix[overlapping]] = new_ix[l[overlapping]]
+    return first, last
+
+
+def _remainder_priorities(shape, rng):
+    """
+    Random priorities that decide which parts of a split integer weight
+    receive the remainder (see :func:`~_rao_split_arrays`).
+    """
+    return rng.random(shape)
+
+
+def _rao_split_arrays(sources, sinks, weights, first, last, rng):
+    """
+    Vectorised equivalent of :func:`~_edge_overlap_split_rao` for many edges.
+
+    Each edge is mapped to the first and last new region overlapping its
+    source and sink. If this gives more than one new region pair, the
+    weight is split between the pairs like :func:`~_split_weight` does:
+    integer weights into integers that differ by at most one (the
+    remainder goes to randomly chosen pairs), other weights into equal parts.
+    Parts with zero weight are dropped.
+
+    :param sources: old source region indices
+    :param sinks: old sink region indices
+    :param weights: edge weights
+    :param first: first new region overlapping each old region (-1 for none),
+                  see :func:`~_overlap_ranges`
+    :param last: last new region overlapping each old region
+    :param rng: :class:`numpy.random.Generator` for the remainder assignment
+    :return: tuple of arrays (new sources, new sinks, weights) with
+             new source <= new sink; pairs are not summed
+    """
+    sources = np.asarray(sources, dtype=np.int64)
+    sinks = np.asarray(sinks, dtype=np.int64)
+    weights = np.asarray(weights, dtype=np.float64)
+
+    s0, t0 = first[sources], first[sinks]
+    mapped = (s0 >= 0) & (t0 >= 0)
+    if not mapped.all():
+        sources, sinks, weights = sources[mapped], sinks[mapped], weights[mapped]
+        s0, t0 = s0[mapped], t0[mapped]
+    s1, t1 = last[sources], last[sinks]
+
+    # candidate pairs in the order _edge_overlap_split_rao creates them
+    a = np.stack([s0, s0, s1, s1])
+    b = np.stack([t0, t1, t0, t1])
+    lo, hi = np.minimum(a, b), np.maximum(a, b)
+    source_split, sink_split = s1 != s0, t1 != t0
+    keep = np.stack([np.ones_like(source_split), sink_split,
+                     source_split, source_split & sink_split])
+    # a pair already created earlier does not count again
+    for k in range(1, 4):
+        for m in range(k):
+            keep[k] &= ~(keep[m] & (lo[k] == lo[m]) & (hi[k] == hi[m]))
+    n = keep.sum(axis=0)
+
+    with np.errstate(invalid='ignore'):
+        # NaN and infinite weights are split into equal parts, like other non-integers
+        integer = np.isfinite(weights) & (np.floor(weights) == weights)
+        quotient = np.where(integer, np.floor_divide(weights, n), weights / n)
+        remainder = np.where(integer, weights - quotient * n, 0)
+    parts = np.repeat(quotient[np.newaxis, :], 4, axis=0)
+
+    with_remainder = np.flatnonzero(remainder > 0)
+    if len(with_remainder) > 0:
+        # the remainder goes to the `remainder` kept pairs with the lowest priority
+        priorities = _remainder_priorities((4, len(with_remainder)), rng)
+        k_keep = keep[:, with_remainder]
+        rank = np.zeros((4, len(with_remainder)), dtype=np.int64)
+        for k in range(4):
+            for m in range(4):
+                if m == k:
+                    continue
+                before = (priorities[m] < priorities[k]) | ((priorities[m] == priorities[k]) & (m < k))
+                rank[k] += k_keep[m] & before
+        parts[:, with_remainder] += k_keep & (rank < remainder[with_remainder])
+
+    keep &= parts != 0
+    return lo[keep], hi[keep], parts[keep]
+
+
+def _sum_pairs(sources, sinks, weights, n_regions):
+    """
+    Sum the weights of identical (source, sink) pairs.
+
+    :return: tuple (keys, sums) with keys = source * n_regions + sink, sorted
+    """
+    keys = sources * np.int64(n_regions) + sinks
+    keys, inverse = np.unique(keys, return_inverse=True)
+    return keys, np.bincount(inverse.ravel(), weights=weights, minlength=len(keys))
 
 
 class Hic(RegionMatrixTable):
@@ -201,8 +331,7 @@ class Hic(RegionMatrixTable):
                                    _edge_buffer_size=_edge_buffer_size)
 
     def load_from_hic(self, hic, threads=1, chromosomes=None,
-                      _edges_by_overlap_method=_edge_overlap_split_rao,
-                      _regions_soft_max=50000):
+                      _edges_by_overlap_method=_edge_overlap_split_rao):
         """
         Load data from another :class:`~Hic` object.
 
@@ -214,17 +343,16 @@ class Hic(RegionMatrixTable):
         overlap method provided.
 
         :param hic: Another :class:`~Hic` object
-        :param threads: Number of parallel processing threads. More threads also
-                        means higher memory usage.
+        :param threads: Not used: binning runs in a single process (kept for
+                        compatibility)
+        :param chromosomes: Only bin contacts between these chromosomes.
+                            By default, contacts of all chromosomes with regions
+                            in this object are binned.
         :param _edges_by_overlap_method: A function that maps reads from
                                          one genomic region to others using
                                          a supplied overlap map. By default
                                          it uses the Rao et al. (2014) method.
                                          See :func:`~_edge_overlap_split_rao`
-        :param _regions_soft_max: Maximum dimension of each processed submatrix
-                                  per thread. This is a soft maximum, which may be
-                                  increased as required for very large chromosomes or
-                                  small bin sizes
         """
         # if we do not have any nodes in this Hi-C object...
         if len(self.regions) == 0:
@@ -235,28 +363,37 @@ class Hic(RegionMatrixTable):
         # if already have nodes in this HiC object...
         else:
             logger.info("Binning Hi-C contacts")
+            if chromosomes is None:
+                chromosomes = hic.chromosomes()
 
-            # create region "overlap map"
-            overlap_map = _get_overlap_map(hic.regions(lazy=False), self.regions(lazy=False))
+            ranges = None
+            if _edges_by_overlap_method is _edge_overlap_split_rao:
+                old_regions = _region_arrays(hic)
+                ranges = _overlap_ranges(old_regions, _region_arrays(self))
 
-            if _readable_by_worker_processes(hic):
-                self._bin_with_worker_processes(hic, overlap_map, threads,
-                                                _edges_by_overlap_method, _regions_soft_max)
-            else:
-                logger.info("Binning in this process (the matrix is not a FAN-C file "
-                            "opened read-only on disk)")
+            if ranges is None:
+                logger.info("Binning edge by edge (custom overlap method or unsorted regions)")
+                overlap_map = _get_overlap_map(hic.regions(lazy=False), self.regions(lazy=False))
                 self._bin_in_process(hic, overlap_map, chromosomes, _edges_by_overlap_method)
+            elif isinstance(hic, RegionPairsTable):
+                self._bin_edge_tables(hic, ranges, old_regions)
+            else:
+                self._bin_chromosome_pairs(hic, ranges, chromosomes)
 
             logger.debug("Final flush")
             self.flush()
 
     def _bin_in_process(self, hic, overlap_map, chromosomes, _edges_by_overlap_method):
+        """
+        Bin the contacts of hic edge by edge with an overlap map.
+
+        Reference implementation, used for custom overlap methods and for
+        regions that are not sorted (see :func:`~_overlap_ranges`).
+        """
         weight_field = getattr(hic, '_default_score_field', None) or 'weight'
         edge_counter = 0
         with RareUpdateProgressBar(max_value=len(hic.edges), silent=config.hide_progressbars,
                                    prefix="Binning") as pb:
-            if chromosomes is None:
-                chromosomes = hic.chromosomes()
             for i in range(len(chromosomes)):
                 for j in range(i, len(chromosomes)):
                     logger.debug("Chromosomes: {}-{}".format(chromosomes[i], chromosomes[j]))
@@ -280,82 +417,132 @@ class Hic(RegionMatrixTable):
                     for (source, sink), weight in edges.items():
                         self.add_edge_simple(source, sink, weight=weight)
 
-    def _bin_with_worker_processes(self, hic, overlap_map, threads,
-                                   _edges_by_overlap_method, _regions_soft_max):
-        file_name = hic.file.filename
-        m = spawn_manager()
-        access_lock = m.Lock()
-        qout = m.Queue()
-        qin = m.Queue()
+    def _add_summed_pairs(self, keys, sums):
+        """
+        Add binned contacts given as keys (source * number of regions + sink)
+        and summed weights.
+        """
+        if len(keys) == 0:
+            return
+        n_regions = np.int64(len(self.regions))
+        self._add_edge_arrays(keys // n_regions, keys % n_regions, sums)
 
-        pool = None
-        try:
-            logger.info("Launching processes")
-            with mp.get_context("spawn").Pool(threads, _bin_hic_partition_worker,
-                                              (file_name,
-                                               qin, qout,
-                                               msgpack.dumps(overlap_map),
-                                               _edges_by_overlap_method,
-                                               access_lock)) as pool:
+    def _bin_edge_tables(self, hic, ranges, old_regions):
+        """
+        Bin the contacts of a FAN-C matrix, reading whole edge tables.
 
-                n_fragments = len(hic.regions)
-                thread_max = min(int(n_fragments/threads), _regions_soft_max)
-                partitions = [[0, 0]]
-                previous_chromosome = None
-                for i, region in enumerate(hic.regions(lazy=True)):
-                    if previous_chromosome is not None and (region.chromosome != previous_chromosome
-                                                            or i == n_fragments - 1):
-                        partition_size = partitions[-1][1] - partitions[-1][0]
-                        current_size = i - partitions[-1][1]
-                        partition_empty = thread_max - partition_size
+        Contacts are binned with :func:`~_rao_split_arrays` and summed
+        separately for each chromosome band: all contacts whose first region
+        (in the order of the old regions) is on the same chromosome. The
+        edge tables are read in the order of their first region, so a band
+        is complete, summed and written as soon as the tables of its
+        chromosome have been read.
+        """
+        first, last = ranges
+        old_codes, old_names, contiguous, _, _ = old_regions
+        n_new = len(self.regions)
+        rng = np.random.default_rng()
 
-                        if partition_size == 0 or partition_empty > current_size/2:
-                            partitions[-1][1] = i
-                        else:
-                            partitions.append([partitions[-1][1], i])
-                    previous_chromosome = region.chromosome
-                partitions[-1][1] = n_fragments
+        weight_field = getattr(hic, '_default_score_field', None) or 'weight'
 
-                logger.info("Submitting partitions")
+        # band (old chromosome code) of each new region
+        new_codes, new_names, _, _, _ = _region_arrays(self)
+        old_code_by_name = {name: code for code, name in enumerate(old_names)}
+        new_band = np.array([old_code_by_name.get(name, -1) for name in new_names],
+                            dtype=np.int64)[new_codes]
 
-                # submit intra-chromosomal first to distribute
-                # load among workers more evenly
-                n_chunks = 0
-                for partition in partitions:
-                    qin.put((partition, partition))
-                    n_chunks += 1
+        # last partition holding regions of each chromosome
+        breaks = hic._partition_breaks if hic._partition_breaks is not None else []
+        breaks = np.asarray(breaks, dtype=np.int64)
+        if contiguous and len(old_codes) > 0:
+            band_last_ix = np.append(np.flatnonzero(np.diff(old_codes)), len(old_codes) - 1)
+            band_last_partition = np.searchsorted(breaks, band_last_ix, side='right')
+        else:
+            # chromosomes are not consecutive: sum all contacts at the end
+            band_last_partition = np.full(len(old_names), len(breaks), dtype=np.int64)
 
-                # then submit inter-chromosomal partitions
-                for cix1, partition1 in enumerate(partitions):
-                    for cix2 in range(cix1 + 1, len(partitions)):
-                        partition2 = partitions[cix2]
-                        qin.put((partition1, partition2))
-                        n_chunks += 1
+        # skip edge tables without regions that are binned
+        mapped_cumsum = np.concatenate([[0], np.cumsum(first >= 0)])
 
-                self._disable_edge_indexes()
-                logger.info("Collecting results")
-                with RareUpdateProgressBar(max_value=n_chunks, prefix="Binning") as pb:
-                    for i in range(n_chunks):
-                        out = qout.get(block=True)
-                        if isinstance(out, Exception):
-                            raise out
-                        edges = msgpack.loads(out, use_list=False, strict_map_key=False)
-                        for (source, sink), weight in edges.items():
-                            self.add_edge_simple(source, sink, weight=weight)
-                        pb.update(i)
-        finally:
-            for i in range(threads):
-                qin.put(None)
+        def partition_mapped(partition_ix):
+            start, end = hic._partition_region_range(partition_ix)
+            return mapped_cumsum[end] - mapped_cumsum[start] > 0
 
-            if pool is not None:
-                pool.terminate()
+        pending = defaultdict(list)
+
+        def write_bands(before_partition=None):
+            for band in sorted(pending):
+                if before_partition is not None and band_last_partition[band] >= before_partition:
+                    continue
+                parts = pending.pop(band)
+                keys = np.concatenate([p[0] for p in parts])
+                sums = np.concatenate([p[1] for p in parts])
+                if len(parts) > 1:
+                    keys, inverse = np.unique(keys, return_inverse=True)
+                    sums = np.bincount(inverse.ravel(), weights=sums, minlength=len(keys))
+                self._add_summed_pairs(keys, sums)
+
+        n_partitions = len(breaks) + 1
+        with RareUpdateProgressBar(max_value=n_partitions * (n_partitions + 1) // 2,
+                                   silent=config.hide_progressbars, prefix="Binning") as pb:
+            # tables are opened one at a time: a FAN-C file can have thousands
+            for (i, j), edge_table in hic._iter_edge_tables():
+                write_bands(before_partition=i)
+                pb.update(i * n_partitions - i * (i - 1) // 2 + j - i)
+                if not partition_mapped(i) or not partition_mapped(j):
+                    continue
+
+                rows = edge_table.read()
+                mask_field = getattr(edge_table, '_mask_field', None)
+                if mask_field in rows.dtype.names:
+                    rows = rows[rows[mask_field] == 0]
+                if len(rows) == 0:
+                    continue
+                field = weight_field if weight_field in rows.dtype.names else 'weight'
+
+                sources, sinks, weights = _rao_split_arrays(rows['source'], rows['sink'], rows[field],
+                                                            first, last, rng)
+                bands = np.minimum(new_band[sources], new_band[sinks])
+                for band in np.unique(bands):
+                    in_band = bands == band
+                    pending[band].append(_sum_pairs(sources[in_band], sinks[in_band],
+                                                    weights[in_band], n_new))
+            write_bands()
+
+    def _bin_chromosome_pairs(self, hic, ranges, chromosomes):
+        """
+        Bin the contacts of a matrix that is not a FAN-C file (e.g. Cooler),
+        one chromosome pair at a time.
+        """
+        first, last = ranges
+        n_new = len(self.regions)
+        rng = np.random.default_rng()
+        weight_field = getattr(hic, '_default_score_field', None) or 'weight'
+
+        for i in range(len(chromosomes)):
+            for j in range(i, len(chromosomes)):
+                logger.debug("Chromosomes: {}-{}".format(chromosomes[i], chromosomes[j]))
+                sources, sinks, weights = [], [], []
+                for edge in hic.edges_dict((chromosomes[i], chromosomes[j]), lazy=True,
+                                           norm=False, check_valid=False):
+                    sources.append(edge['source'])
+                    sinks.append(edge['sink'])
+                    try:
+                        weights.append(edge[weight_field])
+                    except KeyError:
+                        weights.append(edge['weight'])
+                if len(sources) == 0:
+                    continue
+                sources, sinks, weights = _rao_split_arrays(sources, sinks, weights, first, last, rng)
+                self._add_summed_pairs(*_sum_pairs(sources, sinks, weights, n_new))
 
     def bin(self, bin_size, threads=1, chromosomes=None, *args, **kwargs):
         """
         Map edges in this object to equidistant bins.
 
         :param bin_size: Bin size in base pairs
-        :param threads: Number of threads used for binning
+        :param threads: Not used: binning runs in a single process (kept for
+                        compatibility)
         :return: :class:`~Hic` object
         """
         # find chromosome lengths
