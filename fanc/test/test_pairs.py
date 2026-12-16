@@ -1307,3 +1307,18 @@ class TestToHic:
                 hic.close()
         finally:
             pairs.close()
+
+
+class TestReadPairsMappability:
+    """PERF-3: valid regions of read pairs after loading and filtering."""
+
+    def test_same_as_reference(self):
+        from fanc.test.test_matrix_core import _reference_mappability
+        pairs = _random_read_pairs(n_pairs=400)
+        try:
+            pairs.filter(_DropEveryFourth())
+            valid = [bool(v) for v in pairs.region_data('valid')]
+            assert valid == _reference_mappability(pairs)
+            assert 0 < sum(valid) < len(valid)
+        finally:
+            pairs.close()

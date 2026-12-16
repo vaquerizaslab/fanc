@@ -2272,26 +2272,29 @@ class RegionPairsTable(RegionPairsContainer, Maskable, RegionsTable):
         return result
 
     def _update_mappability(self):
+        """
+        Mark regions with at least one unmasked edge of non-zero weight as
+        valid (region field 'valid').
+
+        Edges without a weight field count with the default value.
+        """
         logger.info("Updating region mappability")
-        mappable = [False] * len(self.regions)
+        mappable = np.zeros(len(self.regions), dtype=bool)
         weight_field = getattr(self, '_default_score_field', None)
         default_value = getattr(self, '_default_value', 1.)
 
-        with RareUpdateProgressBar(max_value=len(self.edges), prefix='Mappability',
+        n_partitions = len(self._partition_breaks or []) + 1
+        with RareUpdateProgressBar(max_value=n_partitions * (n_partitions + 1) // 2, prefix='Mappability',
                                    silent=config.hide_progressbars) as pb:
-            for i, edge in enumerate(self.edges_dict(lazy=True)):
-                try:
-                    if weight_field is not None:
-                        weight = edge[weight_field]
-                    else:
-                        weight = default_value
-                except KeyError:
-                    weight = default_value
-
-                if weight != 0:
-                    mappable[edge['source']] = True
-                    mappable[edge['sink']] = True
-                pb.update(i)
+            for (i, j), edge_table in self._iter_edge_tables():
+                pb.update(i * n_partitions - i * (i - 1) // 2 + j - i)
+                valid = edge_table.col(edge_table._mask_field) == 0
+                if weight_field is not None and weight_field in edge_table.colnames:
+                    valid &= edge_table.col(weight_field) != 0
+                elif default_value == 0:
+                    continue
+                mappable[edge_table.col('source')[valid]] = True
+                mappable[edge_table.col('sink')[valid]] = True
 
         self.region_data('valid', mappable)
 

@@ -1468,3 +1468,72 @@ class TestRegionMatrixIndexing:
         m = hic.matrix(('chr1', 'chr2'))
         m2 = pickle.loads(pickle.dumps(m))
         np.testing.assert_array_equal(np.asarray(m2), np.asarray(m))
+
+
+def _reference_mappability(pairs):
+    """Previous RegionPairsTable._update_mappability: edge by edge over unmasked rows."""
+    mappable = [False] * len(pairs.regions)
+    weight_field = getattr(pairs, '_default_score_field', None)
+    default_value = getattr(pairs, '_default_value', 1.)
+    for _, table in pairs._iter_edge_tables():
+        for row in table:
+            try:
+                weight = row[weight_field] if weight_field is not None else default_value
+            except KeyError:
+                weight = default_value
+            if weight != 0:
+                mappable[row['source']] = True
+                mappable[row['sink']] = True
+    return mappable
+
+
+class TestUpdateMappabilityVectorised:
+    """PERF-3: RegionPairsTable._update_mappability reads columns instead of edges."""
+
+    def _pairs(self, partition_strategy, seed=0):
+        rng = np.random.default_rng(seed)
+        regions = make_regions(spec=(('chr1', 40), ('chr2', 30), ('chr3', 20)), bin_size=100)
+        pairs = RegionPairsTable(partition_strategy=partition_strategy,
+                                 additional_edge_fields={'weight': tables.Int32Col(pos=0),
+                                                         'foo': tables.Float64Col(pos=1)})
+        pairs.add_regions(regions)
+        edges = set()
+        while len(edges) < 150:
+            i, j = sorted(rng.integers(0, len(regions), 2).tolist())
+            edges.add((i, j))
+        # a few regions without edges
+        edges = [(i, j) for i, j in sorted(edges) if i not in (3, 50) and j not in (3, 50)]
+        pairs.add_edges([Edge(i, j, weight=int(rng.integers(0, 3)),
+                              foo=float(rng.choice([0.0, np.nan, 1.5])))
+                         for i, j in edges])
+        return pairs
+
+    @pytest.mark.parametrize("partition_strategy", [7, 'chromosome', 'auto'])
+    @pytest.mark.parametrize("score_field, default_value", [(None, 1.0), (None, 0.0), ('weight', 1.0),
+                                                            ('foo', 1.0), ('missing', 1.0),
+                                                            ('missing', 0.0)])
+    def test_same_as_reference(self, partition_strategy, score_field, default_value):
+        pairs = self._pairs(partition_strategy)
+        try:
+            pairs.filter(DropRegion(10))
+            pairs._default_score_field = score_field
+            pairs._default_value = default_value
+            pairs._update_mappability()
+            valid = [bool(v) for v in pairs.region_data('valid')]
+            assert valid == _reference_mappability(pairs)
+            assert not valid[3] and not valid[50] and not valid[10]
+            if default_value == 0 and score_field in (None, 'missing'):
+                assert not any(valid)
+            elif score_field is None:
+                assert sum(valid) > 60
+        finally:
+            pairs.close()
+
+    def test_no_edges(self):
+        pairs = RegionPairsTable()
+        pairs.add_regions(make_regions())
+        try:
+            pairs._update_mappability()
+            assert not any(pairs.region_data('valid'))
+        finally:
+            pairs.close()

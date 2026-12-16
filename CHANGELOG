@@ -46,6 +46,9 @@
   edge tables that are never read when the read pairs and the Hi-C object have different
   partitions (e.g. ReadPairs with a non-default partition_strategy, or LegacyHic output), and
   the edge tables of the converted Hic having no mask index (edge_table[k] failed)
+- Updating which regions have contacts (after loading and filtering read pairs, fanc pairs)
+  reads the edge columns directly instead of iterating over edges, which created an object
+  for every region and opened every edge table twice (3x faster on a mouse MboI genome)
 - Workaround for a hictk bug: Cooler queries starting on a chromosome with a single bin
   returned no pixels; these pixels are read directly from the file
 - multiprocessing managers (mapping, read pair loading) now start with the spawn
