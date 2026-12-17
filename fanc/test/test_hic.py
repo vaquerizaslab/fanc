@@ -1212,3 +1212,331 @@ class TestVectorisedBinningEdgeCases:
         finally:
             for target in targets:
                 target.close()
+
+
+def kr_hic(spec=(('chr1', 60), ('chr2', 45), ('chr3', 30)), seed=0, empty=(7, 70), sparse=(20,), **kwargs):
+    """
+    Hi-C-like matrix for KR balancing: integer counts that decay with distance,
+    fewer inter-chromosomal contacts, rows without contacts (empty) and rows
+    with a single contact (sparse).
+    """
+    rng = np.random.default_rng(seed)
+    regions = make_regions(spec=spec, bin_size=1000)
+    chromosomes = [r.chromosome for r in regions]
+    edges = []
+    for i in range(len(regions)):
+        for j in range(i, len(regions)):
+            if i in empty or j in empty:
+                continue
+            if i in sparse or j in sparse:
+                if i == j:
+                    edges.append(Edge(i, j, weight=3.))
+                continue
+            if chromosomes[i] == chromosomes[j]:
+                p, mean = 1. / (1 + 0.1 * (j - i)), 40. / (1 + j - i)
+            else:
+                p, mean = 0.05, 1.
+            if rng.random() < p:
+                edges.append(Edge(i, j, weight=float(rng.poisson(mean) + 1)))
+    hic = Hic(**kwargs)
+    hic.add_regions(regions)
+    hic.add_edges(edges)
+    return hic
+
+
+KR_MODES = {
+    'chromosome': dict(whole_matrix=False),
+    'chromosome_cov': dict(whole_matrix=False, restore_coverage=True),
+    'whole': dict(whole_matrix=True),
+    'whole_cov': dict(whole_matrix=True, restore_coverage=True),
+    'inter': dict(whole_matrix=True, intra_chromosomal=False),
+    'intra': dict(whole_matrix=True, inter_chromosomal=False),
+    'none': dict(whole_matrix=True, intra_chromosomal=False, inter_chromosomal=False),
+}
+
+
+# Sparse and dense matrix-vector products round differently, and the KR
+# iterations (convergence tolerance 1e-6) amplify this slightly. Inter-only
+# balancing is badly conditioned (biases over 14 orders of magnitude).
+KR_RTOL = {'inter': 1e-7}
+
+
+def dense_kr(hic, monkeypatch, **kwargs):
+    """kr_balancing on dense numpy matrices (the implementation before PERF-7)."""
+    with monkeypatch.context() as m:
+        m.setattr(hic_module, '_kr_edge_source', lambda _: None)
+        return kr_balancing(hic, **kwargs)
+
+
+def dense_raw(hic, key=None):
+    return np.array(hic.matrix(key, norm=False, mask=False, check_valid=False))
+
+
+class TestSparseContactMatrix:
+    @pytest.mark.parametrize("partition_strategy", ['chromosome', 7, 'auto'])
+    def test_same_as_dense(self, partition_strategy):
+        hic = kr_hic(partition_strategy=partition_strategy)
+        try:
+            codes, names, weight_field = hic_module._kr_edge_source(hic)
+            assert names == ['chr1', 'chr2', 'chr3']
+            for chromosome, (start, end) in hic.chromosome_bins.items():
+                m = hic_module._sparse_contact_matrix(hic, start, end, weight_field)
+                assert m.format == 'csr'
+                np.testing.assert_array_equal(m.toarray(), dense_raw(hic, (chromosome, chromosome)))
+            m = hic_module._sparse_contact_matrix(hic, 0, len(codes), weight_field)
+            np.testing.assert_array_equal(m.toarray(), dense_raw(hic))
+            # any range, not just chromosomes
+            m = hic_module._sparse_contact_matrix(hic, 50, 80, weight_field)
+            np.testing.assert_array_equal(m.toarray(), dense_raw(hic)[50:80, 50:80])
+        finally:
+            hic.close()
+
+    @pytest.mark.parametrize("intra, inter", [(False, True), (True, False), (False, False)])
+    def test_intra_inter(self, intra, inter):
+        hic = kr_hic(partition_strategy=7)
+        try:
+            codes, _, weight_field = hic_module._kr_edge_source(hic)
+            expected = dense_raw(hic)
+            same = codes[:, None] == codes[None, :]
+            if not intra:
+                expected[same] = 0
+            if not inter:
+                expected[~same] = 0
+            m = hic_module._sparse_contact_matrix(hic, 0, len(codes), weight_field, codes=codes,
+                                                  intra_chromosomal=intra, inter_chromosomal=inter)
+            np.testing.assert_array_equal(m.toarray(), expected)
+        finally:
+            hic.close()
+
+    def test_masked_edges(self):
+        hic = kr_hic(partition_strategy=7)
+        try:
+            hic.filter(DropRegion(30))
+            codes, _, weight_field = hic_module._kr_edge_source(hic)
+            m = hic_module._sparse_contact_matrix(hic, 0, len(codes), weight_field).toarray()
+            assert m[30].sum() == 0 and m[:, 30].sum() == 0
+            np.testing.assert_array_equal(m, dense_raw(hic))
+        finally:
+            hic.close()
+
+    def test_diagonal_not_doubled(self, hic):
+        _, _, weight_field = hic_module._kr_edge_source(hic)
+        m = hic_module._sparse_contact_matrix(hic, 0, N, weight_field).toarray()
+        np.testing.assert_array_equal(m, dense())
+
+    def test_empty(self, hic):
+        m = hic_module._sparse_contact_matrix(hic, 3, 3, 'weight')
+        assert m.shape == (0, 0)
+        hic.filter(DropRegion(0))
+        m = hic_module._sparse_contact_matrix(hic, 0, 1, 'weight')
+        assert m.shape == (1, 1) and m.nnz == 0
+
+    def test_no_weight_column(self, hic):
+        assert hic_module._sparse_contact_matrix(hic, 0, N, 'no_such_field') is None
+
+    def test_not_readable_from_tables(self, hic, monkeypatch):
+        assert hic_module._kr_edge_source(ListMatrix(regions=make_regions())) is None
+        # chromosomes not in consecutive regions (Hic itself rejects these)
+        region_arrays = hic_module._region_arrays
+
+        def not_contiguous(regions_object):
+            codes, names, _, starts, ends = region_arrays(regions_object)
+            return codes, names, False, starts, ends
+        monkeypatch.setattr(hic_module, '_region_arrays', not_contiguous)
+        assert hic_module._kr_edge_source(hic) is None
+
+    def test_dense_fallback(self, monkeypatch):
+        sparse_hic, dense_hic = kr_hic(), kr_hic()
+        try:
+            calls = []
+            matrix = dense_hic.matrix
+
+            def counted(*args, **kwargs):
+                calls.append(args)
+                return matrix(*args, **kwargs)
+            monkeypatch.setattr(dense_hic, 'matrix', counted)
+            expected = dense_kr(dense_hic, monkeypatch, whole_matrix=False)
+            assert len(calls) == 3
+            np.testing.assert_allclose(kr_balancing(sparse_hic, whole_matrix=False), expected,
+                                       rtol=1e-9, atol=0)
+        finally:
+            sparse_hic.close()
+            dense_hic.close()
+
+
+class TestSparseKR:
+    @pytest.mark.parametrize("mode", sorted(KR_MODES))
+    @pytest.mark.parametrize("partition_strategy", ['chromosome', 7])
+    def test_same_as_dense(self, monkeypatch, mode, partition_strategy):
+        sparse_hic = kr_hic(partition_strategy=partition_strategy)
+        dense_hic = kr_hic(partition_strategy=partition_strategy)
+        try:
+            expected = dense_kr(dense_hic, monkeypatch, **KR_MODES[mode])
+            bias = kr_balancing(sparse_hic, **KR_MODES[mode])
+            np.testing.assert_array_equal(bias == 0, expected == 0)
+            np.testing.assert_allclose(bias, expected, rtol=KR_RTOL.get(mode, 1e-9), atol=0)
+            np.testing.assert_array_equal(np.fromiter(sparse_hic.region_data('bias'), float), bias)
+        finally:
+            sparse_hic.close()
+            dense_hic.close()
+
+    @pytest.mark.parametrize("mode", sorted(KR_MODES))
+    def test_no_dense_matrix(self, monkeypatch, mode):
+        hic = kr_hic()
+        try:
+            def no_matrix(*args, **kwargs):
+                raise AssertionError("dense matrix requested")
+            monkeypatch.setattr(hic, 'matrix', no_matrix)
+            kr_balancing(hic, **KR_MODES[mode])
+        finally:
+            hic.close()
+
+    def test_balanced(self):
+        hic = kr_hic()
+        try:
+            bias = kr_balancing(hic, whole_matrix=False)
+            for chromosome in ('chr1', 'chr2', 'chr3'):
+                sums = row_sums(hic, (chromosome, chromosome))
+                start, end = hic.chromosome_bins[chromosome]
+                valid = bias[start:end] != 0
+                np.testing.assert_allclose(sums[valid], 1, rtol=1e-5)
+            assert bias[7] == bias[70] == 0
+            # a row with only a diagonal contact is balanced on its own
+            assert bias[20] == pytest.approx(1 / np.sqrt(3))
+        finally:
+            hic.close()
+
+    def test_masked_edges(self, monkeypatch):
+        sparse_hic, dense_hic = kr_hic(), kr_hic()
+        try:
+            for h in (sparse_hic, dense_hic):
+                h.filter(DropRegion(30))
+            expected = dense_kr(dense_hic, monkeypatch)
+            bias = kr_balancing(sparse_hic)
+            assert bias[30] == 0
+            np.testing.assert_allclose(bias, expected, rtol=1e-9, atol=0)
+        finally:
+            sparse_hic.close()
+            dense_hic.close()
+
+    def test_chromosome_without_contacts(self, monkeypatch):
+        from fanc.general import MaskFilter
+
+        class DropChr3(MaskFilter):
+            def valid(self, row):
+                return row['sink'] < 105
+
+        sparse_hic, dense_hic = kr_hic(), kr_hic()
+        try:
+            for h in (sparse_hic, dense_hic):
+                h.filter(DropChr3())
+            expected = dense_kr(dense_hic, monkeypatch, whole_matrix=False)
+            bias = kr_balancing(sparse_hic, whole_matrix=False)
+            np.testing.assert_array_equal(bias[105:], 0)
+            np.testing.assert_allclose(bias, expected, rtol=1e-9, atol=0)
+        finally:
+            sparse_hic.close()
+            dense_hic.close()
+
+    def test_existing_tests_matrix(self, monkeypatch):
+        sparse_hic, dense_hic = make_matrix(), make_matrix()
+        try:
+            for mode, kwargs in KR_MODES.items():
+                np.testing.assert_allclose(kr_balancing(sparse_hic, **kwargs),
+                                           dense_kr(dense_hic, monkeypatch, **kwargs),
+                                           rtol=KR_RTOL.get(mode, 1e-9), atol=0)
+        finally:
+            sparse_hic.close()
+            dense_hic.close()
+
+    def test_file_round_trip(self, tmpdir):
+        file_name = str(tmpdir.join('kr.hic'))
+        hic = kr_hic(file_name=file_name, mode='w', partition_strategy=7)
+        bias = kr_balancing(hic)
+        hic.close()
+        with Hic(file_name, mode='r') as hic:
+            np.testing.assert_array_equal(np.fromiter(hic.region_data('bias'), float), bias)
+
+
+class TestSparseKRHelpers:
+    @staticmethod
+    def matrices(seed=0, n=30):
+        from scipy.sparse import csr_matrix
+        rng = np.random.default_rng(seed)
+        m = np.triu(rng.poisson(2., size=(n, n)).astype(float))
+        m = m + np.triu(m, 1).T
+        m[4, :] = m[:, 4] = 0
+        m[9, :] = m[:, 9] = 0
+        m[9, 9] = 1.
+        return m, csr_matrix(m)
+
+    @pytest.mark.parametrize("cutoff", [None, 0, 2, 40])
+    def test_remove_sparse_rows(self, cutoff):
+        m, s = self.matrices()
+        expected, expected_ixs = hic_module.remove_sparse_rows(m, cutoff=cutoff)
+        reduced, ixs = hic_module._remove_sparse_rows(s, cutoff=cutoff)
+        np.testing.assert_array_equal(ixs, expected_ixs)
+        np.testing.assert_array_equal(reduced.toarray(), expected)
+        dense_reduced, dense_ixs = hic_module._remove_sparse_rows(m, cutoff=cutoff)
+        np.testing.assert_array_equal(dense_reduced, expected)
+
+    def test_remove_sparse_rows_coo(self):
+        m, s = self.matrices()
+        reduced, _ = hic_module._remove_sparse_rows(s.tocoo(), cutoff=0)
+        np.testing.assert_array_equal(reduced.toarray(), hic_module.remove_sparse_rows(m, cutoff=0)[0])
+
+    def test_get_bias_vector(self):
+        m, s = self.matrices()
+        m, _ = hic_module.remove_sparse_rows(m, cutoff=1)
+        s, _ = hic_module._remove_sparse_rows(s, cutoff=1)
+        expected = get_bias_vector(m)
+        np.testing.assert_allclose(get_bias_vector(s), expected, rtol=1e-12)
+        np.testing.assert_allclose(get_bias_vector(s.tocoo()), expected, rtol=1e-12)
+        np.testing.assert_allclose(get_bias_vector(s, x0=np.ones(s.shape[0])), expected, rtol=1e-12)
+        x = get_bias_vector(s, high_precision=True)
+        np.testing.assert_allclose(x, expected, rtol=1e-8)
+        np.testing.assert_allclose(s.multiply(x).multiply(x[:, None]).sum(axis=1), 1, rtol=1e-5)
+
+    def test_get_bias_vector_errors(self):
+        m, s = self.matrices()
+        with pytest.raises(ValueError):
+            get_bias_vector(s)  # row 4 is empty
+        with pytest.raises(ValueError):
+            get_bias_vector(hic_module._remove_sparse_rows(s, cutoff=1)[0], outer_limit=0)
+
+    @pytest.mark.parametrize("restore_coverage", [False, True])
+    def test_bias_vector_same_as_correct_matrix(self, restore_coverage):
+        m, s = self.matrices()
+        _, expected = correct_matrix(m, restore_coverage=restore_coverage)
+        np.testing.assert_array_equal(hic_module._kr_bias_vector(m, restore_coverage=restore_coverage),
+                                      expected)
+        bias = hic_module._kr_bias_vector(s, restore_coverage=restore_coverage)
+        assert bias[4] == 0
+        np.testing.assert_allclose(bias, expected, rtol=1e-12)
+
+    def test_removal_rounds(self, monkeypatch):
+        m, s = self.matrices()
+        original = hic_module.get_bias_vector
+        results = {}
+        for name, matrix in (('dense', m), ('sparse', s)):
+            calls = []
+
+            def failing(a, *args, **kwargs):
+                calls.append(a.shape[0])
+                if len(calls) < 3:
+                    raise ValueError("no convergence")
+                return original(a, *args, **kwargs)
+
+            monkeypatch.setattr(hic_module, 'get_bias_vector', failing)
+            results[name] = (hic_module._kr_bias_vector(matrix), calls)
+        assert results['dense'][1] == results['sparse'][1]
+        np.testing.assert_allclose(results['sparse'][0], results['dense'][0], rtol=1e-12)
+
+    def test_gives_up(self, monkeypatch):
+        _, s = self.matrices()
+
+        def fail(*args, **kwargs):
+            raise ValueError("does not converge")
+        monkeypatch.setattr(hic_module, 'get_bias_vector', fail)
+        with pytest.raises(RuntimeError):
+            hic_module._kr_bias_vector(s, max_attempts=3)

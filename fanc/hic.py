@@ -8,6 +8,7 @@ from .tools.matrix import restore_sparse_rows, remove_sparse_rows
 from .general import MaskFilter
 from collections import defaultdict
 import numpy as np
+from scipy.sparse import csr_matrix, issparse
 import random
 import tables
 import warnings
@@ -1070,40 +1071,167 @@ def sqrt_vanilla_coverage_norm(*args, **kwargs):
     return ice_balancing(*args, **kwargs)
 
 
+def _kr_edge_source(hic):
+    """
+    What :func:`~_sparse_contact_matrix` needs to read the contacts of hic
+    from its edge tables.
+
+    :return: tuple (codes, names, weight_field), see :func:`~_region_arrays`,
+             or None if hic is not a FAN-C matrix with partitioned edge tables
+             and chromosomes in consecutive regions
+    """
+    if not isinstance(hic, RegionMatrixTable) or getattr(hic, '_partition_breaks', None) is None:
+        return None
+    codes, names, contiguous, _, _ = _region_arrays(hic)
+    if not contiguous:
+        return None
+    weight_field = getattr(hic, '_default_score_field', None) or 'weight'
+    return codes, names, weight_field
+
+
+def _sparse_contact_matrix(hic, start, end, weight_field, codes=None,
+                           intra_chromosomal=True, inter_chromosomal=True):
+    """
+    Raw contacts of the regions start..end-1 as a symmetric sparse matrix.
+
+    Holds the same values as the dense matrix
+    :code:`hic.matrix(key, norm=False, mask=False, check_valid=False)` for
+    those regions: the stored weights of all unmasked edges, in both
+    triangles. Read from the edge tables of the partitions of the regions.
+
+    :param codes: chromosome code of every region (see :func:`~_region_arrays`),
+                  needed only to drop intra- or inter-chromosomal contacts
+    :return: :class:`scipy.sparse.csr_matrix` (end - start square), or None
+             if an edge table has no numeric weight column
+    """
+    n = end - start
+    rows, cols, data = [], [], []
+    if n > 0:
+        first, last = hic._get_partition_ix(start), hic._get_partition_ix(end - 1)
+        for source_partition in range(first, last + 1):
+            for sink_partition in range(source_partition, last + 1):
+                try:
+                    edge_table = hic._edge_table(source_partition, sink_partition, create_if_missing=False)
+                except ValueError:
+                    continue
+                if weight_field not in edge_table.colnames or \
+                        not np.issubdtype(edge_table.coldtypes[weight_field], np.number):
+                    return None
+                unmasked = edge_table.col(edge_table._mask_field) == 0
+                sources = edge_table.col('source')[unmasked].astype(np.int64)
+                sinks = edge_table.col('sink')[unmasked].astype(np.int64)
+                weights = edge_table.col(weight_field)[unmasked].astype(np.float64)
+
+                keep = (start <= sources) & (sources < end) & (start <= sinks) & (sinks < end)
+                if not (intra_chromosomal and inter_chromosomal):
+                    same_chromosome = codes[sources] == codes[sinks]
+                    if not intra_chromosomal:
+                        keep &= ~same_chromosome
+                    if not inter_chromosomal:
+                        keep &= same_chromosome
+                sources, sinks, weights = sources[keep] - start, sinks[keep] - start, weights[keep]
+
+                off_diagonal = sources != sinks
+                rows += [sources, sinks[off_diagonal]]
+                cols += [sinks, sources[off_diagonal]]
+                data += [weights, weights[off_diagonal]]
+
+    if rows:
+        rows, cols, data = np.concatenate(rows), np.concatenate(cols), np.concatenate(data)
+    else:
+        rows = cols = np.zeros(0, dtype=np.int64)
+        data = np.zeros(0, dtype=np.float64)
+    return csr_matrix((data, (rows, cols)), shape=(n, n))
+
+
 def kr_balancing(hic, whole_matrix=True, intra_chromosomal=True, inter_chromosomal=True,
                  restore_coverage=False):
+    """
+    Knight-Ruiz matrix balancing.
 
+    For FAN-C matrices, the contacts are read from the edge tables into a
+    sparse matrix (per chromosome, or of the whole genome), so memory and
+    time scale with the number of contacts. Other matrices are balanced as
+    dense numpy arrays.
+
+    :return: bias vector (numpy), also stored as the 'bias' region field
+    """
     # Stored region flags (e.g. from an earlier balancing) are not used:
     # all unmasked raw contacts take part, and sparse rows are removed by correct_matrix.
+    source = _kr_edge_source(hic)
+    if source is not None:
+        codes, names, weight_field = source
+        chromosome_ranges = {}
+        for code, name in enumerate(names):
+            ixs = np.flatnonzero(codes == code)
+            chromosome_ranges[name] = (int(ixs[0]), int(ixs[-1]) + 1)
+        n = len(codes)
+
+    def sparse_matrix(start, end, **kwargs):
+        if source is None:
+            return None
+        return _sparse_contact_matrix(hic, start, end, weight_field, codes=codes, **kwargs)
+
     if not whole_matrix:
         bias_vectors = []
         for chromosome in hic.chromosomes():
-            m = np.array(hic.matrix((chromosome, chromosome), norm=False, mask=False, check_valid=False))
-            m_corrected, bias_vector_chromosome = correct_matrix(m, restore_coverage=restore_coverage)
-            bias_vectors.append(bias_vector_chromosome)
+            m = None
+            if source is not None and chromosome in chromosome_ranges:
+                m = sparse_matrix(*chromosome_ranges[chromosome])
+            if m is None:
+                m = np.array(hic.matrix((chromosome, chromosome), norm=False, mask=False, check_valid=False))
+            bias_vectors.append(_kr_bias_vector(m, restore_coverage=restore_coverage))
         bias_vector = np.concatenate(bias_vectors)
     else:
         logger.debug("Fetching whole genome matrix")
-        m = np.array(hic.matrix(norm=False, mask=False, check_valid=False))
-        cb = hic.chromosome_bins
-        if not intra_chromosomal:
-            for chromosome, bins in cb.items():
-                m[bins[0]:bins[1], bins[0]:bins[1]] = 0
-        if not inter_chromosomal:
-            for chromosome, bins in cb.items():
-                m[0:bins[0], bins[0]:bins[1]] = 0
-                m[bins[1]:, bins[0]:bins[1]] = 0
+        m = sparse_matrix(0, n, intra_chromosomal=intra_chromosomal,
+                          inter_chromosomal=inter_chromosomal) if source is not None else None
+        if m is None:
+            m = np.array(hic.matrix(norm=False, mask=False, check_valid=False))
+            cb = hic.chromosome_bins
+            if not intra_chromosomal:
+                for chromosome, bins in cb.items():
+                    m[bins[0]:bins[1], bins[0]:bins[1]] = 0
+            if not inter_chromosomal:
+                for chromosome, bins in cb.items():
+                    m[0:bins[0], bins[0]:bins[1]] = 0
+                    m[bins[1]:, bins[0]:bins[1]] = 0
 
-        m_corrected, bias_vector = correct_matrix(m, restore_coverage=restore_coverage)
+        bias_vector = _kr_bias_vector(m, restore_coverage=restore_coverage)
 
     hic.region_data('bias', bias_vector)
     return bias_vector
 
 
-def correct_matrix(m, max_attempts=50, restore_coverage=False):
+def _remove_sparse_rows(m, cutoff=None):
+    """
+    :func:`~fanc.tools.matrix.remove_sparse_rows` for dense and
+    :mod:`scipy.sparse` matrices.
+    """
+    if not issparse(m):
+        return remove_sparse_rows(m, cutoff=cutoff)
+
+    s = np.asarray(m.sum(axis=0)).ravel()
+    if cutoff is None:
+        cutoff = min(s)
+    idxs = np.where(s <= cutoff)[0]
+    keep = np.ones(m.shape[0], dtype=bool)
+    keep[idxs] = False
+    m = m.tocsr()
+    return m[keep][:, keep], idxs
+
+
+def _kr_reduced(m, max_attempts=50):
+    """
+    Remove zero rows from m, then sparsest rows until KR balancing converges.
+
+    :param m: square dense or :mod:`scipy.sparse` matrix
+    :return: tuple (reduced matrix, bias vector of the reduced matrix,
+             list of the index arrays removed in each round)
+    """
     # remove zero-sum rows
     removed_rows = []
-    m_nonzero, ixs = remove_sparse_rows(m, cutoff=0)
+    m_nonzero, ixs = _remove_sparse_rows(m, cutoff=0)
     removed_rows.append(ixs)
 
     has_errors = True
@@ -1118,13 +1246,30 @@ def correct_matrix(m, max_attempts=50, restore_coverage=False):
             logger.debug("Matrix balancing failed (this can happen!), \
                           removing sparsest rows to try again. Error: \
                           %s" % str(e))
-            m_nonzero, ixs = remove_sparse_rows(m_nonzero)
+            m_nonzero, ixs = _remove_sparse_rows(m_nonzero)
             removed_rows.append(ixs)
             has_errors = True
 
         iterations += 1
         if iterations > max_attempts:
             raise RuntimeError("Exceeded maximum attempts (%d)" % max_attempts)
+
+    return m_nonzero, x, removed_rows
+
+
+def _kr_bias_vector(m, max_attempts=50, restore_coverage=False):
+    """
+    KR bias vector of a dense or :mod:`scipy.sparse` matrix; the same as the
+    bias vector of :func:`~correct_matrix`, without the corrected matrix.
+    """
+    m_nonzero, x, removed_rows = _kr_reduced(m, max_attempts=max_attempts)
+    if restore_coverage:
+        x = x*np.sqrt(m_nonzero.sum()/m_nonzero.shape[0])
+    return restore_sparse_rows(x, removed_rows)
+
+
+def correct_matrix(m, max_attempts=50, restore_coverage=False):
+    m_nonzero, x, removed_rows = _kr_reduced(m, max_attempts=max_attempts)
 
     if restore_coverage:
         x = x*np.sqrt(np.sum(m_nonzero)/m_nonzero.shape[0])
@@ -1151,7 +1296,12 @@ def get_bias_vector(A, x0=None, tol=1e-06, delta=0.1, Delta=3, fl=0, high_precis
         try:
             # basic variables
             # n=size_(A,1)
-            if not isinstance(A, np.ndarray):
+            if issparse(A):
+                # only matrix-vector products are needed: keep it sparse
+                A = A.tocsr()
+                if high_precision and hasattr(np, 'float128'):
+                    A = A.astype(np.float128)
+            elif not isinstance(A, np.ndarray):
                 try:
                     if high_precision:
                         A = np.array(A, dtype=np.float128)

@@ -59,6 +59,16 @@
   distance is counted with an autocorrelation instead of a loop that grew with the square of
   the regions per chromosome. On a mouse MboI genome: 5 kb matrix 104 s -> 26 s per
   recalculation, fragment-level matrix 624 s -> 38 s
+- KR balancing (fanc hic -n, Hic.normalise('KR'), kr_balancing) of FAN-C matrices reads the
+  contacts from the edge tables into a sparse matrix instead of building a dense numpy
+  matrix per chromosome (or of the whole genome with -w) and copying it several times, so
+  memory and time scale with the number of contacts instead of the square of the bins.
+  On a mouse Low-C matrix at 10 kb: 712 s and 12.7 GB -> 127 s and 0.6 GB (most of it now
+  the expected value update); whole-genome balancing at 250 kb: 3.6 GB -> 0.4 GB. Whole-
+  genome and 5 kb balancing of mammalian genomes no longer need tens of GB. Bias vectors
+  equal the dense results to rounding (relative differences ~1e-15), except in a few bins
+  with one or two contacts that form isolated blocks, whose biases are not determined by
+  the balancing. Other matrix types are still balanced as dense matrices
 - Fixed square and split matrix plots with a log colour scale (fancplot square/split -l,
   SquareMatrixPlot(norm='log')) failing with matplotlib >= 3.10 ("Input values must have
   shape (N, 1) or (1,)")
