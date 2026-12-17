@@ -2715,10 +2715,13 @@ def pca(argv, **kwargs):
     else:
         sample_names = argument_sample_names
 
+    n_samples = len(input_files)
     if len(input_files) == 1:
         # a single input is the results table of an earlier run, to plot it again
         with open(input_files[0], 'rb') as f:
             is_pca_table = f.readline().startswith(b'sample\t')
+            # one row per sample, then the explained variance
+            n_samples = sum(1 for line in f if line.strip()) - 1
         if not is_pca_table:
             parser.error("PCA needs at least two matrices. A single input must be the "
                          "results table of an earlier 'fanc pca' run (to plot it with -p).")
@@ -2731,17 +2734,17 @@ def pca(argv, **kwargs):
     if not force and plot_file is not None and os.path.exists(plot_file):
         parser.error("Plot file {} already exists, use -f to overwrite!".format(plot_file))
 
-    if len(sample_names) != len(input_files):
+    if argument_sample_names is not None and len(sample_names) != n_samples:
         parser.error("Number of samples ({}) does not equal number "
-                     "of sample names ({})".format(len(input_files), len(sample_names)))
+                     "of sample names ({})".format(n_samples, len(sample_names)))
 
-    if colors is not None and len(colors) != len(input_files):
+    if colors is not None and len(colors) != n_samples:
         parser.error("Number of samples ({}) does not equal number "
-                     "of colors ({})".format(len(input_files), len(colors)))
+                     "of colors ({})".format(n_samples, len(colors)))
 
-    if markers is not None and len(markers) != len(input_files):
+    if markers is not None and len(markers) != n_samples:
         parser.error("Number of samples ({}) does not equal number "
-                     "of markers ({})".format(len(input_files), len(markers)))
+                     "of markers ({})".format(n_samples, len(markers)))
 
     eigenvectors = [eigenvectors[0] - 1, eigenvectors[1] - 1]
 
@@ -3600,7 +3603,8 @@ def boundaries(argv, **kwargs):
         else:
             parser.error("Cannot recognise input file format!")
     finally:
-        if insulation is not None:
+        # BED and other genomic_regions files have nothing to close
+        if insulation is not None and hasattr(insulation, 'close'):
             insulation.close()
 
     logger.info("All done.")

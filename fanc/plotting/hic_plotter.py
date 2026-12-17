@@ -372,12 +372,14 @@ class SquareMatrixPlot(BasePlotterHic, BasePlotter2D):
                       self.current_matrix.col_regions[-1].end, self.current_matrix.col_regions[0].start]
 
         color_matrix = self.get_color_matrix(m)
+        # color_matrix holds RGBA colours (colour map and norm already applied;
+        # the colour bar has its own ScalarMappable). Passing the norm as well
+        # makes matplotlib >= 3.10 try to autoscale a log norm on the RGBA array,
+        # which fails.
         self.im = self.ax.imshow(
-            color_matrix, 
-            interpolation='none', 
+            color_matrix,
+            interpolation='none',
             aspect='auto',
-            cmap=self.colormap, 
-            norm=self._map_norm, 
             extent=extent,
         )
 

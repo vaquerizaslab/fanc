@@ -59,6 +59,14 @@
   distance is counted with an autocorrelation instead of a loop that grew with the square of
   the regions per chromosome. On a mouse MboI genome: 5 kb matrix 104 s -> 26 s per
   recalculation, fragment-level matrix 624 s -> 38 s
+- Fixed square and split matrix plots with a log colour scale (fancplot square/split -l,
+  SquareMatrixPlot(norm='log')) failing with matplotlib >= 3.10 ("Input values must have
+  shape (N, 1) or (1,)")
+- Fixed fanc boundaries with a BED file of scores as input failing after writing the
+  boundaries (the BED object has nothing to close)
+- Fixed fanc pca replotting an earlier results table (single input with -p) failing when
+  sample names, colours or markers were given: they were counted against the number of input
+  files instead of the samples in the table
 - Workaround for a hictk bug: Cooler queries starting on a chromosome with a single bin
   returned no pixels; these pixels are read directly from the file
 - multiprocessing managers (mapping, read pair loading) now start with the spawn

@@ -230,6 +230,36 @@ class TestColourScale:
         assert plot.plot(REGION) == (fig, ax)
 
 
+class TestLogNorm:
+    """Found in the audit run: with matplotlib >= 3.10, square and split matrix
+    plots with a log colour scale (fancplot -l) failed ("Input values must have
+    shape (N, 1) or (1,)"): the norm was passed to imshow with RGBA colours."""
+
+    @pytest.mark.parametrize('make_plot', [
+        lambda h: fancplot.SquareMatrixPlot(h, norm='log'),
+        lambda h: fancplot.SquareMatrixPlot(h, norm='log', vmin=0.5, vmax=50),
+        lambda h: fancplot.SquareMatrixPlot(h, norm='log', flip=True),
+        lambda h: fancplot.SplitMatrixPlot(h, h, norm='log'),
+        lambda h: fancplot.TriangularMatrixPlot(h, norm='log'),
+    ], ids=['square', 'square-limits', 'square-flip', 'split', 'triangular'])
+    def test_log_colour_scale(self, hic, make_plot):
+        plot = make_plot(hic)
+        draw(plot)
+        assert isinstance(plot.colorbar.mappable.norm, matplotlib.colors.LogNorm)
+        if hasattr(plot, 'im'):
+            # the image shows the colours of the log-scaled matrix
+            m = np.transpose(plot.current_matrix)
+            if plot.flip:
+                m = np.flipud(m)
+            np.testing.assert_allclose(plot.im.get_array(), plot.get_color_matrix(m))
+
+    def test_log_slider(self, hic):
+        plot = fancplot.SquareMatrixPlot(hic, norm='log', adjust_range=True)
+        draw(plot)
+        plot.vmax_slider.set_val(10)
+        assert plot._map_norm.vmax == 10 and isinstance(plot._map_norm, matplotlib.colors.LogNorm)
+
+
 # -- regions --------------------------------------------------------------------
 
 class TestRegions:

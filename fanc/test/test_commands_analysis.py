@@ -165,6 +165,19 @@ class TestPca:
         with pytest.raises(SystemExit):  # existing output
             run('pca', hics[0], hics[1], out)
 
+    def test_replot_with_names_colors_markers(self, tmpdir, hics):
+        """Found in the audit run: names, colours and markers were counted against the
+        number of input files (1) instead of the samples in the table."""
+        out = tmpdir.join('pca.txt')
+        run('pca', hics[0], hics[1], hics[0], out, '-n', 'a', 'b', 'c', '-s', '50')
+        replot = tmpdir.join('replot.pdf')
+        run('pca', out, tmpdir.join('unused.txt'), '-p', replot, '-v', '1', '2',
+            '-n', 'x', 'y', 'z', '-c', 'red', 'blue', 'green', '-m', 'o', 's', '^')
+        assert replot.size() > 0
+        for option, values in (('-n', ['x', 'y']), ('-c', ['red']), ('-m', ['o', 's', '^', 'D'])):
+            with pytest.raises(SystemExit):
+                run('pca', out, tmpdir.join('unused.txt'), '-f', '-p', replot, option, *values)
+
     # CMD-52 (fixed): a single matrix input does nothing, or fails reading it as a PCA table
     @pytest.mark.parametrize('plot', [False, True])
     def test_single_matrix(self, tmpdir, hics, plot):
@@ -187,6 +200,17 @@ class TestBoundariesCisTrans:
         lines = out.readlines()
         assert lines[0] == 'file\tcis\ttrans\tratio\tfactor\n' and len(lines) == 3
         assert 'ratio' in printed
+
+    def test_boundaries_bed_input(self, tmpdir):
+        """Scores from a BED file (found in the audit run: crashed closing the BED object)."""
+        scores = tmpdir.join('scores.bed')
+        values = [1.0, 0.9, 1.1, 1.0, 0.8, 0.5, 0.1, -2.0, 0.2, 0.6, 0.9, 1.0, 1.1, 0.9, 1.0]
+        scores.write(''.join('chr1\t{}\t{}\t.\t{}\n'.format(i * 1000, (i + 1) * 1000, v)
+                             for i, v in enumerate(values)))
+        out = tmpdir.join('b.bed')
+        run('boundaries', scores, out)
+        lines = [line.split('\t') for line in out.readlines()]
+        assert [(l[0], int(l[1]), int(l[2])) for l in lines] == [('chr1', 7000, 8000)]
 
     # CMD-53 (fixed): a Hic input raises AttributeError
     def test_boundaries_matrix_input(self, tmpdir, hics):
