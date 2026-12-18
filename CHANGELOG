@@ -77,6 +77,79 @@
 - Fixed fanc pca replotting an earlier results table (single input with -p) failing when
   sample names, colours or markers were given: they were counted against the number of input
   files instead of the samples in the table
+- fanc auto: several pairs text inputs are processed separately (only the first sample was
+  used, twice, and merged with itself); --no-sambamba works and takes no value (sambamba was
+  never used); an odd number of SAM/BAM inputs is a usage error. Inputs (missing, empty,
+  Juicer/Cooler) and option combinations are checked before anything runs; input pairs files
+  are copied before filtering; the basename comes from all inputs; --bwa for BWA-mem2.
+  Failures, Ctrl-C and SIGTERM stop running tasks and their child processes; SGE/Slurm job
+  scripts quote their commands, and a failed Slurm run cancels all its jobs. Bin size labels
+  are exact (2.5kb instead of 2kb)
+- fanc pairs: errors while reading SAM/BAM or pairs text input (truncated BAM, malformed
+  line) are reported instead of producing an empty output with exit status 0. Numeric ('1',
+  '+1') and unknown ('.') strands in pairs text files are no longer read as reverse strand.
+  Resolvable inter-chromosomal chimeric pairs are kept, and split_sam_pairs no longer pairs
+  alignments of one mate when the other mate is unmapped. The PCR duplicate filter no longer
+  misses duplicates separated by pairs with the same left position. AS fractions are
+  rejected for Bowtie2 input, zero-valued filter thresholds are applied, and
+  --restriction-enzyme is accepted
+- Merged read pairs (ReadPairs.merge, fanc pairs with several inputs) are renumbered: the
+  inputs' pair indexes were kept, so the PCR duplicate filter masked every copy of a
+  duplicated pair. SamBamReadPairGenerator no longer returns the last read group twice
+- DiagonalFilter (fanc hic -d) no longer masks inter-chromosomal contacts between the ends of
+  neighbouring chromosomes; per-chromosome ICE with restore_coverage no longer rescales the
+  bias vector on every iteration
+- fanc hic: an output file is required for binning, downsampling, subsetting, deep copies
+  and pairs input (results were silently discarded); --reset-filters resets biases to 1;
+  merged matrices are unnormalised, with a warning. fanc dump writes BED coordinates (0-based
+  starts), handles reversed subsets (chr2--chr1) and --only-intra for dense output.
+  fanc upgrade keeps the biases of old files and detects needed upgrades without -f
+- -tmp (fanc pairs, hic, map, loops, to-fanc, from-cooler, to-cooler, downsample and
+  upgrade): outputs are published only after success, the original error is reported, and
+  temporary files are always removed
+- SAM/BAM sorting (sort_natural_sam, fanc sort_sam, fanc auto) could empty the input file
+  when sambamba failed (e.g. on SAM input); it now sorts into a temporary file and replaces
+  the input only after success, using sambamba only for BAM and samtools otherwise. Name
+  sorting follows current samtools sort -n
+- Ligation junctions (--split-ligation-junction): enzymes with 3' overhangs (e.g. NlaIII)
+  give the religated site instead of an empty pattern; all IUPAC codes are supported.
+  fanc map --split-fastq forwards threads, -k/-a and the mapper type to the chunk jobs, and
+  FASTQ splitting reports worker errors instead of hanging. Bowtie2 large indexes (.bt2l) are
+  detected
+- Loop calling (fanc loops, RaoPeakCaller): FDRs are Benjamini-Hochberg q-values (the highest
+  value of every lambda chunk got FDR 0); the Rao filter uses 2-fold enrichment over donut or
+  lower-left and 1.5-fold over horizontal and vertical; pixels next to unmappable bins and
+  with p = 0 are tested; the neighbourhood width is the smallest one reaching min_ll_reads.
+  Merged peaks: correct centroid and radius of the last peak of each chromosome pair. The
+  default p is 1 at 25 kb, and small bin sizes no longer give empty results. The pixel scan
+  is vectorised (~65-120x faster per pixel) and takes an optional maximum distance (fanc
+  loops --max-distance). fanc loops can filter existing pixel and merged peak files (they
+  were opened read-only); overlap-peaks honours -d 0 and checks that inputs have the same
+  regions. PeakInfo.peaks(lazy=True) returns lazy peaks
+- fanc to-juicer: -G no longer produces an empty .hic file. fanc from-txt: .npy input works,
+  square matrices must be symmetric and only their upper triangle is imported (contacts were
+  stored twice), BED starts are 1-based, header lines no longer shift bin indices.
+  fanc to-cooler keeps fractional counts, writes NaN weights for invalid bins and no weight
+  column for unbalanced matrices. fanc from-juicer reads .hic files without Java
+- Iterating Cooler and native FAN-C edges with lazy=False no longer reads the regions from
+  the file for every edge (a full iteration of a 666k-pixel Cooler file took over an hour)
+- fancplot track plots: scores heatmaps (GenomicVectorArrayPlot) were shifted half a bin
+  left, and --parameters is matched to the object's parameters; bar plots, BigWigPlot,
+  RegionsValuesPlot and GenomicRegionsPlot repaired, GenePlot colours and short regions;
+  OldGenePlot removed. Plots drawn for several regions keep their own colours, legends and
+  colour limits (automatic vmin/vmax were those of the first region). Peak overlays work on
+  triangular and square plots; triangle plots of whole chromosomes are no longer empty;
+  removing the ticks of one panel no longer removes them from all panels. fancplot exits with
+  status 1 if any region failed
+- fanc expected, stats, write-config, compare, aggregate, compartments, pca, boundaries:
+  usage errors instead of crashes or empty output for invalid arguments; fanc stats reports
+  correct Hic summaries and includes the read filters of pairs files. The fanc launcher no
+  longer writes the SMTP password to logs and e-mails
+- An empty, unreadable or invalid fanc.conf no longer makes "import fanc" fail (it is skipped
+  with a warning); ~/.config/fanc.conf is read as documented. Statistics and restriction site
+  distance plots no longer use seaborn APIs that seaborn 0.14 removes (distplot, barplot
+  palette without hue)
+- No longer uses np.float_ and np.core.records, which numpy 2 removed
 - Workaround for a hictk bug: Cooler queries starting on a chromosome with a single bin
   returned no pixels; these pixels are read directly from the file
 - multiprocessing managers (mapping, read pair loading) now start with the spawn
