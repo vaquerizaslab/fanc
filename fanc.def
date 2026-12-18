@@ -41,8 +41,8 @@ From: condaforge/miniforge3:latest
     export PATH=/opt/conda/bin:$PATH
 
     mamba create -y -n fanc -c conda-forge -c bioconda --strict-channel-priority \
-        "python=3.11" \
-        "numpy>=1.16,<2" \
+        "python=3.13" \
+        "numpy>=2" \
         scipy pandas "matplotlib>=3.1" pillow seaborn \
         "pysam>=0.9.1" biopython \
         "msgpack-python>=1.0" "msgpack-numpy>=0.4.6.1" \

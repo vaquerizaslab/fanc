@@ -232,8 +232,14 @@ class FancPlot(object):
                 else:
                     global_args = self.global_parser.parse_args([])
             elif not k:
-                sub_args, plot_args = self.subplot_parser.parse_known_args(list(group))
-                subplot_data.append((sub_args.type, sub_args.data + plot_args))
+                # The plot type is the first word after -p; everything after it
+                # goes to the plot type's parser unchanged and in order.
+                # parse_known_args on the whole group (with 'data' as nargs='*')
+                # splits it into positionals and unknown options, and since
+                # Python 3.12 that reorders "-m 2000 file" into "2000 file -m".
+                group = list(group)
+                sub_args = self.subplot_parser.parse_args(group[:1])
+                subplot_data.append((sub_args.type, group[1:]))
             group_counter += 1
 
         return global_args, subplot_data

@@ -523,6 +523,44 @@ def fancplot_main(monkeypatch):
     root.setLevel(level)
 
 
+class TestParseArgumentVector:
+    """Splitting of the fancplot argument vector into global and plot arguments.
+
+    Since Python 3.12, parse_known_args assigns the positionals after an unknown
+    option to a nargs='*' argument, which reordered "-p gene -m 2000 genes.gtf"
+    into "2000 genes.gtf -m" for the plot parser.
+    """
+    @staticmethod
+    def parse(*argv):
+        cli = fancplot_cli.FancPlot.__new__(fancplot_cli.FancPlot)
+        cli.global_parser = fancplot_cli.fancplot_parsers.fancplot_parser()
+        cli.subplot_parser = fancplot_cli.fancplot_parsers.type_parser()
+        return cli._parse_argument_vector(list(argv))
+
+    @pytest.mark.parametrize('plot_args', [
+        ['-m', '2000', 'genes.gtf'],                 # option with value before the data
+        ['genes.gtf', '-m', '2000'],                 # data first
+        ['-vmax', '0.1', 'a.hic', '-l', 'b.hic'],    # data between options
+        ['--title', 'x y', '-l', 'a.hic'],
+        [],
+    ])
+    def test_plot_arguments_keep_order(self, plot_args):
+        global_args, subplots = self.parse('-o', 'out.png', REGION, '-p', 'gene', *plot_args)
+        assert subplots == [('gene', plot_args)]
+        assert global_args.regions == [REGION]
+
+    def test_several_plots(self):
+        _, subplots = self.parse(REGION, '-p', 'triangular', '-m', '1mb', 'a.hic',
+                                 '--plot', 'line', '-a', '0.5', 'b.bed', 'c.bed')
+        assert subplots == [('triangular', ['-m', '1mb', 'a.hic']),
+                            ('line', ['-a', '0.5', 'b.bed', 'c.bed'])]
+
+    def test_missing_plot_type(self, capsys):
+        with pytest.raises(SystemExit) as e:
+            self.parse(REGION, '-p', '-m', '2000', 'genes.gtf')
+        assert e.value.code == 2
+
+
 class TestFancplotLauncher:
     def test_failed_region_exit_status_plot17(self, fancplot_main, data, tmp_path, caplog):
         """PLOT-17: a failing region was only warned about; exit status 0."""

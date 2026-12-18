@@ -141,6 +141,9 @@
   triangular and square plots; triangle plots of whole chromosomes are no longer empty;
   removing the ticks of one panel no longer removes them from all panels. fancplot exits with
   status 1 if any region failed
+- Fixed fancplot on Python >= 3.12 failing when a plot option with a value comes before the
+  data file (e.g. -p gene -m 2000 genes.gtf, -p triangular -vmax 0.1 file.hic): the arguments
+  after the plot type were reordered before reaching the plot's parser
 - fanc expected, stats, write-config, compare, aggregate, compartments, pca, boundaries:
   usage errors instead of crashes or empty output for invalid arguments; fanc stats reports
   correct Hic summaries and includes the read filters of pairs files. The fanc launcher no
