@@ -29,15 +29,28 @@ matrices is calculated, but you can also calculate the difference using ``-c dif
 The output is a FAN-C matrix object (that can be used like a Hic object in most cases)
 where entries are the fold-change (or difference) of pixels in both matrices. The
 comparison is matrix1/matrix2 (or matrix1 - matrix2). For fold-change comparisons, it
-might be useful to log-transform pixel values using ``-l``. Also, if pixel entries are
-zero in one matrix, the fold-change could return NaN values. You can simply ignore
-comparisons where one or both pixels are zero using ``-Z``. Or you can ignore infinite
-values resulting from a comparison using ``-I``.
+might be useful to log-transform pixel values using ``-l`` (after the comparison) or
+``--log-matrix`` (both matrices before the comparison). If a pixel is zero in the
+second matrix, the fold-change is infinite (or NaN if it is zero in both). You can
+ignore comparisons where one or both pixels are zero using ``-Z``, or ignore infinite
+and NaN values resulting from a comparison using ``-I``. Ignored pixels have no value:
+they are NaN and masked (shown in the colour for missing data in plots). Pixels without
+contacts in both matrices are the comparison of two zeros: 0 for a difference, no value
+for a fold-change (and no value whenever ``-Z`` is used).
 
-For a fair comparison, matrix entries are scaled to the total number of valid pairs on
-each chromosome. This corrects for different coverage of the two matrices. If you have
-chosen a normalisation that takes care of this directly, you can save some computation
-time by specifying ``-S`` to omit the calculation of a scaling factor.
+Both matrices must have identical regions (the same binning). Pixels of regions that are
+unmappable in either matrix are not compared, and those regions are unmappable in the
+comparison.
+
+For a fair comparison, the second matrix is scaled to the total number of valid pairs
+(the sum of all contacts) of the first. This corrects for different coverage of the two
+matrices. If you have chosen a normalisation that takes care of this directly, you can
+save some computation time by specifying ``-S`` to omit the calculation of a scaling
+factor. O/E comparisons (``-e``) are not scaled.
+
+Regions in BED, GFF or other region-based files are matched by their coordinates, so
+the two files may list them in a different order, but they must contain the same
+regions.
 
 
 **************

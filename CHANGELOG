@@ -1,3 +1,376 @@
+0.10.0
+
+- Packaging moved from setup.py/setup.cfg to pyproject.toml (setuptools backend). Install
+  with pip as before ("pip install ." or "pip install -e ."); "python setup.py ..." commands
+  no longer exist. To rebuild the Cython extension in place, run
+  python -c "from setuptools import setup; setup()" build_ext --inplace
+- The version is now defined only in pyproject.toml; fanc/version.py was removed.
+  fanc.__version__ still works (read from pyproject.toml in a source checkout, otherwise
+  from the installed package metadata)
+- The fanc and fancplot executables are now console-script entry points
+  (fanc.commands.fanc_cli:main and fanc.commands.fancplot_cli:main) instead of the scripts
+  in bin/, which was removed. "python -m fanc" runs fanc
+- Cooler (.cool, .mcool) and Juicer (.hic) files are now read with hictkpy (new dependency,
+  hictkpy>=1.4) instead of the cooler package and FAN-C's own .hic parser. CoolerHic and
+  JuicerHic share one implementation (fanc.compatibility.hictk.HictkHic). The cooler package
+  is still used to write Cooler files (fanc to-cooler)
+- Juicer files: the old parser silently lost pixels (0.7% of the pixels of the test file,
+  including whole blocks such as chrMT-chrMT); all pixels are now read
+- The '@<norm>' suffix (file@resolution@norm) now also works for Cooler files ('weight', other
+  balancing weight columns, or NONE). Cooler default: 'weight' if present, otherwise raw counts.
+  Juicer default: KR (version <= 8) or SCALE (version 9); if it is missing from the file FAN-C
+  warns and uses raw counts (before, all regions were masked). An unknown normalisation is an
+  error. Regions with missing/NaN/zero balancing weights are invalid and have bias 0
+- Multi-resolution files (.mcool, .hic) opened without a resolution use the coarsest
+  resolution with a warning
+- Expected values and marginals of Cooler and Juicer files are calculated in one vectorised
+  pass and cached separately for normalised and raw data (the Cooler cache ignored norm=).
+  Juicer files now use FAN-C's expected values (as Cooler and FAN-C files), including
+  genome-wide and inter-chromosomal values, instead of the vectors stored in the .hic file
+- CoolerHic no longer subclasses cooler.Cooler; JuicerHic no longer has the low-level parser
+  methods (expected_value_vector(s), region_by_ix, ...). Use hic.file for the hictkpy.File
+- Binning (fanc hic -b, fanc auto, Hic.bin, Hic.load_from_hic) is much faster and needs
+  less memory. Contacts are read edge table by edge table and binned with numpy in a single
+  process, instead of building a region object for every fragment of every chromosome pair
+  in worker processes that each held a copy of the fragment-to-bin map and read the file one
+  at a time. On a mouse MboI genome (6.7M fragments, 2.4M contacts) binning to 1 Mb took
+  742 s with the previous code and now takes 32 s (5 kb: 936 s -> 217 s, most of it now
+  indexing and expected values of the new matrix), with less than half the memory. The
+  binned contacts are identical when the random assignment of integer contacts split between
+  two bins is fixed; it is random as before. Hic.bin(threads=) and fanc hic -t no longer have
+  an effect. Custom overlap methods and unsorted regions use the previous edge-by-edge code
+- Converting read pairs to a fragment-level Hic (fanc hic with a pairs file, fanc auto,
+  ReadPairs.to_hic) copies the regions in one table write and counts pairs per fragment pair
+  with numpy instead of row by row (1.5x faster on local storage; on network file systems
+  most of the time is spent creating the HDF5 edge tables). Fixed contacts being written to
+  edge tables that are never read when the read pairs and the Hi-C object have different
+  partitions (e.g. ReadPairs with a non-default partition_strategy, or LegacyHic output), and
+  the edge tables of the converted Hic having no mask index (edge_table[k] failed)
+- Updating which regions have contacts (after loading and filtering read pairs, fanc pairs)
+  reads the edge columns directly instead of iterating over edges, which created an object
+  for every region and opened every edge table twice (3x faster on a mouse MboI genome)
+- Copying the regions of one FAN-C object into another (add_regions with another object's
+  regions: merging matrices or read pairs, binning, copies) writes the regions table column
+  by column instead of creating and copying a region object per region (6.7M fragments:
+  ~55 s -> ~6 s); the stored regions are the same
+- Expected values and region mappability, recalculated after every change to a matrix
+  (binning, filtering, normalisation, merging), are summed from the edge tables with numpy
+  instead of edge by edge, with identical results. The number of possible contacts per
+  distance is counted with an autocorrelation instead of a loop that grew with the square of
+  the regions per chromosome. On a mouse MboI genome: 5 kb matrix 104 s -> 26 s per
+  recalculation, fragment-level matrix 624 s -> 38 s
+- KR balancing (fanc hic -n, Hic.normalise('KR'), kr_balancing) of FAN-C matrices reads the
+  contacts from the edge tables into a sparse matrix instead of building a dense numpy
+  matrix per chromosome (or of the whole genome with -w) and copying it several times, so
+  memory and time scale with the number of contacts instead of the square of the bins.
+  On a mouse Low-C matrix at 10 kb: 712 s and 12.7 GB -> 127 s and 0.6 GB (most of it now
+  the expected value update); whole-genome balancing at 250 kb: 3.6 GB -> 0.4 GB. Whole-
+  genome and 5 kb balancing of mammalian genomes no longer need tens of GB. Bias vectors
+  equal the dense results to rounding (relative differences ~1e-15), except in a few bins
+  with one or two contacts that form isolated blocks, whose biases are not determined by
+  the balancing. Other matrix types are still balanced as dense matrices
+- Fixed square and split matrix plots with a log colour scale (fancplot square/split -l,
+  SquareMatrixPlot(norm='log')) failing with matplotlib >= 3.10 ("Input values must have
+  shape (N, 1) or (1,)")
+- Fixed fanc boundaries with a BED file of scores as input failing after writing the
+  boundaries (the BED object has nothing to close)
+- Fixed fanc pca replotting an earlier results table (single input with -p) failing when
+  sample names, colours or markers were given: they were counted against the number of input
+  files instead of the samples in the table
+- Workaround for a hictk bug: Cooler queries starting on a chromosome with a single bin
+  returned no pixels; these pixels are read directly from the file
+- multiprocessing managers (mapping, read pair loading) now start with the spawn
+  method, like the worker pools, and local loop calling (fanc loops) runs its jobs in a spawn
+  pool instead of gridmap's fork pool: forking a process that has loaded hictkpy can deadlock.
+  hictkpy is only imported when a file looks like a Cooler or Juicer file
+- fanc cis-trans -n (cis_trans_ratio(normalise=True)) no longer crashes: the factor is the
+  number of possible cis region pairs over possible trans pairs, so a uniform matrix has a
+  ratio of 0.5 (it returned one value per distance before). A genome with one chromosome
+  gives ratio 1.0 and factor NaN, a matrix without contacts ratio NaN. cis_trans_ratio reads
+  native FAN-C edge tables column-wise (much faster on large matrices)
+- RegionScoreMatrix (RegionScoreParameterTable.score_matrix): region keys work on slices,
+  copies and results of element-wise operations, and can be used to set values
+  (m['chr1:1-5mb'] = x); row regions and columns are kept for integer-list and boolean keys;
+  the mask of a masked input is kept; the matrix can be pickled
+- Matrix comparisons (fanc compare, FoldChangeMatrix/DifferenceMatrix.from_matrices) and
+  fanc pca / hic_pca: scaling to sequencing depth was inverted (the second matrix was scaled
+  away from the first one's depth, e.g. fold-changes off by the squared depth ratio), and used
+  normalised contacts also for uncorrected comparisons (-u, norm=False). O/E values are no
+  longer depth-scaled in PCA
+- Matrix comparisons: the matrices must have identical regions (ValueError otherwise); pixels
+  of regions unmappable in either matrix are not compared and the regions are unmappable in
+  the comparison (they were compared as zero contacts). Ignored pixels (-Z, -I) are NaN and
+  masked instead of reading as 0; pixels without contacts in both matrices read as 0 in
+  difference matrices and NaN (masked) in fold-change matrices or with -Z. Fold-changes x/0
+  are inf. fanc compare --log-matrix now works (log_matrix=True)
+- Region comparisons (fanc compare on BED/GFF/..., ComparisonRegions.from_regions) matched
+  scores to regions by position, so files with regions in a different order got wrong
+  scores; regions are now matched by coordinates and must be the same in both files.
+  score_field works, fold-changes with a zero score no longer raise ZeroDivisionError (also
+  for insulation/multi-score comparisons), and region kwargs apply to both inputs.
+  fanc boundaries works on comparison scores without -w
+- fanc pca / hic_pca: -Z or -e together with --min/--max-distance no longer crash; -e
+  requires at least (not more than) one sample above the cutoff and uses O/E of unscaled
+  contacts; -b uses its value as enrichment over each sample's inter-chromosomal background
+  (background_enrichment); regions unmappable in any sample are not used; distance filters
+  treat inter-chromosomal contacts as infinitely far apart; passthrough returns sample_size
+  contacts (not one more); new --pseudocount for the fold-change strategy and log=True
+  (without it, log ignores zero pixels instead of crashing); -v and -p work (pandas 3);
+  overlapping -r regions no longer crash; a list of matrices and unknown strategies are
+  handled
+- SplitMatrix (fancplot split, SplitMatrixPlot): the scaling factor is added in log space and
+  not applied to O/E, each half keeps the mask of its own matrix, and blocks below the
+  diagonal come from the bottom matrix
+- O/E matrices (matrix(oe=True), fancplot -e, fanc dump -e): pixels without contacts now have
+  O/E 0 (observed 0) instead of 1, so the mean O/E at each distance is 1 as the expected value
+  implies. In log O/E matrices they are -inf and masked (shown in the colour for missing data);
+  an explicit default_value is still used. Fixed triangular matrix plots dropping pixel masks
+  and smoothing (smooth_sigma) spreading non-finite values
+- The AB compartment correlation matrix (fanc compartments, ABCompartmentMatrix.from_hic) now
+  correlates each pair of regions only over pixels where both have contacts. Before, missing
+  pixels counted as O/E 1. Compartment calls change slightly, mostly in sparse regions
+- Fixed GC orientation of compartment eigenvectors (fanc compartments -g, eigenvector(genome=...)):
+  unmappable regions (assembly gaps) were counted as A with a GC content of 0, which could
+  orient whole chromosomes the wrong way round. Regions without sequence now have NaN GC
+  content, and GC content is a fraction (0-1) with every BioPython version
+- Compartment eigenvectors are now taken from the symmetric eigendecomposition sorted by
+  eigenvalue (-i 1 is always the largest); np.linalg.eig did not sort eigenvalues
+- Regions without a correlation profile (unmappable regions, excluded chromosomes, too small
+  chromosomes) now get NaN eigenvector values instead of 0 (or 1 for the first region of an
+  excluded chromosome) and are no longer labelled A; AB domains end at such regions.
+  exclude_chromosomes now excludes chromosomes from the eigenvector calculation, and from
+  from_hic and enrichment profiles also in whole-genome mode
+- The AB correlation matrix uses only mappable regions (unmappable columns entered every
+  correlation with an O/E of 1)
+- "chr" prefix differences between matrix and genome now work for GC orientation (orientation
+  was silently skipped) and for --only-gc (KeyError)
+- Enrichment profiles (saddle plots): percentile cutoffs and categories use mappable regions
+  with finite values only (unmappable regions shifted the cutoffs towards 0, NaN values went
+  into the lowest category); every pixel of the full matrix has the same weight in both
+  per-chromosome and whole-genome mode; intra_chromosomal=False is honoured;
+  collapse_identical_breakpoints keeps the first cutoff; values above the highest cutoff
+  are left out instead of being counted in the lowest category. Faster (vectorised)
+- fanc compartments --compartment-strength always uses the 20% percentile map: with -s it
+  read the wrong cells, and BB/AB left out the region with the lowest eigenvector value
+- fanc compartments: -d with -r no longer crashes; -v with -r no longer breaks -m/-e/
+  --compartment-strength; -G now uses GC content also when -v is given; -i is used for the
+  enrichment profile also without -v; using an AB matrix as the first argument with -e, -m or
+  --compartment-strength is a usage error instead of a crash; -s accepts floats
+- ABCompartmentMatrix: the eigenvector cache takes the genome and excluded chromosomes into
+  account, and eigenvector() no longer overwrites the matrix's per_chromosome and
+  oe_per_chromosome settings (the oe_per_chromosome argument of eigenvector() is ignored);
+  eigenvector scores are stored as Float64 in new files; enrichment_profile(only_gc=True)
+  closes the genome it opens; domains(sub_region=...) works
+- Faster ABCompartmentMatrix.from_hic
+- Fixed aggregate matrices (fanc aggregate, AggregateMatrix) in log O/E mode, the default:
+  masked pixels (unmappable bins and pixels without contacts) added a value of 1 to the
+  aggregate sum without being counted, which biased aggregate plots of sparse matrices
+  upwards. Aggregates of variable-size regions (--tads, from_regions) ignored masks entirely;
+  masked pixels are now left out of the interpolation
+- Fixed TAD strength (fanc aggregate --tad-strength, tad_strength): the downstream flank used
+  contacts between the two flanks instead of between the TAD and its downstream flank. The
+  output file now has one line per TAD; previously values were shifted to the wrong TADs
+  after the first TAD whose flanks left a chromosome end. TADs whose flanks leave the
+  chromosome get NaN, also at chromosome starts (their window was truncated before)
+- fanc aggregate --loop-strength now writes one line per loop (NaN if invalid) and uses
+  --pixels if given; loop_strength and loop_strength_by_region_pair return a value for every
+  loop by default (keep_invalid=False restores the old behaviour). The downstream control of
+  inter-chromosomal loops is now placed on the second anchor's chromosome
+- Fixed fanc aggregate -w with BEDPE files (from_center_pairs with window) always crashing,
+  and fixed-window aggregates (fanc aggregate -w, from_center) crashing when the window was
+  not a multiple of the bin size. Windows are now centred on the bin containing each region's
+  viewpoint and extend by whole bins (int(window / 2 / bin size)) on either side
+- fanc aggregate -l without -e now log2-transforms the matrix (it was ignored);
+  extract_submatrices now defaults to log=False
+- O/E aggregates with norm=False now use expected values of the unnormalised matrix
+- fanc aggregate -s (orient by strand) now also works for region pairs
+- AggregateMatrix.from_center, from_regions and from_center_pairs raise a ValueError if no
+  region is valid, and no longer crash with keep_invalid=True
+- aggregate_boundaries, aggregate_tads, aggregate_loops and contact_directionality_bias are
+  deprecated; the first three now wrap the AggregateMatrix class methods (they crashed
+  before, except aggregate_tads)
+- Faster expected value lookup when extracting O/E submatrices
+- Changed how restriction site distances are calculated (fanc pairs -d / --re-dist-plot,
+  fanc auto --max-restriction-site-distance, ReDistanceFilter, FragmentRead.re_distance).
+  The distance is now measured from a read's 5' end to the restriction site the read points
+  towards (fragment end for + strand reads, fragment start for - strand reads), instead of
+  to the nearest restriction site in either direction. The sum for both reads now
+  approximates the size of the sequenced DNA molecule. Previously, reads pointing away from
+  a nearby restriction site were assigned a small distance and passed the filter. This
+  filters slightly more read pairs than before (e.g. ~2% more at the default 10kb cutoff
+  of fanc auto on a yeast test data set) and shifts the restriction site distance plot
+- Read positions loaded from SAM/BAM files are now the 5' ends of alignments: reads on the
+  - strand report their rightmost aligned base instead of their leftmost one. This matches
+  the 4D Nucleome pairs format and is also used to assign reads to restriction fragments.
+  Pairs files created with earlier versions keep their stored (leftmost) positions;
+  recreate them from SAM/BAM to obtain 5' positions
+- Fixed fancplot and fanc.plotting failing to import with Matplotlib 3.9 and later
+  (removed register_cmap and cm.get_cmap), and a Matplotlib 3.11 deprecation in genome
+  coordinate tick labels
+- Fixed filtering going silently wrong after repeated filter runs (e.g. fanc pairs/hic
+  --reset-filters): every run added new filter masks, and beyond 31 masks rows were no
+  longer filtered and statistics were wrong. Re-running a filter with the same settings
+  now reuses its mask, and running out of masks raises an error
+- Fixed filter statistics (fanc stats, filter statistics plots) reporting 0 valid
+  pairs/contacts after --reset-filters without new filters
+- Filtering a file opened read-only now raises an error instead of silently doing nothing
+- Fixed changes being discarded when a file is opened with tmpdir in 'r+' mode, and
+  slicing of filtered tables (negative indices, slices past the end)
+- The peak filter for minimum observed values (RaoPeakInfo.filter_observed) now records its
+  mask as 'observed' instead of 'fdr', so its statistics are no longer merged with the FDR
+  filter
+- Fixed fanc pairs (and fanc auto) occasionally losing read pairs without an error: the
+  last batch of pairs, or all pairs for small inputs, could be dropped when the input
+  finished being read at an unlucky moment
+- Fixed chimeric reads (e.g. from BWA mem) being paired with their own supplementary
+  alignment instead of the other mate in fanc pairs/fanc auto.
+  Such pairs had the second read on the wrong strand, which affected
+  the restriction site distance filter and inward/outward classification. Both SAM loaders
+  now use the same rules, with a same-locus distance of 500bp (the two-file
+  SamBamReadPairGenerator used 100bp)
+- fanc pairs no longer hangs when a worker process fails or when it is interrupted; the
+  error is reported instead
+- Reads on the same restriction fragment are now classified as inward/outward by their
+  position. Previously they were classified in mate order, so about half of them were
+  counted under the wrong ligation error (inward vs. outward filter statistics), and using
+  only one of the inward/outward filters missed some of them. Existing pairs files are
+  classified correctly without being recreated
+- Fixed fanc hic / Hic.merge losing all contacts when the inputs could not use the fast
+  merge (different edge table partitioning, or Cooler/Juicer inputs): every merged contact
+  was stored with weight 0. Merging objects with a different number of regions now raises
+  an error instead of producing contacts beyond the last region
+- Fixed per-chromosome expected values (fanc expected --chromosome, plot_expected):
+  stored values were returned without the two largest distances, and recalculated
+  values (--recalculate) were returned as an empty result
+- Fixed stored expected values becoming outdated after filtering (e.g. fanc hic
+  --filter-low-coverage without balancing): uncorrected expected values kept their
+  pre-filter values, and corrected expected values still counted regions as mappable that
+  the filter had just made unmappable. Calculating uncorrected expected values no longer
+  unmasks regions removed by matrix balancing
+- Expected-value marginals now count each diagonal contact once
+- Fixed fanc downsample returning fewer contacts than requested (the sampled contacts of
+  the last sampled matrix entry were dropped)
+- Fixed fanc subset storing contacts in the wrong orientation when regions are given in
+  reverse genomic order, and Hic.subset failing with a norm argument (norm=True now stores
+  normalised weights with unit biases)
+- Fixed RegionPairsTable.merge failing whenever the fast merge could not be used, and
+  dropping custom edge fields; downsampled RegionPairsTable objects keep their edge fields
+- Hic.marginals now takes the matrix key as first argument, and returns the row sums of
+  the selected (sub-)matrix; non-square keys previously gave wrong sums
+- Fixed Hic.matrix() for a non-contiguous list of regions (values of other regions were
+  used), for (index, slice) keys when a region is unmappable (IndexError), and for log
+  O/E matrices, where zero values became 1 instead of 0
+- Fixed RegionMatrix (Hic.matrix() results) losing its regions on copies, transposes and
+  arithmetic, region-based indexing of sub-matrices and of single rows/columns, and
+  pickling
+- Edges added without a weight (e.g. add_edge([source, sink])) now count as one contact
+  instead of zero; add_edge no longer stores an edge that fails the region index check,
+  and works before the regions are flushed
+- Fixed edges() missing contacts when selecting row and column region lists that span the
+  same chromosomes with different regions
+- Fixed vanilla coverage normalisation of the whole matrix (fanc hic -n vc -w, and
+  --only-inter): it applied square-root vanilla coverage (VC-SQRT) instead
+- Fixed binning (fanc hic -b, Hic.bin) silently dropping all contacts with non-integer
+  weights; these are now split evenly between bins
+- Matrix balancing (KR, ICE, VC) and the low coverage filter no longer depend on region
+  flags left by an earlier balancing: re-balancing a matrix previously excluded regions
+  that had been removed by the earlier method, even though they have contacts
+- Fixed ICE balancing of the whole matrix with restore_coverage (fanc hic -n ice -w -c)
+  not restoring the total coverage when some regions have no contacts
+- Fixed Hic.load_from_hic into an empty Hic object normalising the copied contacts twice,
+  and binning failing for in-memory matrices, files opened for writing, and Cooler/Juicer
+  or other non-FAN-C matrices (these are now binned in a single process)
+- Fixed kr_balancing(inter_chromosomal=False) raising an error, per-chromosome ICE failing
+  for chromosomes with only zero-weight contacts, binning into regions that do not start
+  at the beginning of a chromosome, LowCoverageFilter ignoring a threshold of 0 when both
+  thresholds are given, and custom HicEdgeFilter classes created without a Hic object
+- Fixed LegacyHic (old FAN-C files) failing without stored biases, returning cached
+  expected values for the wrong normalisation, and binning into the old file format
+- Restriction fragments from in silico digestion (fanc fragments, fanc pairs/auto with a
+  FASTA genome, Genome.get_regions) now end before the cut site. Previously every fragment
+  included the first base after the cut, which belongs to the next fragment, so reads
+  starting at the cut site (common in Hi-C) were assigned to the wrong fragment. Fragment
+  boundaries of newly digested genomes shift by 1bp compared to earlier versions
+- Fixed chromosome lengths of chromosomes longer than 2^31 bp (e.g. some amphibian or
+  plant genomes) overflowing, which broke binning (fanc hic -b) for such genomes. Existing
+  files are read correctly
+- Fixed Genome.from_folder and comma-separated genome inputs failing when a FASTA file
+  contains several sequences
+- Regions read from FAN-C files now keep their strand; an unknown strand is None for all
+  region types
+- Regions of a chromosome that are not consecutive now raise an error instead of producing
+  wrong chromosome information
+- Regions added one by one with add_region are available without calling flush; slicing
+  Genome objects, region queries for chromosome names with quotes, region_data length
+  checks, and errors for unknown restriction enzymes, invalid bin sizes and digestion of
+  genomes without sequences are fixed. Genome.get_regions(file_name=...) overwrites an
+  existing file instead of appending to it
+- Fixed iterative mapping (fanc map, fanc auto) silently losing reads that only map after
+  trimming. Trimmed reads waiting to be resubmitted were deleted unless all mapping
+  workers happened to be idle at the right moment, so depending on timing anything from a
+  few reads to all reads needing trimming were missing from the output. Reads of different
+  lengths (e.g. adapter-trimmed FASTQ files, or reads split at ligation junctions with
+  fanc map -r) were affected further: once a read could not be trimmed any more, all
+  following reads of its batch were dropped. Iterative mapping also no longer stops collecting alignments too early,
+  and no longer hangs when the input is empty or at the end of some runs
+- Fixed iterative mapping with BWA outputting every read several times if its FASTQ name
+  ends in /1 or /2 (BWA removes the suffix, so mapped reads were not recognised and were
+  resubmitted in every round)
+- Fixed bowtie2 and BWA mapping hanging when the mapper writes a lot of warnings
+- A failed conversion of the mapping output to BAM now raises an error, and the
+  alignments are kept in a SAM file next to the requested output. Previously the error was
+  only logged and the alignments were deleted
+- Iterative mapping now decides by the primary alignment whether a read is valid or
+  resubmitted, and keeps or discards all of its alignments (including supplementary
+  alignments) together
+- Fixed ligation part tags (ZL) for reads split into more than 10 parts at ligation
+  junctions, and the bowtie2 path from the config file being ignored for non-iterative
+  mapping (fanc map --no-iterative) and for mappers created after changing the config
+- Mapper API: fixed low-quality reads not being resubmitted with
+  resubmit_unmappable=False, unmapped reads reported by the mapper not being resubmitted
+  with min_quality=0 (the BwaMapper default), and Mapper.map leaving a temporary folder
+  behind. BwaMapper(memory_map=True) uses the configured BWA binary and loads the index once
+  per process. An incomplete last FASTQ record is reported with a warning, and empty reads
+  are handled
+- Fixed fanc boundaries (Boundaries.from_insulation_score) failing for every input with
+  recent SciPy versions ("array must not contain infs or NaNs")
+- Fixed imputed insulation scores (fanc insulation --impute): with several window sizes
+  only the first was imputed completely, and windows of 6 bins or more missed imputed
+  values for pixels further than a few bins from an unmappable region
+- Directionality index: windows near chromosome ends are now shortened symmetrically and
+  corrected on both sides (previously values near the ends of the genome were strongly
+  biased), mappability windows no longer extend into neighbouring chromosomes, the
+  downstream window is bins i+1..i+w (was i..i+w-1), and unmappable bins are NaN instead
+  of 0. Values change near chromosome ends and next to unmappable regions
+- Boundaries are now called per chromosome, so chromosome junctions are no longer
+  reported as boundaries. Sub-bin boundaries (fanc boundaries -x) were shifted half a bin
+  upstream. Boundary scores no longer use a maximum from the end of the genome when there
+  is none upstream (such boundaries now have no score), and --min-score drops boundaries
+  without a score
+- The delta vector used for boundary calling ignores windows that are more than half
+  missing, and requires full windows at both ends of the vector
+- fanc insulation -s / subtract_mean=True now requires -L / log=False: log-transforming
+  after subtracting the mean made all scores below the mean NaN
+- Insulation and directionality window sizes smaller than two bins, and negative insulation
+  window offsets, now raise an error (previously ZeroDivisionError or all-NaN scores)
+- Insulation scores with geometric_mean=True keep zero scores (they were set to NaN); zeros
+  are only left out of the geometric mean
+- Fixed DirectionalityIndex.from_hic (AttributeError), creating empty InsulationScores and
+  DirectionalityIndexes objects, and fanc directionality -r writing insulation_ score
+  fields. Score tables' scores() return lists, as documented
+- BED, BEDPE and GFF exports of FAN-C regions (fanc fragments, insulation/directionality
+  BED and GFF output, fanc boundaries, fanc compartments, fanc compare, loop BEDPE files,
+  to_bed/to_gff of FAN-C objects) now use the correct coordinates: FAN-C regions are
+  1-based, and BED starts were written without converting to 0-based (GFF starts were
+  1 too large). Every interval was missing its first base. Negative BEDPE starts are
+  clipped to 0
+- Requires genomic_regions >= 0.1.0, which reads BED, BEDPE, GFF and Tabix files with
+  1-based starts like the rest of FAN-C (before, BED/BEDPE starts were 0-based, so regions
+  from BED files, e.g. restriction fragments given to fanc pairs/fanc auto with -g, started
+  1 bp early). fanc aggregate --tad-strength and --loop-strength write 0-based BED/BEDPE
+  starts. The example file examples/hg19_chr18_19_re_fragments.bed was regenerated in the
+  correct BED convention
+
 0.9.28
 
 - Fix Biopython import (#182), thanks @rlowe-altoslabs!

@@ -1,5 +1,6 @@
 from __future__ import division
 
+import math
 import tables
 import logging
 import operator
@@ -9,7 +10,7 @@ from future.utils import string_types
 
 from ..tools.general import RareUpdateProgressBar
 from ..regions import RegionsTable
-from ..matrix import RegionMatrixTable, RegionMatrix
+from ..matrix import RegionMatrixTable, RegionMatrix, RegionPairsContainer, _is_index
 from .domains import RegionScoreParameterTable
 
 import numpy as np
@@ -18,36 +19,90 @@ from sklearn.decomposition import PCA
 logger = logging.getLogger(__name__)
 
 
+def _check_regions_identical(matrices):
+    """
+    Raise a :class:`ValueError` if the matrices do not have identical regions.
+    """
+    if not RegionPairsContainer.regions_identical(list(matrices)):
+        raise ValueError("Matrices do not have identical regions (chromosomes, "
+                         "bin sizes or region coordinates differ). They must be "
+                         "binned identically to be compared!")
+
+
+def _invalid_region_indices(matrices):
+    """
+    Indices of regions that are unmappable (``valid`` is False) in any matrix.
+    """
+    invalid = set()
+    for matrix in matrices:
+        for region in matrix.regions(lazy=True):
+            if not getattr(region, 'valid', True):
+                invalid.add(region.ix)
+    return invalid
+
+
+def _fold_change(value1, value2):
+    """
+    Fold change value1 / value2 with float semantics: x/0 is +/-inf, 0/0 is NaN.
+    """
+    value1, value2 = float(value1), float(value2)
+    if value2 == 0:
+        if value1 == 0 or value1 != value1:
+            return np.nan
+        return np.inf if value1 > 0 else -np.inf
+    return value1 / value2
+
+
+def _log2(value):
+    """
+    log2 with float semantics: log2(0) is -inf, log2 of a negative number is NaN.
+    """
+    value = float(value)
+    if value > 0:
+        return math.log2(value)
+    if value == 0:
+        return -np.inf
+    return np.nan
+
+
 def _edge_collection(*hics, region=None, scale=True,
                      filters=None, **kwargs):
     """
     Get all weights from the same edge across different Hi-C matrices.
 
+    Pixels with no contacts in a matrix get the weight 0 for that matrix.
+    Pixels involving a region that is unmappable in any matrix are not
+    collected. Filters are applied to the weights before scaling, so they
+    see the weights of each matrix as they are stored (after normalisation,
+    O/E conversion, ... as requested by ``kwargs``).
+
     :param hics: Hic/matrix objects or list of Hic/Matrix objects
     :param region: Optional region subset (e.g. a single chromosome)
     :param scale: True if Hic matrices should be scaled to the
-                  number of valid pairs
+                  number of valid pairs of the first matrix
+    :param filters: list of :class:`~EdgeCollectionFilter`
     :return: dict of lists
     """
     inter_chromosomal = kwargs.pop("inter_chromosomal", False)
 
-    if len(hics) == 1:
+    if len(hics) == 1 and isinstance(hics[0], (list, tuple)):
         hics = hics[0]
+    hics = list(hics)
 
     if filters is None:
         filters = []
 
+    _check_regions_identical(hics)
+    invalid = _invalid_region_indices(hics)
+
     scaling_factors = [1.0] * len(hics)
     if scale:
-        reference_hic = None
-        for i, hic in enumerate(hics):
-            if i == 0:
-                reference_hic = hic
-            else:
-                s = hic.scaling_factor(reference_hic)
-                scaling_factors[i] = s
-
-    total_edges = sum(len(hic.edges) for hic in hics)
+        if kwargs.get('oe', False):
+            logger.warning('Not computing scaling factors due to O/E conversion.')
+        else:
+            reference_hic = hics[0]
+            for i, hic in enumerate(hics[1:], start=1):
+                scaling_factors[i] = reference_hic.scaling_factor(hic, norm=kwargs.get('norm', True))
 
     if isinstance(region, GenomicRegion) or isinstance(region, string_types) or region is None:
         regions = [region]
@@ -68,26 +123,27 @@ def _edge_collection(*hics, region=None, scale=True,
             region_pairs.append((region1, region2))
 
     edges = defaultdict(list)
-    j = 0
-    with RareUpdateProgressBar(max_value=total_edges, prefix='Edge collection') as pb:
+    with RareUpdateProgressBar(max_value=len(hics) * len(region_pairs),
+                               prefix='Edge collection') as pb:
         for i, hic in enumerate(hics):
             logger.debug("Adding Hic {} ({}) to edge collection".format(i, region))
 
-            for region_pair in region_pairs:
+            for k, region_pair in enumerate(region_pairs):
                 for edge in hic.edges(region_pair, lazy=True,
                                       inter_chromosomal=inter_chromosomal, **kwargs):
-                    weight = edge.weight * scaling_factors[i]
                     source, sink = edge.source, edge.sink
+                    if source in invalid or sink in invalid:
+                        continue
 
                     weight_list = edges[(source, sink)]
                     while len(weight_list) < i:
                         weight_list.append(0)
 
+                    # overlapping regions can return the same edge more than once
                     if len(weight_list) <= i:
-                        weight_list.append(weight)
+                        weight_list.append(edge.weight)
 
-                    pb.update(j)
-                    j += 1
+                pb.update(i * len(region_pairs) + k + 1)
 
     total = len(hics)
     for _, weights in edges.items():
@@ -95,18 +151,32 @@ def _edge_collection(*hics, region=None, scale=True,
             weights.append(0)
 
     before_filtering = len(edges)
-    for key in list(edges.keys()):
-        for f in filters:
-            if not f.valid(key[0], key[1], edges[key]):
-                del edges[key]
+    if len(filters) > 0:
+        for key in list(edges.keys()):
+            weights = edges[key]
+            for f in filters:
+                if not f.valid(key[0], key[1], weights):
+                    del edges[key]
+                    break
     after_filtering = len(edges)
 
     logger.info("Valid edges: {}/{}".format(after_filtering, before_filtering))
+
+    if any(s != 1.0 for s in scaling_factors):
+        for weights in edges.values():
+            for i, s in enumerate(scaling_factors):
+                weights[i] = weights[i] * s
 
     return edges
 
 
 class EdgeCollectionFilter(object):
+    """
+    Filter for edges in an edge collection.
+
+    :func:`~EdgeCollectionFilter.valid` receives the weights of each
+    matrix before scaling to sequencing depth.
+    """
     def __init__(self):
         pass
 
@@ -116,8 +186,14 @@ class EdgeCollectionFilter(object):
 
 
 class ObservedExpectedFilter(EdgeCollectionFilter):
+    """
+    Keep edges where at least ``min_valid_edges`` matrices have an
+    observed/expected ratio larger than ``fold_change_cutoff``.
+
+    O/E is computed with the expected values of each matrix.
+    """
     def __init__(self, hics, fold_change_cutoff=1.0, min_valid_edges=1,
-                 oe_per_chromosome=True):
+                 oe_per_chromosome=True, norm=True):
         EdgeCollectionFilter.__init__(self)
 
         self._cutoff = fold_change_cutoff
@@ -128,7 +204,7 @@ class ObservedExpectedFilter(EdgeCollectionFilter):
         self._inter_expected = {}
         self._intra_expected_chromosome = {}
         for i, hic in enumerate(hics):
-            intra_expected, intra_expected_chromosome, inter_expected = hic.expected_values()
+            intra_expected, intra_expected_chromosome, inter_expected = hic.expected_values(norm=norm)
             self._intra_expected[i] = intra_expected
             self._inter_expected[i] = inter_expected
             self._intra_expected_chromosome[i] = intra_expected_chromosome
@@ -152,13 +228,11 @@ class ObservedExpectedFilter(EdgeCollectionFilter):
             else:
                 e = self._inter_expected[i]
 
-            fc = weight / e
+            fc = _fold_change(weight, e)
             if np.isfinite(fc) and fc > self._cutoff:
                 count_valid += 1
 
-        if count_valid > self._min_valid:
-            return True
-        return False
+        return count_valid >= self._min_valid
 
 
 class NonzeroFilter(EdgeCollectionFilter):
@@ -172,6 +246,13 @@ class NonzeroFilter(EdgeCollectionFilter):
 
 
 class AbsoluteWeightFilter(EdgeCollectionFilter):
+    """
+    Keep edges where at least ``min_above_cutoff`` weights are at least
+    ``cutoff``.
+
+    :param cutoff: A single cutoff for all matrices, or a list with
+                   one cutoff per matrix
+    """
     def __init__(self, cutoff, min_above_cutoff=1):
         EdgeCollectionFilter.__init__(self)
 
@@ -179,9 +260,14 @@ class AbsoluteWeightFilter(EdgeCollectionFilter):
         self._min_valid = min_above_cutoff
 
     def valid(self, source, sink, weights):
+        if isinstance(self.cutoff, (list, tuple, np.ndarray)):
+            cutoffs = self.cutoff
+        else:
+            cutoffs = [self.cutoff] * len(weights)
+
         counter = 0
-        for weight in weights:
-            if weight >= self.cutoff:
+        for weight, cutoff in zip(weights, cutoffs):
+            if weight >= cutoff:
                 counter += 1
 
         if counter < self._min_valid:
@@ -190,6 +276,13 @@ class AbsoluteWeightFilter(EdgeCollectionFilter):
 
 
 class MinMaxDistanceFilter(EdgeCollectionFilter):
+    """
+    Keep intra-chromosomal edges whose regions are between ``min_distance``
+    and ``max_distance`` apart (in base pairs, converted to bins).
+
+    Inter-chromosomal edges have an infinite distance: they pass a
+    minimum distance, but not a maximum distance.
+    """
     def __init__(self, hics, min_distance=None, max_distance=None):
         self.bin_size = None
         for hic in hics:
@@ -202,8 +295,12 @@ class MinMaxDistanceFilter(EdgeCollectionFilter):
         EdgeCollectionFilter.__init__(self)
         self.min_distance = np.round(min_distance/self.bin_size) if min_distance is not None else None
         self.max_distance = np.round(max_distance/self.bin_size) if max_distance is not None else None
+        self._chromosomes = [region.chromosome for region in hics[0].regions(lazy=True)]
 
     def valid(self, source, sink, weights):
+        if self._chromosomes[source] != self._chromosomes[sink]:
+            return self.max_distance is None
+
         d = abs(sink - source)
         if self.min_distance is not None and d < self.min_distance:
             return False
@@ -213,11 +310,26 @@ class MinMaxDistanceFilter(EdgeCollectionFilter):
 
 
 class ComparisonMatrix(RegionMatrixTable):
+    """
+    Base class for matrices comparing two matrices pixel by pixel.
+
+    Pixels that have no comparison value are NaN and masked in
+    :func:`~ComparisonMatrix.matrix`. Pixels that are not stored in the
+    object get the default value of the comparison, which
+    :func:`~ComparisonMatrix.from_matrices` sets to the comparison of
+    two pixels without contacts (e.g. 0 for a difference, NaN for a
+    fold change, NaN when zeros are ignored).
+    """
 
     _classid = 'COMPARISONMATRIX'
 
     def __init__(self, *args, **kwargs):
         RegionMatrixTable.__init__(self, *args, **kwargs)
+        try:
+            self._default_value = float(self.meta['default_value'])
+        except (KeyError, AttributeError, TypeError):
+            # files written without a default value: missing pixels are 0
+            pass
 
     def compare(self, weight1, weight2):
         """
@@ -230,16 +342,59 @@ class ComparisonMatrix(RegionMatrixTable):
         raise NotImplementedError("Subclasses of ComparisonMatrix must implement "
                                   "'compare'")
 
+    def matrix(self, key=None, log=False, default_value=None, mask=True, log_base=2,
+               *args, **kwargs):
+        """
+        Assemble a :class:`~fanc.matrix.RegionMatrix` from comparison values.
+
+        Works like :func:`~fanc.matrix.RegionMatrixContainer.matrix`, but
+        pixels without a comparison value (NaN) are masked unless ``mask``
+        is ``False``.
+        """
+        m = RegionMatrixTable.matrix(self, key, log=log, default_value=default_value,
+                                     mask=mask, log_base=log_base, *args, **kwargs)
+        if mask and isinstance(m, np.ma.MaskedArray):
+            nan = np.isnan(np.ma.getdata(m))
+            if nan.any():
+                m.mask = np.ma.getmaskarray(m) | nan
+        return m
+
+    def _comparison_value(self, w1, w2, ignore_zeros, ignore_infinite, log_matrix, log_cmp):
+        """
+        Compare two weights; NaN if the pixel is to be ignored.
+        """
+        if ignore_zeros and (w1 == 0 or w2 == 0):
+            return np.nan
+        if log_matrix:
+            w1, w2 = _log2(w1), _log2(w2)
+        weight = self.compare(w1, w2)
+        if log_cmp:
+            weight = _log2(weight)
+        if ignore_infinite and not math.isfinite(weight):
+            return np.nan
+        return weight
+
     @classmethod
     def from_matrices(cls, matrix1, matrix2, file_name=None, tmpdir=None, mode='w',
                       log_cmp=False, ignore_infinite=True, ignore_zeros=False,
-                      scale=True, **kwargs):
+                      scale=True, log_matrix=False, **kwargs):
         """
         Create a comparison matrix from two compatible matrix objects.
 
         The resulting object can be treated like any other matrix in
         FAN-C, offering the same convenience functions for regions and
         edges.
+
+        Both matrices must have identical regions. Pixels involving a region
+        that is unmappable in either matrix are not compared, and the region
+        is marked unmappable in the comparison matrix.
+
+        Pixels without a comparison value (ignored zeros, ignored infinite
+        values) are NaN and masked in :func:`~ComparisonMatrix.matrix`.
+        Pixels without contacts in both matrices are not stored. They read
+        as the comparison of two zero pixels: 0 for a difference, NaN
+        (masked) for a fold change, and NaN (masked) whenever
+        ``ignore_zeros`` is set.
 
         :param matrix1: First matrix object, such as a Hi-C matrix
         :param matrix2: Second matrix object, such as a Hi-C matrix
@@ -252,31 +407,72 @@ class ComparisonMatrix(RegionMatrixTable):
         :param log_cmp: If ``True``, log2-transform the comparison matrix
                         value after the comparison has been performed. Useful,
                         for example, for fold-change matrices
-        :param ignore_infinite: If ``True``, will remove infinite values from
-                                the final comparison matrix
+        :param ignore_infinite: If ``True``, pixels where the comparison is
+                                not finite (inf, NaN) have no value in the
+                                comparison matrix
         :param ignore_zeros: If ``True``, will only compare edge weights when
                              both are non-zero.
-        :param scale: Scale matrices to the same sequencing depth (sum of all
-                      edge weights) before the comparison. You can set this
-                      to ``False`` if you know the type of normalisation you
-                      performed already takes care of this.
+        :param scale: Scale ``matrix2`` to the sequencing depth (sum of all
+                      edge weights) of ``matrix1`` before the comparison.
+                      You can set this to ``False`` if you know the type of
+                      normalisation you performed already takes care of this.
+                      Not done for O/E comparisons (``oe=True``).
+        :param log_matrix: If ``True``, log2-transform both matrices before
+                           the comparison.
         :param kwargs: Keyword arguments passed to
                        :func:`~fanc.matrix.RegionPairsContainer.edges`
         :return: :class:`~fanc.architecture.comparisons.ComparisonMatrix`
         """
+        # 'log' is the keyword fanc compare used for log_matrix
+        log_matrix = kwargs.pop('log', False) or log_matrix
         kwargs['lazy'] = True
+        oe = kwargs.get('oe', False)
+
+        _check_regions_identical([matrix1, matrix2])
+        invalid = _invalid_region_indices([matrix1, matrix2])
 
         comparison_matrix = cls(file_name=file_name, mode=mode, tmpdir=tmpdir)
         comparison_matrix.add_regions(matrix1.regions, preserve_attributes=False)
 
         sf = 1.0
         if scale:
-            if kwargs.get('oe', False):
+            if oe:
                 logger.warning('Not computing scaling factor due to O/E conversion.')
             else:
-                sf = matrix2.scaling_factor(matrix1)
+                sf = matrix1.scaling_factor(matrix2, norm=kwargs.get('norm', True))
 
-        compare = comparison_matrix.compare
+        # comparisons of infinite values (e.g. -inf - -inf after log_matrix) give NaN
+        with np.errstate(divide='ignore', invalid='ignore'):
+            return cls._compare_matrices(comparison_matrix, matrix1, matrix2, sf, invalid,
+                                         ignore_zeros, ignore_infinite, log_matrix, log_cmp,
+                                         **kwargs)
+
+    @staticmethod
+    def _compare_matrices(comparison_matrix, matrix1, matrix2, sf, invalid, ignore_zeros,
+                          ignore_infinite, log_matrix, log_cmp, **kwargs):
+        oe = kwargs.get('oe', False)
+        # value of pixels without contacts in both matrices (O/E of no contacts is 0)
+        default1 = 0.0 if oe else matrix1._default_value
+        default2 = 0.0 if oe else matrix2._default_value * sf
+        default_value = comparison_matrix._comparison_value(default1, default2,
+                                                            ignore_zeros, ignore_infinite,
+                                                            log_matrix, log_cmp)
+        if not np.isfinite(default_value):
+            default_value = np.nan
+        comparison_matrix._default_value = float(default_value)
+        comparison_matrix.meta['default_value'] = float(default_value)
+        store_nan = not np.isnan(default_value)
+
+        def add(key, w1, w2):
+            if key[0] in invalid or key[1] in invalid:
+                return
+            weight = comparison_matrix._comparison_value(w1, w2, ignore_zeros, ignore_infinite,
+                                                         log_matrix, log_cmp)
+            # a NaN pixel reads as NaN anyway if that is the default
+            if weight != weight and not store_nan:
+                return
+            comparison_matrix.add_edge_simple(key[0], key[1], weight=weight)
+
         chromosomes = matrix1.chromosomes()
         n_chromosome_pairs = int(np.round(len(chromosomes)**2/2 + len(chromosomes)/2))
         current_chromosome_pair = 0
@@ -295,39 +491,19 @@ class ComparisonMatrix(RegionMatrixTable):
                         edges2[(edge.source, edge.sink)] = edge.weight * sf
 
                     for key, w1 in edges1.items():
-                        try:
-                            w2 = edges2[key]
-                        except KeyError:
-                            w2 = matrix2._default_value
-
-                        if ignore_zeros and (w1 == 0 or w2 == 0):
-                            continue
-                        weight = compare(w1, w2)
-                        if log_cmp:
-                            weight = np.log2(weight)
-                        if ignore_infinite and not np.isfinite(weight):
-                            continue
-
-                        comparison_matrix.add_edge_simple(key[0], key[1], weight=weight)
+                        add(key, w1, edges2.get(key, default2))
 
                     for key, w2 in edges2.items():
                         if key not in edges1:
-                            w1 = matrix1._default_value
-
-                            if ignore_zeros and (w1 == 0 or w2 == 0):
-                                continue
-                            weight = compare(w1, w2)
-                            if log_cmp:
-                                weight = np.log2(weight)
-                            if ignore_infinite and not np.isfinite(weight):
-                                continue
-
-                            comparison_matrix.add_edge_simple(key[0], key[1], weight=weight)
+                            add(key, default1, w2)
 
                     current_chromosome_pair += 1
                     pb.update(current_chromosome_pair)
 
         comparison_matrix.flush()
+        # flushing derives mappability from the stored edges; use that of the inputs
+        comparison_matrix.region_data('valid', [i not in invalid
+                                                for i in range(len(comparison_matrix.regions))])
         return comparison_matrix
 
 
@@ -339,10 +515,7 @@ class FoldChangeMatrix(ComparisonMatrix):
         ComparisonMatrix.__init__(self, *args, **kwargs)
 
     def compare(self, weight1, weight2):
-        try:
-            return weight1 / weight2
-        except ZeroDivisionError:
-            return np.nan
+        return _fold_change(weight1, weight2)
 
 
 class DifferenceMatrix(ComparisonMatrix):
@@ -356,6 +529,35 @@ class DifferenceMatrix(ComparisonMatrix):
         return weight1 - weight2
 
 
+def _region_key(region):
+    return region.chromosome, region.start, region.end
+
+
+def _match_regions(regions1, regions2):
+    """
+    Pair up two lists of regions by coordinates.
+
+    :return: list of (region1, region2) in the order of regions1
+    :raises ValueError: if the region sets differ
+    """
+    lookup = {_region_key(r): r for r in regions2}
+    pairs = []
+    missing = []
+    for region in regions1:
+        try:
+            pairs.append((region, lookup[_region_key(region)]))
+        except KeyError:
+            missing.append(region)
+
+    if len(missing) > 0 or len(lookup) != len(regions1):
+        raise ValueError("The two objects do not have the same regions ({} regions in the first, "
+                         "{} in the second, {} regions of the first missing in the second, e.g. "
+                         "{}).".format(len(regions1), len(lookup), len(missing),
+                                       ", ".join("{}:{}-{}".format(*_region_key(r))
+                                                 for r in missing[:3]) or '-'))
+    return pairs
+
+
 class ComparisonScores(RegionScoreParameterTable):
 
     _classid = 'COMPARISONSCORES'
@@ -363,9 +565,18 @@ class ComparisonScores(RegionScoreParameterTable):
     def __init__(self, *args, **kwargs):
         RegionScoreParameterTable.__init__(self, *args, **kwargs)
 
+    @property
+    def window_sizes(self):
+        """
+        Parameters (e.g. window sizes) of the compared scores.
+
+        :return: list
+        """
+        return self._parameters
+
     def compare(self, score1, score2):
         """
-        Compare two edge weights.
+        Compare two scores.
 
         :param score1: float
         :param score2: float
@@ -380,19 +591,25 @@ class ComparisonScores(RegionScoreParameterTable):
         """
         Compare parameter-based scores in a :class:`~fanc.architecture.domains.RegionScoreParameterTable`.
 
+        Both objects must have the same regions.
+
         :param scores1: First :class:`~fanc.architecture.domains.RegionScoreParameterTable`
         :param scores2: Second :class:`~fanc.architecture.domains.RegionScoreParameterTable`
         :param attributes: If ``None``, will do all possible comparisons. Provide a list of
-                           region attributes (e.g. ["insulation_1000000", "insulation_2000000"])
-                           for specific comparisons.
+                           parameter values (e.g. window sizes [1000000, 2000000] for insulation
+                           scores) for specific comparisons.
         :param file_name: Optional path to an output file
         :param tmpdir: Optional. If ``True``, will work in temporary
                        directory until file is closed
         :param log: log2-transform values after comparison
         :param field_prefix: Prefix of the output field
         :param kwargs: Keyword arguments passed on to :func:`~genomic_regions.RegionBased.regions`
+                       of both objects, e.g. a region subset
         :return: :class:`~fanc.architecture.comparisons.ComparisonScores`
         """
+        kwargs.pop('lazy', None)
+        kwargs.pop('mode', None)
+
         # all matching parameters
         if attributes is None:
             attributes = []
@@ -401,19 +618,14 @@ class ComparisonScores(RegionScoreParameterTable):
                 if a in attributes1:
                     attributes.append(p)
 
+        region_pairs = _match_regions(list(scores1.regions(**kwargs)),
+                                      list(scores2.regions(**kwargs)))
+
         comparison_scores = cls(parameter_values=attributes, parameter_prefix=field_prefix,
                                 file_name=file_name, mode='w', tmpdir=tmpdir)
-        comparison_scores.add_regions(scores1.regions, preserve_attributes=False)
-
-        region_pairs = list()
-        region_ixs = dict()
-        for region in scores1.regions:
-            region_ixs[(region.chromosome, region.start, region.end)] = len(region_pairs)
-            region_pairs.append([region, None])
-
-        for region in scores2.regions(**kwargs):
-            ix = region_ixs[(region.chromosome, region.start, region.end)]
-            region_pairs[ix][1] = region
+        comparison_scores.add_regions([GenomicRegion(chromosome=r.chromosome, start=r.start,
+                                                     end=r.end, strand=r.strand)
+                                       for r, _ in region_pairs], preserve_attributes=False)
 
         for attribute in attributes:
             field = scores1._score_field_converter([attribute])[0]
@@ -423,7 +635,7 @@ class ComparisonScores(RegionScoreParameterTable):
                 v2 = getattr(r2, field)
                 v_cmp = comparison_scores.compare(v1, v2)
                 if log:
-                    v_cmp = np.log2(v_cmp)
+                    v_cmp = _log2(v_cmp)
                 cmp_scores.append(v_cmp)
             comparison_scores.scores(attribute, cmp_scores)
 
@@ -438,7 +650,7 @@ class FoldChangeScores(ComparisonScores):
         ComparisonScores.__init__(self, *args, **kwargs)
 
     def compare(self, score1, score2):
-        return score1 / score2
+        return _fold_change(score1, score2)
 
 
 class DifferenceScores(ComparisonScores):
@@ -461,7 +673,7 @@ class ComparisonRegions(RegionsTable):
 
     def compare(self, score1, score2):
         """
-        Compare two edge weights.
+        Compare two region scores.
 
         :param score1: float
         :param score2: float
@@ -477,7 +689,10 @@ class ComparisonRegions(RegionsTable):
         """
         Compare genomic tracks with region-associated scores.
 
-        All scores are assumed to be floats.
+        All scores are assumed to be floats. Regions are matched by their
+        coordinates; both objects must have the same regions, but they can
+        be in a different order. The output has the regions (and order) of
+        ``region_based1``.
 
         :param region_based1: First :class:`~genomic_regions.RegionBased` object
         :param region_based2: Second :class:`~genomic_regions.RegionBased` object
@@ -489,32 +704,36 @@ class ComparisonRegions(RegionsTable):
         :param score_field: Name of the attribute comparison scores will be saved to.
                             Will use ``attribute`` if not provided.
         :param kwargs: Keyword arguments passed on to :func:`~genomic_regions.RegionBased.regions`
+                       of both objects, e.g. a region subset
         :return: :class:`~fanc.architecture.comparisons.ComparisonRegions`
         """
+        kwargs.pop('lazy', None)
+        kwargs.pop('mode', None)
+
         if score_field is None:
             score_field = attribute
 
         logger.debug("Using scores from '{}' field, writing to '{}' field".format(attribute, score_field))
 
+        region_pairs = _match_regions(list(region_based1.regions(**kwargs)),
+                                      list(region_based2.regions(**kwargs)))
+
+        scores = [(getattr(region1, attribute), getattr(region2, attribute))
+                  for region1, region2 in region_pairs]
+
         comparison_regions = cls(file_name=file_name, mode='w', tmpdir=tmpdir,
-                                 additional_fields={attribute: tables.Float32Col()})
-        comparison_regions.add_regions(region_based1.regions, preserve_attributes=False)
+                                 additional_fields={score_field: tables.Float64Col()})
+        comparison_regions.add_regions([GenomicRegion(chromosome=r.chromosome, start=r.start,
+                                                      end=r.end, strand=r.strand)
+                                        for r, _ in region_pairs], preserve_attributes=False)
 
-        regions = dict()
-        for region in region_based1.regions(**kwargs):
-            regions[(region.chromosome, region.start, region.end)] = region
-
-        scores = []
-        for region2 in region_based2.regions:
-            region1 = regions[(region2.chromosome, region2.start, region2.end)]
-            v1 = getattr(region1, attribute)
-            v2 = getattr(region2, attribute)
-
+        values = []
+        for v1, v2 in scores:
             v = comparison_regions.compare(v1, v2)
             if log:
-                v = np.log2(v)
-            scores.append(v)
-        comparison_regions.region_data(score_field, scores)
+                v = _log2(v)
+            values.append(v)
+        comparison_regions.region_data(score_field, values)
         return comparison_regions
 
 
@@ -526,7 +745,7 @@ class FoldChangeRegions(ComparisonRegions):
         ComparisonRegions.__init__(self, *args, **kwargs)
 
     def compare(self, score1, score2):
-        return score1 / score2
+        return _fold_change(score1, score2)
 
 
 class DifferenceRegions(ComparisonRegions):
@@ -546,49 +765,73 @@ class SplitMatrix(object):
         self.matrix_bottom = matrix_bottom
         self.scaling_factor = scaling_factor
 
-    def matrix(self, *args, **kwargs):
+    def matrix(self, key=None, log=False, default_value=None, mask=True, log_base=2,
+               *args, **kwargs):
         """
         Return a :class:`~HicMatrix` where values above the diagonal
         are from this object and values below the diagonal are from
         another :class:`~Hic` object.
 
         "Above the diagonal" refers to the diagonal of the complete
-        Hic object, not the diagonal of the returned matrix.
+        Hic object, not the diagonal of the returned matrix. The diagonal
+        itself is taken from the top matrix. Masks (unmappable regions)
+        are taken from the matrix each pixel comes from.
+
+        The bottom matrix is multiplied by the scaling factor (in log
+        space, its log is added). O/E matrices are not scaled.
 
         :param key: A matrix selector. Use tuple to select row and
                     columns
-        :param scaling_factor: Factor to scale the hic values. If None,
-                               will be computed using
-                               :func:`~Hic.scaling_factor`.
         :param kwargs: Keyword arguments passed to both matrices
                        :func:`~fanc.matrix.RegionMatrixContainer.matrix`
                        functions.
         :return: :class:`~RegionMatrix`
         """
-        m_top = self.matrix_top.matrix(*args, **kwargs)
+        matrix_kwargs = dict(log=log, default_value=default_value, mask=mask,
+                             log_base=log_base)
+        matrix_kwargs.update(kwargs)
 
-        # find diagonal
-        row_region = m_top.row_regions[0]
-        matching_index = None
-        for i, col_region in enumerate(m_top.col_regions):
-            if col_region == row_region:
-                matching_index = i
+        # integer keys: build the 2D matrix from regions, then reduce like matrix()
+        row_int = col_int = False
+        if _is_index(key):
+            key = (key, None)
+        if isinstance(key, tuple) and len(key) == 2:
+            row_int, col_int = _is_index(key[0]), _is_index(key[1])
+            if row_int or col_int:
+                row_regions, col_regions = self.matrix_top._key_to_regions(key)
+                row_regions = [row_regions] if isinstance(row_regions, GenomicRegion) \
+                    else list(row_regions)
+                col_regions = [col_regions] if isinstance(col_regions, GenomicRegion) \
+                    else list(col_regions)
+                key = (row_regions, col_regions)
 
-        if matching_index is None:
-            col_region = m_top.col_regions[0]
-            for i, row_region in enumerate(m_top.row_regions):
-                if col_region == row_region:
-                    matching_index = -1 * i
+        m_top = self.matrix_top.matrix(key, *args, **matrix_kwargs)
+        m_bottom = self.matrix_bottom.matrix(key, *args, **matrix_kwargs)
 
-        if matching_index is None:
-            return m_top
+        bottom_data = np.array(np.ma.getdata(m_bottom), dtype=float)
+        if self.scaling_factor != 1. and not kwargs.get('oe', False):
+            if log:
+                bottom_data = bottom_data + np.log(self.scaling_factor) / np.log(log_base)
+            else:
+                bottom_data = bottom_data * self.scaling_factor
 
-        # replace diagonal
-        m_bottom = self.matrix_bottom.matrix(*args, **kwargs) * self.scaling_factor
-        top_indices = np.triu_indices(m_top.shape[0], matching_index, m_top.shape[1])
-        m_bottom[top_indices] = m_top[top_indices]
+        row_ix = np.array([r.ix for r in m_top.row_regions], dtype=int)
+        col_ix = np.array([r.ix for r in m_top.col_regions], dtype=int)
+        upper = row_ix[:, None] <= col_ix[None, :]
 
-        return RegionMatrix(m_bottom, row_regions=m_top.row_regions, col_regions=m_top.col_regions)
+        data = np.where(upper, np.ma.getdata(m_top), bottom_data)
+        m = RegionMatrix(data, row_regions=m_top.row_regions, col_regions=m_top.col_regions,
+                         mask=False)
+        m._do_mask = mask
+        m.mask = np.where(upper, np.ma.getmaskarray(m_top), np.ma.getmaskarray(m_bottom))
+
+        if row_int and col_int:
+            return m.data[0, 0]
+        elif row_int:
+            return m[0, :]
+        elif col_int:
+            return m[:, 0]
+        return m
 
 
 class EdgeCollectionSelector(object):
@@ -631,25 +874,35 @@ class PassthroughSelector(EdgeCollectionSelector):
             sample_size = len(edge_collection)
 
         for i, (key, weights) in enumerate(edge_collection.items()):
-            if i > sample_size:
+            if i >= sample_size:
                 break
             yield key[0], key[1], weights
 
 
 class LargestFoldChangeSelector(EdgeCollectionSelector):
-    def __init__(self):
+    """
+    Select edges with the largest fold change (max / min) across samples.
+
+    Without a pseudocount, edges with a zero in any sample have an
+    infinite fold change and are not selected. With a pseudocount,
+    the fold change is (max + pseudocount) / (min + pseudocount).
+    """
+    def __init__(self, pseudocount=None):
         EdgeCollectionSelector.__init__(self)
+        self.pseudocount = pseudocount
 
     def filter_edge_collection(self, edge_collection, sample_size=None, *args, **kwargs):
         if sample_size is None:
             sample_size = len(edge_collection)
+
+        pseudocount = self.pseudocount if self.pseudocount is not None else 0.
 
         max_fold_changes = dict()
         for key, weights in edge_collection.items():
             min_weight = np.nanmin(weights)
             max_weight = np.nanmax(weights)
 
-            fc = max_weight / min_weight
+            fc = _fold_change(max_weight + pseudocount, min_weight + pseudocount)
             if np.isfinite(fc):
                 max_fold_changes[key] = fc
 
@@ -664,6 +917,7 @@ class LargestFoldChangeSelector(EdgeCollectionSelector):
 def hic_pca(*hics, sample_size=None, region=None, strategy='variance', scale=True, log=False,
             ignore_zeros=False, oe_enrichment=None, min_distance=None, max_distance=None,
             background_ligation=False, min_libraries_above_background=1,
+            background_enrichment=1.0, pseudocount=None,
             **kwargs):
     """
     Run a PCA analysis on a set of Hi-C matrices.
@@ -671,50 +925,80 @@ def hic_pca(*hics, sample_size=None, region=None, strategy='variance', scale=Tru
     Note: this is not a compartment analysis. Use :class:`~ABCompartmentMatrix` for
     that purpose.
 
-    :param hics: Two or more Hi-C objects
+    Pixels involving a region that is unmappable in any matrix are not used.
+
+    :param hics: Two or more Hi-C objects (or a single list of Hi-C objects)
     :param sample_size: Optional. Set an upper limit on the number of edges sampled
                         for this analysis. If not specified, will use all applicable
                         edges. Used in conjunction with ``strategy`` to determine
                         which edges to prioritise
-    :param region: Optionally specify a region string to limit the PCA to that region.
+    :param region: Optionally specify a region string (or a list of region strings)
+                   to limit the PCA to that region.
     :param strategy: Sort order of edges. Used in conjunction with ``sample_size``.
                      One of "variance" (default), "fold-change", or "passthrough".
                      variance: edges sorted by variance of contact strength
                      across samples; fold-change: edges sorted by size of fold-change
-                     of contact strength across samples; passthrough: unsorted, edges
-                     appear in order they are stored in the object
-    :param scale: If ``True`` (default), the matrix values are scaled to their sequencing
-                  depth before running PCA. If you are using the default normalisation,
-                  matrix entries correspond to contact probabilities and the margins are
-                  equal to 1 and there is not Need for scaling, so you can set this to
-                  ``False`` in order to save computational time.
-    :param log: Log-transform contact strength prior to PCA
+                     of contact strength across samples (see ``pseudocount``);
+                     passthrough: unsorted, edges appear in order they are stored
+                     in the object
+    :param scale: If ``True`` (default), the matrix values are scaled to the sequencing
+                  depth of the first matrix before running PCA. If you are using the
+                  default normalisation, matrix entries correspond to contact probabilities
+                  and the margins are equal to 1 and there is no need for scaling, so you
+                  can set this to ``False`` in order to save computational time.
+                  O/E matrices (``oe=True``) are not scaled.
+    :param log: Log-transform contact strength prior to PCA. Without ``pseudocount``,
+                pixels with zero contacts in any sample are not used (as with
+                ``ignore_zeros``); with ``pseudocount``, log(contacts + pseudocount)
+                is used.
     :param ignore_zeros: Only use contacts that are non-zero in all samples
-    :param oe_enrichment: Used for "fold-change" ``strategy``, at least on edge must
-                          have an O/E of this value or larger.
+    :param oe_enrichment: Only use pixels where at least
+                          ``min_libraries_above_background`` samples have an O/E
+                          larger than this value (used with every ``strategy``).
     :param min_distance: regions must be at least this far apart (in base pairs) to be
                          used for PCA
-    :param max_distance: regions must be at least this close together (in base pairs) to be
+    :param max_distance: regions must be at most this far apart (in base pairs) to be
                          used for PCA
     :param background_ligation: Use the average inter-chromosomal contact strength as
                                 background ligation signal and only use pixels where at
                                 least ``min_libraries_above_background`` samples have
-                                an O/E signal above background
+                                a signal of at least ``background_enrichment`` times
+                                their background
     :param min_libraries_above_background: Minimum number of libraries/samples that
                                            must have an O/E above background ligation
-                                           signal for each pixel.
+                                           signal (or above ``oe_enrichment``) for each
+                                           pixel.
+    :param background_enrichment: Fold enrichment over the background ligation signal
+                                  used with ``background_ligation``. Default: 1
+    :param pseudocount: Optional pseudocount for the "fold-change" ``strategy`` (edges
+                        with a zero in any sample are only ranked with a pseudocount)
+                        and for ``log``.
     :param kwargs: Keyword arguments passed to :func:`~fanc.matrix.RegionMatrixTable.edges`
     :return: sklearn PCA object, PCA result
     """
+    if len(hics) == 1 and isinstance(hics[0], (list, tuple)):
+        hics = hics[0]
+    hics = list(hics)
 
     strategies = {
         'variance': LargestVarianceSelector(),
-        'fold-change': LargestFoldChangeSelector(),
+        'fold-change': LargestFoldChangeSelector(pseudocount=pseudocount),
         'passthrough': PassthroughSelector(),
         None: PassthroughSelector(),
     }
 
-    selector = strategies[strategy]
+    try:
+        selector = strategies[strategy]
+    except KeyError:
+        raise ValueError("Unknown strategy '{}', must be one of 'variance', "
+                         "'fold-change' or 'passthrough'".format(strategy))
+
+    norm = kwargs.get('norm', True)
+
+    if log and pseudocount is None and not ignore_zeros:
+        logger.info("Ignoring pixels with zero contacts in any sample for "
+                    "log-transformation (set a pseudocount to keep them)")
+        ignore_zeros = True
 
     filters = []
     if ignore_zeros:
@@ -722,13 +1006,16 @@ def hic_pca(*hics, sample_size=None, region=None, strategy='variance', scale=Tru
     if oe_enrichment is not None:
         filters.append(ObservedExpectedFilter(hics,
                                               fold_change_cutoff=oe_enrichment,
-                                              min_valid_edges=min_libraries_above_background))
+                                              min_valid_edges=min_libraries_above_background,
+                                              norm=norm))
     if min_distance is not None or max_distance is not None:
         filters.append(MinMaxDistanceFilter(hics, min_distance=min_distance, max_distance=max_distance))
     if background_ligation:
-        hic = hics[0]
-        _, _, inter_expected = hic.expected_values()
-        filters.append(AbsoluteWeightFilter(cutoff=inter_expected,
+        cutoffs = []
+        for hic in hics:
+            _, _, inter_expected = hic.expected_values(norm=norm)
+            cutoffs.append(inter_expected * background_enrichment)
+        filters.append(AbsoluteWeightFilter(cutoff=cutoffs,
                                             min_above_cutoff=min_libraries_above_background))
 
     edge_collection = _edge_collection(*hics, region=region, scale=scale,
@@ -740,10 +1027,12 @@ def hic_pca(*hics, sample_size=None, region=None, strategy='variance', scale=Tru
     for source, sink, weights in pca_edges:
         values.append(weights)
 
-    if not log:
-        y = np.array(values)
-    else:
-        y = np.log(np.array(values))
+    if len(values) == 0:
+        raise ValueError("No pixels left for PCA after filtering!")
+
+    y = np.array(values, dtype=float)
+    if log:
+        y = np.log(y + (pseudocount if pseudocount is not None else 0.))
 
     pca = PCA()
     pca_res = pca.fit_transform(y.T)

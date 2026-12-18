@@ -1,0 +1,18 @@
+[run]
+source = fanc
+omit =
+    fanc/test/*
+    fanc/legacy/*
+# Heavy steps run in spawn-based multiprocessing pools (map, pairs, hic, peaks)
+# and in threads; measure both. Pools are shut down with terminate(), so
+# workers must save their data on SIGTERM.
+concurrency = multiprocessing, thread
+parallel = true
+sigterm = true
+# Also measure Python subprocesses started by tests
+patch = subprocess
+
+[report]
+omit =
+    fanc/test/*
+    fanc/legacy/*

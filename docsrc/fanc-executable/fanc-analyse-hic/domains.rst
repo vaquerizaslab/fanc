@@ -162,7 +162,7 @@ option.
 
 When you are working with matrices that are already log2-transformed, you may want to use
 the ``-s`` option to normalise the scores by subtracting, instead of dividing the chromosomal
-average.
+average. As the scores are then already on a log scale, ``-s`` must be combined with ``-L``.
 
 If you have a lot of outliers and sharp score changes, you may use a trimmed mean
 to calculate average scores with ``--trim-mean <f>``, which will ignore the top and bottom

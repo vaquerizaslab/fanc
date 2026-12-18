@@ -1,8 +1,62 @@
 import os
 import fanc
 from fanc.config import config
+from fanc.tools.general import str_to_int
 import fanc.plotting as kplt
 import fanc.commands.fancplot_command_parsers as parsers
+
+
+# objects opened by the plot commands, closed by close_files()
+_open_files = []
+
+
+def _load(file_name, **kwargs):
+    data = fanc.load(os.path.expanduser(file_name), **kwargs)
+    _open_files.append(data)
+    return data
+
+
+def close_files():
+    """Close every file the plot commands opened."""
+    while len(_open_files) > 0:
+        data = _open_files.pop()
+        close = getattr(data, 'close', None)
+        if close is not None:
+            try:
+                close()
+            except Exception:
+                pass
+
+
+def _int_argument(parser, value, name):
+    try:
+        return str_to_int(value)
+    except ValueError:
+        parser.error("{} must be a whole number, optionally with a unit "
+                     "such as 50kb ({})".format(name, value))
+
+
+def _select_parameters(parser, array, values):
+    """Map parameter strings from the command line to the array's parameters."""
+    available = list(array._parameters)
+    selected = []
+    for value in values:
+        match = [p for p in available if str(p) == value]
+        if len(match) == 0:
+            try:
+                number = float(value)
+            except ValueError:
+                try:
+                    number = str_to_int(value)
+                except ValueError:
+                    number = None
+            match = [p for p in available if number is not None and float(p) == number]
+        if len(match) == 0:
+            parser.error("Parameter {} not found in {}. Available parameters: {}".format(
+                value, array.file.filename if hasattr(array, 'file') else 'scores object',
+                ", ".join(str(p) for p in available)))
+        selected.append(match[0])
+    return selected
 
 
 def triangular(parameters):
@@ -14,12 +68,14 @@ def triangular(parameters):
     else:
         colormap = args.colormap
 
-    matrix = fanc.load(os.path.expanduser(args.hic), mode='r')
-    from fanc.tools.general import str_to_int
+    matrix = _load(args.hic, mode='r')
 
+    if args.oe and args.log:
+        parser.error("-l/--log cannot be combined with -e/--observed-expected, "
+                     "which already plots log2 O/E values (negative values have no log)")
     norm = "lin" if not args.log else "log"
     return kplt.HicPlot(matrix, colormap=colormap,
-                        max_dist=str_to_int(args.max_dist) if args.max_dist is not None else None,
+                        max_dist=_int_argument(parser, args.max_dist, 'Maximum distance'),
                         norm=norm, vmin=args.vmin,
                         vmax=args.vmax, show_colorbar=args.show_colorbar,
                         adjust_range=args.adjust_range, oe=args.oe, log=args.oe,
@@ -33,6 +89,9 @@ def square(parameters):
     parser = parsers.square_parser()
 
     args = parser.parse_args(parameters)
+    if args.oe and args.log:
+        parser.error("-l/--log cannot be combined with -e/--observed-expected, "
+                     "which already plots log2 O/E values (negative values have no log)")
     norm = "lin" if not args.log else "log"
 
     if args.colormap is None:
@@ -40,7 +99,7 @@ def square(parameters):
     else:
         colormap = args.colormap
 
-    matrix = fanc.load(os.path.expanduser(args.hic), mode='r')
+    matrix = _load(args.hic, mode='r')
     return kplt.HicPlot2D(matrix, colormap=colormap, norm=norm, vmin=args.vmin, vmax=args.vmax,
                           show_colorbar=args.show_colorbar, adjust_range=args.adjust_range,
                           oe=args.oe, log=args.oe,
@@ -60,9 +119,12 @@ def split(parameters):
     else:
         colormap = args.colormap
 
-    matrix_bottom = fanc.load(os.path.expanduser(args.hic_bottom), mode='r')
-    matrix_top = fanc.load(os.path.expanduser(args.hic_top), mode='r')
+    matrix_bottom = _load(args.hic_bottom, mode='r')
+    matrix_top = _load(args.hic_top, mode='r')
 
+    if args.oe and args.log:
+        parser.error("-l/--log cannot be combined with -e/--observed-expected, "
+                     "which already plots log2 O/E values (negative values have no log)")
     norm = "lin" if not args.log else "log"
     sp = kplt.HicComparisonPlot2D(matrix_top, matrix_bottom, colormap=colormap,
                                   norm=norm, vmin=args.vmin,
@@ -90,20 +152,25 @@ def mirror(parameters):
     else:
         colormap_upper = args.colormap_upper
 
-    matrix_upper = fanc.load(os.path.expanduser(args.hic_upper), mode='r')
-    matrix_lower = fanc.load(os.path.expanduser(args.hic_lower), mode='r')
+    matrix_upper = _load(args.hic_upper, mode='r')
+    matrix_lower = _load(args.hic_lower, mode='r')
+    max_dist = _int_argument(parser, args.max_dist, 'Maximum distance')
 
-    from fanc.tools.general import str_to_int
-
+    if args.oe_upper and args.log_upper:
+        parser.error("Log colour scale of the upper plot cannot be combined with its "
+                     "log2 O/E values (negative values have no log)")
     norm_upper = "lin" if not args.log_upper else "log"
-    upper_plot = kplt.HicPlot(matrix_upper, colormap=colormap_upper, max_dist=str_to_int(args.max_dist),
+    upper_plot = kplt.HicPlot(matrix_upper, colormap=colormap_upper, max_dist=max_dist,
                               norm=norm_upper, vmin=args.vmin_upper, vmax=args.vmax_upper,
                               oe=args.oe_upper, log=args.oe_upper,
                               colorbar_symmetry=0 if args.oe_upper and args.colorbar_symmetry_upper is None
                               else args.colorbar_symmetry_upper,
                               show_colorbar=args.show_colorbar, adjust_range=False)
+    if args.oe_lower and args.log_lower:
+        parser.error("Log colour scale of the lower plot cannot be combined with its "
+                     "log2 O/E values (negative values have no log)")
     norm_lower = "lin" if not args.log_lower else "log"
-    lower_plot = kplt.HicPlot(matrix_lower, colormap=colormap_lower, max_dist=str_to_int(args.max_dist),
+    lower_plot = kplt.HicPlot(matrix_lower, colormap=colormap_lower, max_dist=max_dist,
                               norm=norm_lower, vmin=args.vmin_lower, vmax=args.vmax_lower,
                               oe=args.oe_lower, log=args.oe_lower,
                               colorbar_symmetry=0 if args.oe_lower and args.colorbar_symmetry_lower is None
@@ -118,7 +185,7 @@ def scores(parameters):
 
     args = parser.parse_args(parameters)
 
-    array = fanc.load(os.path.expanduser(args.scores), mode='r')
+    array = _load(args.scores, mode='r')
     norm = "linear" if not args.log else "log"
 
     if args.range is not None:
@@ -126,8 +193,11 @@ def scores(parameters):
         for i, y in enumerate(array._parameters):
             if args.range[0] <= y <= args.range[1]:
                 data_selection.append(y)
+        if len(data_selection) == 0:
+            parser.error("No parameters in range {}-{}. Available parameters: {}".format(
+                args.range[0], args.range[1], ", ".join(str(p) for p in array._parameters)))
     elif args.parameters is not None:
-        data_selection = args.parameters
+        data_selection = _select_parameters(parser, array, args.parameters)
     else:
         data_selection = array._parameters
 
@@ -143,12 +213,10 @@ def line(parameters):
     parser = parsers.line_parser()
     args = parser.parse_args(parameters)
 
-    regions = [fanc.load(file_name) for file_name in args.regions]
-
-    from fanc.tools.general import str_to_int
+    regions = [_load(file_name) for file_name in args.regions]
 
     attribute = args.attribute
-    bin_size = str_to_int(args.bin_size)
+    bin_size = _int_argument(parser, args.bin_size, 'Bin size')
     labels = args.labels
     colors = args.colors
     fill = args.fill
@@ -171,11 +239,10 @@ def bar(parameters):
     parser = parsers.bar_parser()
     args = parser.parse_args(parameters)
 
-    regions = [fanc.load(file_name) for file_name in args.regions]
-    from fanc.tools.general import str_to_int
+    regions = [_load(file_name) for file_name in args.regions]
 
     attribute = args.attribute
-    bin_size = str_to_int(args.bin_size)
+    bin_size = _int_argument(parser, args.bin_size, 'Bin size')
     labels = args.labels
     ylim = args.ylim
     colors = args.colors
@@ -206,7 +273,8 @@ def gene(parameters):
                       arrow_size=args.arrow_size, line_width=args.line_width,
                       group_by=args.group_by,
                       show_labels=args.show_labels, collapse=args.collapse,
-                      squash=args.squash, label_field=args.label_field)
+                      squash=args.squash, label_field=args.label_field,
+                      min_gene_size=args.min_gene_size)
 
     return p, args
 

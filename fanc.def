@@ -1,0 +1,86 @@
+Bootstrap: docker
+From: condaforge/miniforge3:latest
+
+%labels
+    Description FAN-C development / testing environment (dependencies only; source is bind-mounted)
+
+%help
+    Development environment for FAN-C. The image holds every runtime and test
+    dependency plus the external mappers and SAM tools, but NOT FAN-C itself:
+    run it from the repository root so the working copy is used.
+
+    One-time (and after changing fanc/tools/sambam.pyx), build the Cython extension in place:
+        apptainer exec fanc.sif python -c "from setuptools import setup; setup()" build_ext --inplace
+
+    Run the tests:
+        apptainer exec fanc.sif pytest
+        apptainer exec fanc.sif pytest -n 4 --cov=fanc --cov-report=term-missing
+
+    Run the CLIs from the working copy:
+        apptainer exec fanc.sif python -m fanc --help
+        apptainer exec fanc.sif python -m fanc.commands.fancplot_cli --help
+
+%files
+    # Source archive of genomic_regions 0.1.0 (not on PyPI yet). Create it from
+    # the local checkout before building:
+    #   mkdir -p .tmp/container && git -C /path/to/genomic_regions archive \
+    #     --format=tar.gz --prefix=genomic_regions-0.1.0/ \
+    #     -o $PWD/.tmp/container/genomic_regions-0.1.0.tar.gz HEAD
+    .tmp/container/genomic_regions-0.1.0.tar.gz /opt/genomic_regions-0.1.0.tar.gz
+
+%environment
+    export PATH=/opt/conda/envs/fanc/bin:/opt/conda/bin:$PATH
+    export PYTHONNOUSERSITE=1
+    # Use the bind-mounted working copy when run from the repo root
+    export PYTHONPATH=${PWD}${PYTHONPATH:+:$PYTHONPATH}
+    export MPLBACKEND=Agg
+    export LC_ALL=C.UTF-8
+
+%post
+    set -eu
+    export PATH=/opt/conda/bin:$PATH
+
+    mamba create -y -n fanc -c conda-forge -c bioconda --strict-channel-priority \
+        "python=3.11" \
+        "numpy>=1.16,<2" \
+        scipy pandas "matplotlib>=3.1" pillow seaborn \
+        "pysam>=0.9.1" biopython \
+        "msgpack-python>=1.0" "msgpack-numpy>=0.4.6.1" \
+        scikit-learn "scikit-image>=0.15" \
+        progressbar2 pybedtools pybigwig "pyyaml>=5.1" \
+        "pytables>=3.5.1" h5py "cooler>=0.8" "pyarrow>=16" \
+        future intervaltree deprecated \
+        cython setuptools pip c-compiler \
+        pytest pytest-cov pytest-xdist pytest-timeout hypothesis \
+        bowtie2 bwa bwa-mem2 samtools sambamba bedtools \
+        git git-lfs
+
+    # Packages that are only on PyPI (hictkpy: binary wheels on PyPI; the
+    # pandas/pyarrow/scipy extras are already provided by conda above)
+    /opt/conda/envs/fanc/bin/pip install --no-cache-dir "gridmap>=0.14.0" "hictkpy>=1.4"
+
+    # genomic_regions 0.1.0 (1-based coordinates in every backend) is not on
+    # PyPI yet. Until it is, install it from a source archive of the local
+    # checkout, copied in by %files (create it before building, see %files).
+    # Once released, replace this with: pip install "genomic_regions>=0.1.0"
+    /opt/conda/envs/fanc/bin/pip install --no-cache-dir /opt/genomic_regions-0.1.0.tar.gz
+    rm -f /opt/genomic_regions-0.1.0.tar.gz
+
+    mamba clean -afy
+
+%test
+    export PATH=/opt/conda/envs/fanc/bin:$PATH
+    python - <<'EOF'
+import numpy, scipy, pandas, matplotlib, pysam, Bio, msgpack, msgpack_numpy, sklearn
+import progressbar, pybedtools, pyBigWig, yaml, tables, seaborn, future, intervaltree
+import genomic_regions, skimage, cooler, h5py, deprecated, Cython, pytest, hypothesis
+import hictkpy, pyarrow
+from importlib.metadata import version
+assert tuple(int(x) for x in version("genomic_regions").split(".")[:2]) >= (0, 1), version("genomic_regions")
+print("python deps OK; numpy", numpy.__version__, "tables", tables.__version__,
+      "genomic_regions", version("genomic_regions"), "hictkpy", hictkpy.__version__)
+EOF
+    for t in bowtie2 bwa bwa-mem2 samtools sambamba bedtools git-lfs x86_64-conda-linux-gnu-gcc; do
+        command -v "$t" >/dev/null || { echo "missing: $t"; exit 1; }
+    done
+    echo "external tools OK"

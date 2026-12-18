@@ -9,6 +9,7 @@ files. Other features include indexing and querying.
 from __future__ import division
 
 import logging
+import numbers
 import os
 import shutil
 import tempfile
@@ -29,6 +30,9 @@ from .tools.files import create_or_open_pytables_file, tmp_file_name
 from .tools.general import create_col_index
 
 logger = logging.getLogger(__name__)
+
+# masks are bits of a signed 32-bit column; bit 31 is the sign bit
+MAX_MASK_IX = 30
 
 _filter = t.Filters(complib=config.hdf5_compression_algorithm,
                     complevel=config.hdf5_compression_level,
@@ -120,7 +124,7 @@ class FileBased(with_metaclass(MetaFileBased, object)):
                     tmpdir = tempfile.gettempdir()
                 else:
                     tmpdir = os.path.expanduser(tmpdir)
-                self.tmp_file_name = tmp_file_name(tmpdir, prefix='tmp_fanc', extension='h5')
+                self.tmp_file_name = tmp_file_name(tmpdir, prefix='tmp_fanc', extension='.h5')
                 logger.info("Temporary output file: {}".format(self.tmp_file_name))
                 if mode in ('r+', 'r'):
                     shutil.copyfile(file_name, self.tmp_file_name)
@@ -141,14 +145,14 @@ class FileBased(with_metaclass(MetaFileBased, object)):
 
             def __getitem__(self, item):
                 if self._meta_attributes is None:
-                    raise KeyError("No such key: {}", item)
+                    raise KeyError("No such key: {}".format(item))
                 return self._meta_attributes[item]
 
             def __getattr__(self, item):
                 if item == '_meta_attributes':
                     return object.__getattribute__(self, item)
                 if self._meta_attributes is None:
-                    raise AttributeError("No such attribute: {}", item)
+                    raise AttributeError("No such attribute: {}".format(item))
                 return getattr(self._meta_attributes, item)
 
             def __setattr__(self, key, value):
@@ -175,10 +179,13 @@ class FileBased(with_metaclass(MetaFileBased, object)):
                     return False
 
             def keys(self):
-                return vars(self._meta_attributes).keys()
+                # user attributes only, not PyTables' internal/system attributes
+                if self._meta_attributes is None:
+                    return []
+                return list(self._meta_attributes._v_attrnamesuser)
 
             def values(self):
-                return vars(self._meta_attributes).values()
+                return [self[key] for key in self.keys()]
 
         # existing?
         try:
@@ -217,7 +224,7 @@ class FileBased(with_metaclass(MetaFileBased, object)):
         If file was opened with tmpdir in read-only mode:
         close file and delete temporary copy.
 
-        If file was opened with tmpdir in write or append mode:
+        If file was opened with tmpdir in a writable mode ('w', 'a', 'r+'):
         Replace original file with copy and delete copy.
 
         :param copy_tmp: If False, does not overwrite original with modified file.
@@ -231,7 +238,7 @@ class FileBased(with_metaclass(MetaFileBased, object)):
 
         self.file.close()
         if self.tmp_file_name is not None:
-            if copy_tmp and self.file_name is not None and file_mode not in ('r', 'r+'):
+            if copy_tmp and self.file_name is not None and file_mode != 'r':
                 logger.info("Moving temporary output file to destination {}".format(self.file_name))
                 shutil.copyfile(self.tmp_file_name, self.file_name)
             if remove_tmp:
@@ -373,8 +380,11 @@ class Maskable(FileBased):
                 if file_name is None:
                     file_name = data
                     data = None
-            elif type(data) == t.table.Table:
+            elif isinstance(data, t.Table):
                 self._set_mask_table(data)
+            else:
+                raise TypeError("data must be a file name, PyTables File or Table, "
+                                "not {}".format(type(data)))
         else:
             if hasattr(self, '_mask'):
                 self._set_mask_table(self._mask)
@@ -396,7 +406,7 @@ class Maskable(FileBased):
         self._queued_filters = []
         
     def _set_mask_table(self, table):
-        if type(table) == t.table.Table:
+        if isinstance(table, t.Table):
             if ('ix' not in table.colnames or
                     'name' not in table.colnames or
                     'description' not in table.colnames):
@@ -412,14 +422,31 @@ class Maskable(FileBased):
         Add a mask description to the _mask table and return its ID.
         
 
+        If a mask with the same name and description exists, it is
+        reused, so that re-running a filter does not use up a new mask
+        bit every time.
+
         Args:
             name (str):        name of the mask
             description (str): description of the mask
-            
+
         Returns:
-            int:    id of the mask
+            Mask
         """
+        # compare as stored: StringCols are bytes, truncated to the column width
+        def stored(value, column):
+            value = value.encode() if isinstance(value, string_types) else value
+            return value[:self._mask.coldtypes[column].itemsize]
+
+        stored_name, stored_description = stored(name, 'name'), stored(description, 'description')
+        for row in self._mask:
+            if row['name'] == stored_name and row['description'] == stored_description:
+                return Maskable._row_to_mask(row)
+
         ix = len(self._mask)
+        if ix > MAX_MASK_IX:
+            raise ValueError("Cannot add mask '{}': masks are stored as bits of a 32-bit "
+                             "integer, and all {} available masks are in use".format(name, MAX_MASK_IX + 1))
         row = self._mask.row
         row['ix'] = ix
         row['name'] = name
@@ -450,19 +477,20 @@ class Maskable(FileBased):
         return Mask(name=row['name'], ix=row['ix'], description=row['description'])
 
     def get_binary_mask_from_masks(self, masks):
-        o = []
+        binary_mask = 0
         for m in masks:
             if isinstance(m, string_types):
-                o.append(2**self.get_mask(m).ix)
+                ix = self.get_mask(m).ix
             elif isinstance(m, MaskFilter):
-                o.append(2**m.mask_ix)
+                ix = m.mask_ix
             elif isinstance(m, Mask):
-                o.append(2**m.ix)
-            elif isinstance(m, int):
-                o.append(2**m)
+                ix = m.ix
+            elif isinstance(m, numbers.Integral):
+                ix = m
             else:
                 raise ValueError('Can only get binary mask from mask names, indexes and MaskFilter instances')
-        return sum(o)
+            binary_mask |= 2 ** int(ix)
+        return binary_mask
 
     def get_mask(self, key):
         """
@@ -476,13 +504,14 @@ class Maskable(FileBased):
             Mask
         """
         
-        if isinstance(key, int):
-            for row in self._mask.where("ix == %d" % key):
+        if isinstance(key, numbers.Integral):
+            for row in self._mask.where("ix == key", condvars={'key': int(key)}):
                 return Maskable._row_to_mask(row)
         else:
-            for row in self._mask.where("name == b'%s'" % str(key)):
+            name = key.encode() if isinstance(key, string_types) else key
+            for row in self._mask.where("name == key", condvars={'key': name}):
                 return Maskable._row_to_mask(row)
-        return KeyError("Unrecognised key type")
+        raise KeyError("No mask with name or index {!r}".format(key))
     
     def get_masks(self, ix):
         """
@@ -507,9 +536,7 @@ class Maskable(FileBased):
         masks = []
         while last_ix > 0:
             if key_copy - 2**last_ix >= 0:
-                mask = self.get_mask(last_ix)
-                if mask is not None:
-                    masks.append(mask)
+                masks.append(self.get_mask(last_ix))
                 key_copy -= 2**last_ix
             last_ix -= 1
         if key_copy > 0:
@@ -736,7 +763,8 @@ class MaskedTable(t.Table):
                 return row
 
             def __getitem__(self, key):
-                if isinstance(key, int):
+                if isinstance(key, numbers.Integral):
+                    key = int(key)
                     if key >= 0:
                         key = -1*key - 1
                         res = [x.fetch_all_fields() for x in
@@ -747,8 +775,10 @@ class MaskedTable(t.Table):
                             raise IndexError("Index %d out of bounds" % key)
                         raise RuntimeError("Duplicate row for key %d" % key)
                     else:
-                        l = this._visible_len()
-                        return self[l+key]
+                        n_masked = int(this._original_len()) - this._visible_len()
+                        if n_masked + key < 0:
+                            raise IndexError("Index %d out of bounds" % key)
+                        return self[n_masked + key]
                 else:
                     raise KeyError('Cannot retrieve row with key ' + str(key))
 
@@ -758,22 +788,8 @@ class MaskedTable(t.Table):
         return self._get_visible_item(key)
     
     def _get_visible_item(self, key):
-        if type(key) == slice:
-            res = []
-            # set sensible defaults
-            start = key.start
-            if start is None:
-                start = 0
-            stop = key.stop
-            if stop is None:
-                stop = len(self)
-            step = key.step
-            if step is None:
-                step = 1
-                  
-            for i in range(start, stop, step):
-                res.append(self._get_visible_item(i))
-            return res
+        if isinstance(key, slice):
+            return [self._get_visible_item(i) for i in range(*key.indices(len(self)))]
         else:
             try:
                 # this could be a numpy int
@@ -854,7 +870,7 @@ class MaskedTable(t.Table):
         self.modify_column(colname=self._mask_field, column=np.zeros(n_rows))
         try:
             self.attrs['masked_length'] = n_rows
-            self.attrs['mask_stats'] = {}
+            self.attrs['mask_stats'] = {0: n_rows} if n_rows > 0 else {}
         except t.FileModeError:
             pass
 
@@ -896,13 +912,11 @@ class MaskedTable(t.Table):
                     masks[i] = masks[i] | mask_filter_ixs[j]
         mask_ixs, masked_length, stats = self._mask_ixs_and_stats_from_masks(masks)
 
-        try:
-            self.modify_column(colname=self._mask_index_field, column=mask_ixs)
-            self.modify_column(colname=self._mask_field, column=masks)
-            self.attrs['masked_length'] = masked_length
-            self.attrs['mask_stats'] = stats
-        except t.FileModeError:
-            pass
+        # raises FileModeError on read-only files instead of silently not filtering
+        self.modify_column(colname=self._mask_index_field, column=mask_ixs)
+        self.modify_column(colname=self._mask_field, column=masks)
+        self.attrs['masked_length'] = masked_length
+        self.attrs['mask_stats'] = stats
 
         logger.debug("Total: {}. Valid: {}".format(n_rows, masked_length))
 
@@ -1001,8 +1015,11 @@ class MaskFilter(with_metaclass(ABCMeta, object)):
             self.mask_name = mask_name
             self.mask_description = mask_description
             
-        if not type(self.mask_ix) == int:
+        if isinstance(self.mask_ix, bool) or not isinstance(self.mask_ix, numbers.Integral):
             raise ValueError("mask_ix must be an integer!")
+        self.mask_ix = int(self.mask_ix)
+        if not 0 <= self.mask_ix <= MAX_MASK_IX:
+            raise ValueError("mask_ix must be between 0 and {}, not {}".format(MAX_MASK_IX, self.mask_ix))
     
     @abstractmethod
     def valid(self, row):

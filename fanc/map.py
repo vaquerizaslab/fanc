@@ -36,7 +36,7 @@ import uuid
 from future.utils import string_types
 from .config import config
 from .tools.files import which
-from .tools.general import ligation_site_pattern, split_at_ligation_junction, WorkerMonitor
+from .tools.general import ligation_site_pattern, split_at_ligation_junction, WorkerMonitor, spawn_manager
 import logging
 logger = logging.getLogger(__name__)
 
@@ -44,8 +44,25 @@ __all__ = ['Bowtie2Mapper', 'BwaMapper',
            'SimpleBowtie2Mapper', 'SimpleBwaMapper',
            'iterative_mapping']
 
-_read_name_re = re.compile("^@(.+?)\s(.*)$")
-_read_name_nospace_re = re.compile("^@(.+)$")
+_read_name_re = re.compile(r"^@(.+?)\s(.*)$")
+_read_name_nospace_re = re.compile(r"^@(.+)$")
+_ligation_name_re = re.compile(r'(.+)__(\d+)$')
+
+
+def _run_mapper(command):
+    """
+    Run a mapper command, collecting its output.
+
+    Output pipes are read while the command runs, so that the command cannot
+    block on a full pipe.
+
+    :param command: list with command and arguments
+    :return: tuple of return code and error message (stderr if the command failed)
+    """
+    proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, universal_newlines=True)
+    _, stderr = proc.communicate()
+    return proc.returncode, stderr if proc.returncode != 0 else ''
 
 
 def read_name(line):
@@ -58,6 +75,8 @@ def read_name(line):
     matches = _read_name_re.match(line)
     if matches is None:
         matches = _read_name_nospace_re.match(line)
+        if matches is None:
+            raise ValueError("Not a FASTQ read name line: '{}'".format(line))
         name = matches.group(1)
         info = None
     else:
@@ -78,17 +97,14 @@ class Monitor(WorkerMonitor):
     """
     def __init__(self, value=0, manager=None):
         if manager is None:
-            manager = mp.Manager()
+            manager = spawn_manager()
         WorkerMonitor.__init__(self, value=value, manager=manager)
 
         self.resubmitting_lock = manager.Lock()
         self.submitting_lock = manager.Lock()
 
-        with self.resubmitting_lock:
-            self.resubmitting = False
-
-        with self.submitting_lock:
-            self.submitting = False
+        self._resubmitting = manager.Value('b', False)
+        self._submitting = manager.Value('b', False)
 
     def set_resubmitting(self, value):
         """
@@ -98,7 +114,7 @@ class Monitor(WorkerMonitor):
                       False otherwise
         """
         with self.resubmitting_lock:
-            self.resubmitting = value
+            self._resubmitting.value = value
 
     def is_resubmitting(self):
         """
@@ -108,7 +124,7 @@ class Monitor(WorkerMonitor):
                  False otherwise
         """
         with self.resubmitting_lock:
-            return self.resubmitting
+            return self._resubmitting.value
 
     def set_submitting(self, value):
         """
@@ -118,7 +134,7 @@ class Monitor(WorkerMonitor):
                       False otherwise
         """
         with self.submitting_lock:
-            self.submitting = value
+            self._submitting.value = value
 
     def is_submitting(self):
         """
@@ -128,7 +144,7 @@ class Monitor(WorkerMonitor):
                  False otherwise
         """
         with self.submitting_lock:
-            return self.submitting
+            return self._submitting.value
 
 
 class Mapper(object):
@@ -195,12 +211,11 @@ class Mapper(object):
         restored.
 
         :param input_file: Path to FASTQ file
-        :param output_folder: (optional) path to temporary folder for SAM output
+        :param output_folder: (optional) path to temporary folder for SAM output.
+                              By default, files are created in the system's
+                              temporary directory
         :return: tuple, path to valid SAM alignments, path to resubmission FASTQ
         """
-        if output_folder is None:
-            output_folder = tempfile.mkdtemp()
-
         logger.debug('Output folder for SAM process: {}'.format(output_folder))
 
         with tempfile.NamedTemporaryFile(prefix='output', suffix='.sam', dir=output_folder,
@@ -219,7 +234,7 @@ class Mapper(object):
 
         logger.debug('Done mapping')
 
-        if not self.resubmit_unmappable and self.attempt_resubmit:
+        if not self.resubmit_unmappable and not self.attempt_resubmit:
             sam_valid_file, resubmission_file = sam_output_file, None
         else:
             sam_valid_file, resubmit = self._valid_and_resubmissions(sam_output_file, output_folder)
@@ -243,20 +258,27 @@ class Mapper(object):
         """
         Determine if an alignment should be resubmitted.
 
-        Filters unmappable reads by default. Additional criteria can be
-        implemented using the :func:`~Mapper._resubmit` method.
+        Unmapped alignments are resubmitted if :attr:`~Mapper.resubmit_unmappable`
+        is True. Mapped alignments are resubmitted if :attr:`~Mapper.attempt_resubmit`
+        is True and they fail the criteria implemented in :func:`~Mapper._resubmit`.
 
         :param sam_fields: The individual fields in a SAM line (split by tab)
         :return: True if read should be extended and aligned to the reference again,
                  False if the read passes the validity criteria.
         """
-        if self.resubmit_unmappable and int(sam_fields[1]) & 4:
-            return True
+        if int(sam_fields[1]) & 4:
+            return self.resubmit_unmappable
+        if not self.attempt_resubmit:
+            return False
         return self._resubmit(sam_fields)
 
     def _valid_and_resubmissions(self, input_sam_file, output_folder):
         """
         Determine valid alignments and resubmissions from SAM file.
+
+        Whether a read is resubmitted is decided by its primary alignment.
+        All alignments of a valid read (including secondary and supplementary
+        alignments) are kept, and no alignment of a resubmitted read is.
 
         :param input_sam_file: Path to SAM file
         :param output_folder: Path to temporary output folder
@@ -265,25 +287,33 @@ class Mapper(object):
         """
         logger.debug('Getting mapped reads and resubmissions')
         resubmit = dict()
+        no_primary = dict()
+        with io.open(input_sam_file) as f:
+            for line in f:
+                if line.startswith('@') or line.strip() == '':
+                    continue
+                sam_fields = line.rstrip('\r\n').split("\t")
+                name = sam_fields[0]
+                if int(sam_fields[1]) & 0x900:  # secondary or supplementary
+                    # only used if a read has no primary alignment
+                    if not self.resubmit(sam_fields):
+                        no_primary[name] = False
+                    else:
+                        no_primary.setdefault(name, True)
+                else:
+                    resubmit[name] = self.resubmit(sam_fields)
+        for name, value in no_primary.items():
+            resubmit.setdefault(name, value)
+
         with io.open(input_sam_file) as f:
             with tempfile.NamedTemporaryFile(mode='w', prefix='valid', suffix='.sam',
                                              delete=False, dir=output_folder) as o:
                 output_sam_file = o.name
-                for i, line in enumerate(f):
-                    line = line.rstrip()
-                    if line == '':
+                for line in f:
+                    line = line.rstrip('\r\n')
+                    if line.strip() == '':
                         continue
-                    if line.startswith('@'):
-                        o.write(line + '\n')
-                        continue
-
-                    sam_fields = line.split("\t")
-
-                    if self._resubmit(sam_fields):
-                        if not sam_fields[0] in resubmit:
-                            resubmit[sam_fields[0]] = True
-                    else:
-                        resubmit[sam_fields[0]] = False
+                    if line.startswith('@') or not resubmit[line.split("\t", 1)[0]]:
                         o.write(line + '\n')
 
         return output_sam_file, resubmit
@@ -308,15 +338,17 @@ class Mapper(object):
                 output_fastq = o.name
                 resubmit_current = False
                 for i, line in enumerate(f):
-                    line = line.rstrip()
-                    if line == '':
-                        continue
-
+                    # keep empty lines: they are the sequence and quality of empty reads
+                    line = line.rstrip('\r\n')
                     if i % 4 == 0:
+                        if line.strip() == '':  # e.g. empty lines at the end of the file
+                            break
                         name, _ = read_name(line)
-                        if name not in resubmit:
-                            if self.resubmit_unmappable:
-                                resubmit_current = True
+                        # some mappers (bwa) remove the mate suffix /1 or /2 from read names
+                        if name not in resubmit and name[-2:] in ('/1', '/2'):
+                            name = name[:-2]
+                        if name not in resubmit:  # not in the SAM output: unmapped
+                            resubmit_current = self.resubmit_unmappable
                         elif resubmit[name]:
                             resubmit_current = True
                         else:
@@ -331,7 +363,7 @@ class Mapper(object):
             os.remove(output_fastq)
             return None
 
-        logger.debug("Resubmitting {}/{}".format(resubmission_counter/4, total_counter/4))
+        logger.debug("Resubmitting {}/{}".format(resubmission_counter // 4, total_counter // 4))
         return output_fastq
 
     def close(self):
@@ -368,13 +400,15 @@ class Bowtie2Mapper(Mapper):
 
     """
     def __init__(self, bowtie2_index, min_quality=30, additional_arguments=(),
-                 threads=1, _bowtie2_path=config.bowtie2_path, **kwargs):
+                 threads=1, _bowtie2_path=None, **kwargs):
         Mapper.__init__(self, **kwargs)
         self.index = os.path.expanduser(bowtie2_index)
         if self.index.endswith('.'):
             self.index = self.index[:-1]
         self.args = [a for a in additional_arguments]
         self._path = _bowtie2_path
+        if self._path is None:
+            self._path = config.bowtie2_path
         if self._path is None:
             self._path = "bowtie2"
         if which(self._path) is None:
@@ -387,17 +421,7 @@ class Bowtie2Mapper(Mapper):
         bowtie2_command = [self._path, '-x', self.index, '-U', input_file, '--no-unal',
                            '--threads', str(self.threads), '-S', output_file] + self.args
         logger.debug('Bowtie2 command: {}'.format(bowtie2_command))
-
-        proc = subprocess.Popen(bowtie2_command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, universal_newlines=True)
-        proc.wait()
-
-        if proc.returncode != 0:
-            error_message = proc.stderr.read()
-        else:
-            error_message = ''
-
-        return proc.returncode, error_message
+        return _run_mapper(bowtie2_command)
 
     def _resubmit(self, sam_fields):
         if int(sam_fields[4]) < self.min_quality:
@@ -426,7 +450,7 @@ class SimpleBowtie2Mapper(Bowtie2Mapper):
         Number of threads for this mapping process.
     """
     def __init__(self, bowtie2_index, additional_arguments=(),
-                 threads=1, _bowtie2_path='bowtie2'):
+                 threads=1, _bowtie2_path=None):
         Bowtie2Mapper.__init__(self, bowtie2_index, min_quality=0,
                                additional_arguments=additional_arguments,
                                threads=threads,
@@ -455,7 +479,7 @@ class BwaMapper(Mapper):
 
     .. attribute:: additional_arguments
 
-        Arguments passed to the "bowtie2" command in addition to
+        Arguments passed to the "bwa" command in addition to
         -t and -o.
 
     .. attribute:: threads
@@ -464,8 +488,9 @@ class BwaMapper(Mapper):
 
     .. attribute:: algorithm
 
-        BWA algorithm to use for mapping. Uses "mem" by default.
-        See http://bio-bwa.sourceforge.net/bwa.shtml for other options.
+        BWA algorithm (subcommand) to use for mapping. Uses "mem" by default.
+        The algorithm must write SAM output and accept the -t and -o options,
+        so "aln" and "samse" do not work.
 
     .. attribute: memory_map
 
@@ -474,13 +499,15 @@ class BwaMapper(Mapper):
 
     """
     def __init__(self, bwa_index, min_quality=0, additional_arguments=(),
-                 threads=1, algorithm='mem', memory_map=False, _bwa_path=config.bwa_path):
+                 threads=1, algorithm='mem', memory_map=False, _bwa_path=None):
         Mapper.__init__(self)
         self.index = os.path.expanduser(bwa_index)
         if self.index.endswith('.'):
             self.index = self.index[:-1]
         self.args = [a for a in additional_arguments]
         self._path = _bwa_path
+        if self._path is None:
+            self._path = config.bwa_path
         if self._path is None:
             self._path = 'bwa'
         if which(self._path) is None:
@@ -490,29 +517,25 @@ class BwaMapper(Mapper):
         self.threads = threads
         self.attempt_resubmit = (self.min_quality is not None and self.min_quality > 0)
         self.memory_map = memory_map
+        self._index_in_memory = False
 
     def _map(self, input_file, output_file, *args, **kwargs):
-        if self.memory_map:
-            with open(os.devnull, 'w') as f_null:
-                ret = subprocess.call(['bwa', 'shm', self.index], stderr=subprocess.STDOUT, stdout=f_null)
-                if ret == 0:
-                    logger.debug("Memory mapped BWA index")
+        if self.memory_map and not self._index_in_memory:
+            ret = subprocess.call([self._path, 'shm', self.index], stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if ret == 0:
+                logger.debug("Memory mapped BWA index")
+            else:
+                logger.warning("Could not load the BWA index into shared memory "
+                               "('{} shm' failed), mapping without it".format(self._path))
+            # only try once per process
+            self._index_in_memory = True
 
         bwa_command = [self._path, self.algorithm, '-t', str(self.threads), '-o', output_file] + \
                       self.args + \
                       [self.index, input_file]
         logger.debug('BWA command: {}'.format(bwa_command))
-
-        proc = subprocess.Popen(bwa_command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, universal_newlines=True)
-        proc.wait()
-
-        if proc.returncode != 0:
-            error_message = proc.stderr.read()
-        else:
-            error_message = ''
-
-        return proc.returncode, error_message
+        return _run_mapper(bwa_command)
 
     def _resubmit(self, sam_fields):
         if int(sam_fields[4]) < self.min_quality:
@@ -526,12 +549,12 @@ class BwaMapper(Mapper):
                 with open(os.devnull, 'w') as f_null:
                     ret = subprocess.call(['pgrep', '-x', 'bwa'], stderr=subprocess.STDOUT, stdout=f_null)
                     if ret == 1:
-                        ret2 = subprocess.call(['bwa', 'shm', '-d'], stderr=subprocess.STDOUT, stdout=f_null)
+                        ret2 = subprocess.call([self._path, 'shm', '-d'], stderr=subprocess.STDOUT, stdout=f_null)
                         if ret2 == 0:
                             logger.debug("Deleted memory mapped BWA index")
-
             except FileNotFoundError:
                 pass
+            self._index_in_memory = False
 
 
 class SimpleBwaMapper(BwaMapper):
@@ -553,7 +576,7 @@ class SimpleBwaMapper(BwaMapper):
 
     .. attribute:: additional_arguments
 
-        Arguments passed to the "bowtie2" command in addition to
+        Arguments passed to the "bwa" command in addition to
         -t and -o.
 
     .. attribute:: threads
@@ -562,8 +585,9 @@ class SimpleBwaMapper(BwaMapper):
 
     .. attribute:: algorithm
 
-        BWA algorithm to use for mapping. Uses "mem" by default.
-        See http://bio-bwa.sourceforge.net/bwa.shtml for other options.
+        BWA algorithm (subcommand) to use for mapping. Uses "mem" by default.
+        The algorithm must write SAM output and accept the -t and -o options,
+        so "aln" and "samse" do not work.
 
     .. attribute: memory_map
 
@@ -572,7 +596,7 @@ class SimpleBwaMapper(BwaMapper):
 
     """
     def __init__(self, bwa_index, additional_arguments=(),
-                 threads=1, memory_map=False, _bwa_path=config.bwa_path):
+                 threads=1, memory_map=False, _bwa_path=None):
         BwaMapper.__init__(self, bwa_index, min_quality=0,
                            additional_arguments=additional_arguments,
                            threads=threads, memory_map=memory_map,
@@ -659,6 +683,37 @@ def _iterative_mapping_worker(mapper, input_queue, output_folder, output_queue,
         exception_queue.put("".join(traceback.format_exception(*sys.exc_info())))
 
 
+def _new_batch_file(output_folder):
+    return tempfile.NamedTemporaryFile(suffix='.fastq', delete=False, dir=output_folder, mode='w+b')
+
+
+def _submit_batch(file_name, input_queue, monitor, exception_queue=None, worker_pool=None):
+    """
+    Put a batch FASTQ file into the input queue and count it in the monitor.
+
+    While the input queue is full, checks the exception queue for errors of the
+    mapping workers, so that a failed worker cannot block the submission forever.
+    """
+    if exception_queue is None:
+        input_queue.put(file_name, True)
+    else:
+        while True:
+            try:
+                input_queue.put(file_name, True, 5)
+                break
+            except Full:
+                pass
+            try:
+                exc = exception_queue.get(block=False)
+            except Empty:
+                pass
+            else:
+                if worker_pool is not None:
+                    worker_pool.terminate()
+                raise Exception(exc)
+    monitor.increment()
+
+
 def _fastq_to_queue(fastq_file, output_folder, batch_size, input_queue, monitor,
                     exception_queue=None, worker_pool=None, restriction_enzyme=None):
     """
@@ -678,106 +733,82 @@ def _fastq_to_queue(fastq_file, output_folder, batch_size, input_queue, monitor,
     """
     monitor.set_submitting(True)
 
-    if restriction_enzyme is not None:
-        if isinstance(restriction_enzyme, string_types):
-            restriction_enzyme = [restriction_enzyme]
-
-        try:
-            ligation_patterns = [ligation_site_pattern(r) for r in restriction_enzyme]
-        except AttributeError as e:
-            import sys
-            stacktrace = "".join(traceback.format_exception(*sys.exc_info()))
-            logger.error(stacktrace)
-            exception_queue.put(stacktrace)
-            return
-    else:
-        ligation_patterns = None
-
     tmp_output_file = None
-    line_counter = 0
     submission_counter = 0
     try:
+        if restriction_enzyme is not None:
+            if isinstance(restriction_enzyme, string_types):
+                restriction_enzyme = [restriction_enzyme]
+            ligation_patterns = [ligation_site_pattern(r) for r in restriction_enzyme]
+        else:
+            ligation_patterns = None
+
         if fastq_file.endswith('.gz') or fastq_file.endswith('.gzip'):
             open_file = lambda x: io.BufferedReader(gzip.open(x, 'r'),
                                                     buffer_size=4*io.DEFAULT_BUFFER_SIZE)
         else:
             open_file = io.open
 
-        read_counter = 0
+        batch_counter = 0  # number of input reads in the current batch
         with open_file(fastq_file) as f:
-            tmp_output_file = tempfile.NamedTemporaryFile(suffix='.fastq', delete=False,
-                                                          dir=output_folder, mode='w+b')
+            tmp_output_file = _new_batch_file(output_folder)
 
             current_fastq = []
-            for i, line in enumerate(f):
+            for line in f:
                 line = line.encode('utf-8') if not isinstance(line, bytes) else line
                 current_fastq.append(line)
-                line_counter += 1
+                if len(current_fastq) < 4:
+                    continue
 
-                # line = line.decode() if isinstance(line, bytes) else line
-                if line_counter % 4 == 0:
-                    if not ligation_patterns:
-                        for fastq_line in current_fastq:
-                            tmp_output_file.write(fastq_line)
-                        read_counter += 1
-                    else:
-                        name, info = read_name(current_fastq[0].rstrip().decode())
-                        seq = current_fastq[1].rstrip()
-                        qual = current_fastq[3].rstrip()
-                        seqs = split_at_ligation_junction(seq.decode(), ligation_patterns)
+                if not ligation_patterns:
+                    for fastq_line in current_fastq:
+                        tmp_output_file.write(fastq_line)
+                else:
+                    name, info = read_name(current_fastq[0].rstrip().decode())
+                    seq = current_fastq[1].rstrip()
+                    qual = current_fastq[3].rstrip()
+                    seqs = split_at_ligation_junction(seq.decode(), ligation_patterns)
 
-                        qualities = []
-                        current_pos = 0
-                        for s in seqs:
-                            qualities.append(qual[current_pos:current_pos+len(s)])
-                            current_pos += len(s)
+                    qualities = []
+                    current_pos = 0
+                    for s in seqs:
+                        qualities.append(qual[current_pos:current_pos+len(s)])
+                        current_pos += len(s)
 
-                        for j in range(len(seqs)):
-                            if len(seqs) > 1:
-                                new_name = '@' + name + '__{}'.format(j)
-                            else:
-                                new_name = '@' + name
-
-                            if info is not None:
-                                new_name += ' ' + info
-                            tmp_output_file.write(new_name.encode('utf-8') + b'\n')
-                            tmp_output_file.write(seqs[j].encode('utf-8') + b'\n')
-                            tmp_output_file.write(b'+\n')
-                            tmp_output_file.write(qualities[j] + b'\n')
-                            read_counter += 1
-                    current_fastq = []
-
-                    if line_counter/4 >= batch_size:
-                        tmp_output_file.close()
-                        line_counter = 0
-
-                        if exception_queue is not None:
-                            while True:
-                                try:
-                                    input_queue.put(tmp_output_file.name, True, 5)
-                                    monitor.increment()
-                                    submission_counter += 1
-                                    break
-                                except Full:
-                                    pass
-                                try:
-                                    exc = exception_queue.get(block=False)
-                                except Empty:
-                                    pass
-                                else:
-                                    worker_pool.terminate()
-                                    raise Exception(exc)
+                    for j in range(len(seqs)):
+                        if len(seqs) > 1:
+                            new_name = '@' + name + '__{}'.format(j)
                         else:
-                            input_queue.put(tmp_output_file.name, True, 5)
-                            monitor.increment()
-                            submission_counter += 1
-                        tmp_output_file = tempfile.NamedTemporaryFile(suffix='.fastq', delete=False,
-                                                                      dir=output_folder, mode='w+b')
+                            new_name = '@' + name
+
+                        if info is not None:
+                            new_name += ' ' + info
+                        tmp_output_file.write(new_name.encode('utf-8') + b'\n')
+                        tmp_output_file.write(seqs[j].encode('utf-8') + b'\n')
+                        tmp_output_file.write(b'+\n')
+                        tmp_output_file.write(qualities[j] + b'\n')
+                current_fastq = []
+                batch_counter += 1
+
+                if batch_counter >= batch_size:
+                    tmp_output_file.close()
+                    batch_counter = 0
+                    _submit_batch(tmp_output_file.name, input_queue, monitor,
+                                  exception_queue, worker_pool)
+                    submission_counter += 1
+                    tmp_output_file = _new_batch_file(output_folder)
+
+        if any(line.strip() != b'' for line in current_fastq):
+            logger.warning("The last FASTQ record in {} is incomplete and "
+                           "is not mapped".format(fastq_file))
+
         tmp_output_file.close()
-        if line_counter > 0:
-            input_queue.put(tmp_output_file.name, True)
-            monitor.increment()
+        if batch_counter > 0:
+            _submit_batch(tmp_output_file.name, input_queue, monitor,
+                          exception_queue, worker_pool)
             submission_counter += 1
+        else:
+            os.remove(tmp_output_file.name)
     except Exception:
         import sys
         stacktrace = "".join(traceback.format_exception(*sys.exc_info()))
@@ -786,8 +817,8 @@ def _fastq_to_queue(fastq_file, output_folder, batch_size, input_queue, monitor,
     finally:
         if tmp_output_file is not None and not tmp_output_file.closed:
             tmp_output_file.close()
-    logger.debug("Submitted {} FASTQ chunks".format(submission_counter))
-    monitor.set_submitting(False)
+        logger.debug("Submitted {} FASTQ chunks".format(submission_counter))
+        monitor.set_submitting(False)
 
 
 def _resubmissions_to_queue(resubmission_queue, output_folder, batch_size,
@@ -796,6 +827,9 @@ def _resubmissions_to_queue(resubmission_queue, output_folder, batch_size,
                             exception_queue=None, worker_pool=None):
     """
     Collect resubmission files, process the FASTQ, and resubmit to input queue.
+
+    Runs until every submitted batch has been mapped and all reads that
+    could be trimmed further have been resubmitted.
 
     :param resubmission_queue: queue for resubmission files
     :param output_folder: output folder (tmp)
@@ -813,13 +847,38 @@ def _resubmissions_to_queue(resubmission_queue, output_folder, batch_size,
     tmp_output_file = None
     read_counter = 0
     try:
-        tmp_output_file = tempfile.NamedTemporaryFile(suffix='.fastq', delete=False,
-                                                      dir=output_folder, mode='w+b')
+        tmp_output_file = _new_batch_file(output_folder)
 
-        while monitor.is_submitting() or collected_resubmits < monitor.value():
+        while True:
+            # are mapping results of submitted batches still to come?
+            # (is_submitting must be checked first: once it is False, the value is final
+            # apart from batches submitted by this thread)
+            outstanding = monitor.is_submitting() or collected_resubmits < monitor.value()
+
+            # submit trimmed reads before the batch is full if no more results
+            # are expected, or if mapping workers are waiting for input
+            if read_counter > 0 and (not outstanding or
+                                     (monitor.workers_idle() and not monitor.is_submitting() and
+                                      resubmission_queue.empty())):
+                logger.debug("Resubmitting {} reads before the batch is full".format(read_counter))
+                tmp_output_file.close()
+                read_counter = 0
+                _submit_batch(tmp_output_file.name, input_queue, monitor,
+                              exception_queue, worker_pool)
+                tmp_output_file = _new_batch_file(output_folder)
+                continue
+
+            if not outstanding:
+                break
+
             logger.debug("Status: {}/{}".format(collected_resubmits, monitor.value()))
             monitor.set_resubmitting(False)
-            resubmission_file = resubmission_queue.get(block=True)
+            # wait with a timeout: the submission thread may finish without
+            # submitting another batch, so that no further results arrive
+            try:
+                resubmission_file = resubmission_queue.get(block=True, timeout=1)
+            except Empty:
+                continue
             monitor.set_resubmitting(True)
             logger.debug('Got resubmission file {}'.format(resubmission_file))
 
@@ -828,61 +887,34 @@ def _resubmissions_to_queue(resubmission_queue, output_folder, batch_size,
                 continue
 
             with io.open(resubmission_file) as f:
-
                 current_fastq = []
-                for i, line in enumerate(f):
+                for line in f:
                     current_fastq.append(line.rstrip())
+                    if len(current_fastq) < 4:
+                        continue
+                    record, current_fastq = current_fastq, []
 
-                    if i % 4 == 3:  # FASTQ record is complete
-                        try:
-                            new_fastq = _trim_read(current_fastq, step_size=step_size,
-                                                   min_size=min_size, front=trim_front)
-                        except ValueError:
-                            continue
+                    try:
+                        new_fastq = _trim_read(record, step_size=step_size,
+                                               min_size=min_size, front=trim_front)
+                    except ValueError:  # read cannot be trimmed further
+                        continue
 
-                        if len(new_fastq[1]) != len(current_fastq[1]):
-                            for fastq_line in new_fastq:
-                                new_line = fastq_line + '\n'
-                                new_line = new_line.encode('utf-8')
-                                tmp_output_file.write(new_line)
-                            read_counter += 1
-                        current_fastq = []
+                    if len(new_fastq[1]) == len(record[1]):
+                        continue
 
-                        if read_counter >= batch_size:
-                            logger.debug("Resubmitting because batch is full ({})".format(read_counter))
-                            tmp_output_file.close()
-                            read_counter = 0
+                    for fastq_line in new_fastq:
+                        tmp_output_file.write((fastq_line + '\n').encode('utf-8'))
+                    read_counter += 1
 
-                            if exception_queue is not None:
-                                while True:
-                                    try:
-                                        input_queue.put(tmp_output_file.name, True, 5)
-                                        monitor.increment()
-                                        break
-                                    except Full:
-                                        pass
-                                    try:
-                                        exc = exception_queue.get(block=False)
-                                    except Empty:
-                                        pass
-                                    else:
-                                        worker_pool.terminate()
-                                        raise Exception(exc)
-                            else:
-                                input_queue.put(tmp_output_file.name, True)
-                                monitor.increment()
-                            tmp_output_file = tempfile.NamedTemporaryFile(suffix='.fastq', delete=False,
-                                                                          dir=output_folder, mode='w+b')
+                    if read_counter >= batch_size:
+                        logger.debug("Resubmitting because batch is full ({})".format(read_counter))
+                        tmp_output_file.close()
+                        read_counter = 0
+                        _submit_batch(tmp_output_file.name, input_queue, monitor,
+                                      exception_queue, worker_pool)
+                        tmp_output_file = _new_batch_file(output_folder)
             os.remove(resubmission_file)
-
-            if (read_counter > 0 and monitor.workers_idle()
-                    and not monitor.is_submitting() and resubmission_queue.empty()):
-                logger.debug("Resubmitting prematurely ({}) because workers are waiting for input".format(read_counter))
-                tmp_output_file.close()
-                input_queue.put(tmp_output_file.name, True)
-                monitor.increment()
-                tmp_output_file = tempfile.NamedTemporaryFile(suffix='.fastq', delete=False,
-                                                              dir=output_folder, mode='w+b')
     except Exception:
         import sys
         stacktrace = "".join(traceback.format_exception(*sys.exc_info()))
@@ -890,9 +922,10 @@ def _resubmissions_to_queue(resubmission_queue, output_folder, batch_size,
         exception_queue.put(stacktrace)
     finally:
         monitor.set_resubmitting(False)
-        if tmp_output_file is not None and not tmp_output_file.closed:
-            tmp_output_file.close()
-        os.remove(tmp_output_file.name)
+        if tmp_output_file is not None:
+            if not tmp_output_file.closed:
+                tmp_output_file.close()
+            os.remove(tmp_output_file.name)
 
 
 def iterative_mapping(fastq_file, sam_file, mapper, tmp_folder=None, threads=1, min_size=25, step_size=5,
@@ -930,12 +963,12 @@ def iterative_mapping(fastq_file, sam_file, mapper, tmp_folder=None, threads=1, 
     logger.debug('Tmp folder: {}'.format(tmp_folder))
 
     try:
-        mp_manager = mp.Manager()
+        mp_manager = spawn_manager()
         input_queue = mp_manager.Queue(maxsize=threads)
         resubmission_queue = mp_manager.Queue()
         output_queue = mp_manager.Queue()
         exception_queue = mp_manager.Queue()
-        monitor = Monitor()
+        monitor = Monitor(manager=mp_manager)
 
         monitor.set_submitting(True)
 
@@ -967,11 +1000,12 @@ def iterative_mapping(fastq_file, sam_file, mapper, tmp_folder=None, threads=1, 
                 convert_to_bam = True
                 logger.info("Starting to output alignments to intermediate SAM file {}".format(intermediate_sam_file))
 
-            ligation_name_pattern = re.compile(r'(.+)__(\d)+$')
             sam_counter = 0
             with open(intermediate_sam_file, 'w') as o:
-                while (sam_counter < monitor.value() or monitor.is_resubmitting()
-                       or monitor.is_submitting() or not monitor.workers_idle()):
+                # Only the submission threads submit batches. Once both have finished,
+                # the number of batches is final, and every batch has been mapped
+                # (the resubmission thread waits for all of them).
+                while t_sub.is_alive() or t_resub.is_alive() or sam_counter < monitor.value():
                     try:
                         exc = exception_queue.get(block=False)
                     except Empty:
@@ -979,51 +1013,85 @@ def iterative_mapping(fastq_file, sam_file, mapper, tmp_folder=None, threads=1, 
                     else:
                         worker_pool.terminate()
                         raise Exception(exc)
-    
+
                     try:
-                        partial_sam_file = output_queue.get(block=True, timeout=10)
-                        logger.debug('Processing output file {}'.format(partial_sam_file))
-
-                        with open(partial_sam_file, 'r') as f:
-                            for line in f:
-                                if line.startswith('@'):
-                                    if sam_counter == 0:
-                                        o.write(line)
-                                    continue
-
-                                line = line.rstrip()
-                                if line == '':
-                                    continue
-
-                                fields = line.split("\t")
-                                m = ligation_name_pattern.match(fields[0])
-                                if m is not None:
-                                    fields[0] = m.group(1)
-                                    fields[-1] += '\tZL:i:{}'.format(m.group(2))
-
-                                o.write("\t".join(fields) + '\n')
-
-                        os.remove(partial_sam_file)
-
-                        sam_counter += 1
-                        logger.debug('Got {}/{} SAM files'.format(sam_counter, monitor.value()))
+                        partial_sam_file = output_queue.get(block=True, timeout=1)
                     except Empty:
-                        pass
+                        continue
+
+                    logger.debug('Processing output file {}'.format(partial_sam_file))
+                    with open(partial_sam_file, 'r') as f:
+                        for line in f:
+                            if line.startswith('@'):
+                                if sam_counter == 0:
+                                    o.write(line)
+                                continue
+
+                            line = line.rstrip()
+                            if line == '':
+                                continue
+
+                            fields = line.split("\t")
+                            m = _ligation_name_re.match(fields[0])
+                            if m is not None:
+                                fields[0] = m.group(1)
+                                fields[-1] += '\tZL:i:{}'.format(m.group(2))
+
+                            o.write("\t".join(fields) + '\n')
+
+                    os.remove(partial_sam_file)
+
+                    sam_counter += 1
+                    logger.debug('Got {}/{} SAM files'.format(sam_counter, monitor.value()))
+
+                if sam_counter == 0:
+                    logger.warning("No reads found in {}".format(fastq_file))
+                    o.write('@HD\tVN:1.0\n')
 
             t_sub.join()
             t_resub.join()
+
+            # errors after the last output file
+            try:
+                exc = exception_queue.get(block=False)
+            except Empty:
+                pass
+            else:
+                raise Exception(exc)
 
         if convert_to_bam:
             logger.info("Converting intermediate SAM file to BAM ({})".format(sam_file))
             try:
                 pysam.view('-b', '-o', sam_file, intermediate_sam_file, catch_stdout=False)
-                logger.info("Success, removing intermediate.")
-                os.remove(intermediate_sam_file)
-            except pysam.SamtoolsError:
-                logger.error("Could not convert to BAM, but your "
-                             "output is still in {}".format(intermediate_sam_file))
+            except pysam.SamtoolsError as e:
+                kept_sam_file = _keep_sam_file(intermediate_sam_file, sam_file)
+                if kept_sam_file is None:
+                    raise RuntimeError("Could not convert alignments to BAM file {}: {}".format(sam_file, e))
+                raise RuntimeError("Could not convert alignments to BAM file {}: {}. "
+                                   "The alignments are in SAM file {}".format(sam_file, e, kept_sam_file))
+            logger.info("Success, removing intermediate.")
+            os.remove(intermediate_sam_file)
     finally:
         logger.debug(tmp_folder)
         shutil.rmtree(tmp_folder, ignore_errors=True)
 
     return sam_file
+
+
+def _keep_sam_file(sam_file, bam_file):
+    """
+    Move a SAM file next to the BAM file it could not be converted to.
+
+    :return: new path of the SAM file, or None if it could not be moved
+    """
+    base = bam_file[:-4] if bam_file.endswith('.bam') else bam_file
+    target = base + '.sam'
+    try:
+        if os.path.exists(target):
+            fd, target = tempfile.mkstemp(prefix=os.path.basename(base) + '_', suffix='.sam',
+                                          dir=os.path.dirname(os.path.abspath(base)))
+            os.close(fd)
+        shutil.move(sam_file, target)
+    except OSError:
+        return None
+    return target

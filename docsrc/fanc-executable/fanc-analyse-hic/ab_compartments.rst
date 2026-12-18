@@ -103,7 +103,17 @@ you can supply a FASTA file with the genomic sequence to ``fanc compartments`` u
 calculates the average GC content of regions with positive and those with negative eigenvector
 entries. As GC content has previously been shown to correlate well with compartmentalisation,
 the eigenvector is oriented in such a way that negative entries correspond to 'B' (low GC
-content) and positive entries to 'A' (high GC content).
+content) and positive entries to 'A' (high GC content). Chromosome names may differ by a
+"chr" prefix between the matrix and the FASTA file.
+
+The correlation between two regions only uses the O/E values of pixels in which both regions
+have contacts: in sparse matrices, a pixel without contacts carries little information, and
+treating it as either 0 or "as expected" makes the first eigenvector less reliable.
+
+Regions without a correlation profile (unmappable regions, chromosomes excluded with ``-x``)
+get NaN eigenvector values. They are not assigned to a compartment (name "." in the ``-v``
+output), are not part of any domain, and are ignored for GC orientation and the enrichment
+profile.
 
 .. literalinclude:: code/ab_compartments_example_code
     :language: bash
@@ -186,11 +196,12 @@ This is what the plot looks like for the example:
 
 You can customise the enrichment analysis using additional parameters. By default, the
 percentiles for eigenvector binning are chosen at 20, 40, 60, 80, and 100. To choose a
-finer binning, for example, you can use ``-p 10 20 30 40 50 60 70 80 90 100``. The "0"
-percentile is always added automatically. The eigenvector values are not necessarily
+finer binning, for example, you can use ``-p 10 20 30 40 50 60 70 80 90 100``. Each
+percentile is the upper cutoff of one category, and percentiles are calculated over mappable
+regions with an eigenvector value only. The eigenvector values are not necessarily
 centred around 0, which can lead to some unexpected enrichment plots. To force the central
-enrichment matrix bin to 0, and perform separate percentile calculations for values < 0 and
->= 0, use the ``-s 0`` option. Note, however, that this will lead to differences in the
+enrichment matrix bin to 0, and perform separate percentile calculations for values <= 0 and
+> 0, use the ``-s 0`` option. Note, however, that this will lead to differences in the
 number of bins plotted on the left and right side of the matrix.
 
 .. image:: images/fanc_example_1mb.ab_profile_sym.png
@@ -204,4 +215,6 @@ Compartment stength as defined by Flyamer, Gassler, and Imakaev et. al 2017
 (https://pubmed.ncbi.nlm.nih.gov/28355183) can be calculated using 
 ``--compartment-strength <filename>``. It is defined in their supplement as follows
 "[In a 5x5 compartment enrichment map, ] “to calculate the strength of compartment signal, 
-we took the natural logarithm of the AA * BB / AB^2".
+we took the natural logarithm of the AA * BB / AB^2". FAN-C always calculates it from the
+5x5 map of the 20, 40, 60, 80 and 100 percentiles (AA: top 20% of eigenvector values,
+BB: bottom 20%), independent of ``-p`` and ``-s``.

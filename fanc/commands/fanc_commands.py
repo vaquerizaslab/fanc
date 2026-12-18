@@ -200,7 +200,8 @@ def map_parser():
     parser.add_argument(
         '-k', '--max-alignments', dest='max_alignments',
         type=int,
-        help='Maximum number of alignments per read to be reported.'
+        help='Maximum number of alignments per read to be reported '
+             '(Bowtie2 only).'
     )
 
     parser.add_argument(
@@ -259,8 +260,9 @@ def map_parser():
     
     parser.add_argument(
         '--mapper-type', dest='mapper_type',
+        choices=['bowtie2', 'bwa', 'bwa-mem2'],
         help='Manually set mapper type. Currently supported: bowtie2, bwa, and bwa-mem2. '
-             'Not that this is generally auto-detected from the index path.'
+             'Note that this is generally auto-detected from the index path.'
     )
 
     parser.add_argument(
@@ -274,12 +276,76 @@ def map_parser():
     return parser
 
 
+def _temporary_output_file(output_file):
+    """Empty temporary file with the extension of output_file."""
+    with tempfile.NamedTemporaryFile(delete=False, prefix='fanc_',
+                                     suffix=os.path.splitext(output_file)[1]) as f:
+        return f.name
+
+
+def _remove_files(file_names):
+    for file_name in file_names:
+        if file_name is not None and os.path.exists(file_name):
+            os.remove(file_name)
+
+
+def _load_matrix(parser, file_name, **kwargs):
+    """fanc.load with a usage error for files that cannot be loaded."""
+    import fanc
+    try:
+        return fanc.load(file_name, **kwargs)
+    except ValueError as e:
+        parser.error("Cannot load {} ({})".format(file_name, e))
+
+
+def _deepcopy_to_fanc(parser, input_file, output_file, tmp, **kwargs):
+    """Copy any matrix (FAN-C, Cooler, Juicer) into a FAN-C Hic file."""
+    import fanc
+    tmp_files = []
+    try:
+        work_output = output_file
+        if tmp:
+            work_output = _temporary_output_file(output_file)
+            tmp_files.append(work_output)
+            logger.info("Temporary output file: %s" % work_output)
+
+        with _load_matrix(parser, input_file, mode='r', tmpdir=tmp) as mat:
+            mat.deepcopy(fanc.Hic, file_name=work_output, mode='w', **kwargs).close()
+
+        if tmp:
+            shutil.copy(work_output, output_file)
+    finally:
+        _remove_files(tmp_files)
+
+
+def _temporary_input_copy(file_name):
+    """Temporary copy of an input file, keeping '@' notation and Cooler URIs."""
+    from genomic_regions.files import create_temporary_copy
+    from fanc.compatibility.hictk import split_at_notation, split_uri
+    if os.path.exists(file_name):
+        return create_temporary_copy(file_name)
+    name, _, _ = split_at_notation(file_name)
+    path, group = split_uri(name)
+    copy = create_temporary_copy(path)
+    if group is not None:
+        copy += '::' + group
+    return copy + file_name[len(name):]
+
+
+def _input_file_path(file_name):
+    """File path of an input, without '@' notation or Cooler URI group."""
+    from fanc.compatibility.hictk import split_at_notation, split_uri
+    if os.path.exists(file_name):
+        return file_name
+    return split_uri(split_at_notation(file_name)[0])[0]
+
+
 def map(argv, **kwargs):
     parser = map_parser()
     args = parser.parse_args(argv[2:])
 
     # check arguments
-    input_files = args.input
+    input_files = [os.path.expanduser(f) for f in args.input]
     index_path = os.path.expanduser(args.index)
     output_folder = os.path.expanduser(args.output)
 
@@ -295,6 +361,7 @@ def map(argv, **kwargs):
     max_alignments = args.max_alignments
     all_alignments = args.all_alignments
     mapper_type = args.mapper_type
+    split = args.split_fastq
     tmp = args.tmp
 
     if mapper_parallel:
@@ -302,91 +369,66 @@ def map(argv, **kwargs):
     else:
         threads, mapper_threads = args.threads, 1
 
-    if restriction_enzyme is not None:
-        restriction_enzyme = restriction_enzyme.split(",")
-
     import fanc.map as map
-    from fanc.tools.general import mkdir
+    from fanc.tools.general import mapper_index, ligation_site_pattern
     from genomic_regions.files import create_temporary_copy
     from fanc.tools.files import random_name
     from fanc.config import config
     import subprocess
     import tempfile
     import shutil
-    import glob
 
-    additional_arguments = []
-    if memory_map:
-        additional_arguments += ['--mm']
-    if all_alignments:
-        additional_arguments += ['-a']
-    elif max_alignments is not None:
-        additional_arguments += ['-k', str(max_alignments)]
+    if restriction_enzyme is not None:
+        restriction_enzyme = restriction_enzyme.split(",")
+        for enzyme in restriction_enzyme:
+            try:
+                ligation_site_pattern(enzyme)
+            except (AttributeError, ValueError):
+                parser.error("Restriction enzyme '{}' is not recognized".format(enzyme))
 
     if index_path.endswith('.'):
         index_path = index_path[:-1]
 
-    if mapper_type is None:
-        mapper_type = 'bwa'
-        for ending in ('amb', 'ann', 'bwt', 'pac', 'sa'):
-            file_name = index_path + '.{}'.format(ending)
-            if not os.path.isfile(file_name):
-                mapper_type = None
-                break
-    
-    if mapper_type is None:
-        mapper_type = 'bwa-mem2'
-        for ending in ('amb', 'ann', 'bwt.2bit.64', 'pac', '0123'):
-            file_name = index_path + '.{}'.format(ending)
-            if not os.path.isfile(file_name):
-                mapper_type = None
-                break
+    detected_mapper_type, index_files = mapper_index(index_path, mapper_type=mapper_type)
+    if detected_mapper_type is None:
+        if mapper_type is None:
+            raise RuntimeError("Cannot detect mapper type from index "
+                               "(supported are Bowtie2, BWA, and BWA-mem2)")
+        parser.error("Cannot find a {} index at {}".format(mapper_type, index_path))
+    mapper_type = detected_mapper_type
 
-    if mapper_type is None:
-        mapper_type = 'bowtie2'
-        for i in range(1, 5):
-            if not os.path.exists(index_path + '.{}.bt2'.format(i)):
-                mapper_type = None
-                break
-        for i in range(1, 3):
-            if not os.path.exists(index_path + '.rev.{}.bt2'.format(i)):
-                mapper_type = None
-                break
+    if min_quality is None:
+        min_quality = 30 if mapper_type == 'bowtie2' else 3
 
-    if mapper_type is None:
-        raise RuntimeError("Cannot detect mapper type from index (supported are Bowtie2, BWA, and BWA-mem2)")
-    elif min_quality is None:
-        if mapper_type == 'bwa' or mapper_type == 'bwa-mem2':
-            min_quality = 3
-        elif mapper_type == 'bowtie2':
-            min_quality = 30
+    if mapper_type == 'bowtie2':
+        additional_arguments = ['--mm'] if memory_map else []
+        if all_alignments:
+            additional_arguments += ['-a']
+        elif max_alignments is not None:
+            additional_arguments += ['-k', str(max_alignments)]
+    else:
+        if max_alignments is not None:
+            # 'bwa mem -k' is the minimum seed length
+            parser.error("-k is only supported for Bowtie2")
+        additional_arguments = ['-a'] if all_alignments else []
+
+    if split:
+        _map_split_fastq(args, input_files, index_path, output_folder, mapper_type, min_quality)
+        return
 
     index_dir = None
+    mapper = None
     try:
         if tmp:
-            tmp = False
-
             index_dir = tempfile.mkdtemp()
-            index_base = os.path.basename(index_path)
-            if mapper_type == 'bowtie2':
-                for file_name in glob.glob(index_path + '*.bt2'):
-                    shutil.copy(file_name, index_dir)
-            elif mapper_type == 'bwa':
-                index_base = random_name()
-                for ending in ('amb', 'ann', 'bwt', 'pac', 'sa'):
-                    file_name = index_path + '.{}'.format(ending)
-                    shutil.copy(file_name, os.path.join(index_dir, '{}.{}'.format(index_base, ending)))
-            elif mapper_type == 'bwa-mem2':
-                index_base = random_name()
-                for ending in ('amb', 'ann', 'bwt.2bit.64', 'pac', '0123'):
-                    file_name = index_path + '.{}'.format(ending)
-                    shutil.copy(file_name, os.path.join(index_dir, '{}.{}'.format(index_base, ending)))
-
+            # BWA index files must share one prefix, use a fresh one
+            index_base = os.path.basename(index_path) if mapper_type == 'bowtie2' else random_name()
+            for file_name in index_files:
+                suffix = file_name[len(index_path):]
+                shutil.copy(file_name, os.path.join(index_dir, index_base + suffix))
             index_path = os.path.join(index_dir, index_base)
             logger.debug('Index path: {}'.format(index_path))
-            tmp = True
 
-        mapper = None
         if mapper_type == 'bowtie2':
             if iterative:
                 mapper = map.Bowtie2Mapper(index_path, min_quality=min_quality,
@@ -395,106 +437,128 @@ def map(argv, **kwargs):
             else:
                 mapper = map.SimpleBowtie2Mapper(index_path, additional_arguments=additional_arguments,
                                                  threads=mapper_threads)
-        elif mapper_type == 'bwa' or mapper_type == 'bwa-mem2':
+        else:
             mapper_path = config.bwa_path if mapper_type == 'bwa' else config.bwa_mem2_path
-            logger.debug("Using bwa-mem2 at '{}'".format(mapper_path))
-            
+            logger.debug("Using {} at '{}'".format(mapper_type, mapper_path))
+
             if iterative:
                 mapper = map.BwaMapper(index_path, min_quality=min_quality,
+                                       additional_arguments=additional_arguments,
                                        threads=mapper_threads, memory_map=memory_map,
                                        _bwa_path=mapper_path)
             else:
-                mapper = map.SimpleBwaMapper(index_path,
+                mapper = map.SimpleBwaMapper(index_path, additional_arguments=additional_arguments,
                                              threads=mapper_threads, memory_map=memory_map,
                                              _bwa_path=mapper_path)
 
         for input_file in input_files:
-            input_file = os.path.expanduser(input_file)
-            if len(args.input) == 1 and not os.path.isdir(output_folder):
-                output_file = output_folder
-            else:
-                output_folder = mkdir(output_folder)
-                basename, extension = os.path.splitext(os.path.basename(input_file))
-                if basename.endswith('.fastq'):
-                    basename = basename[:-6]
-                if basename.endswith('.fq'):
-                    basename = basename[:-3]
-                output_file = os.path.join(output_folder, basename + '.bam')
+            output_file = _map_output_file(input_file, output_folder, len(input_files))
 
-            if not args.split_fastq:
-                original_output_file = output_file
-                try:
-                    if tmp:
-                        tmp = False
-                        input_file = create_temporary_copy(input_file, preserve_extension=True)
-                        tmp_file = tempfile.NamedTemporaryFile(suffix=os.path.splitext(output_file)[1],
-                                                               prefix='fanc_', delete=False)
-                        tmp_file_name = tmp_file.name
-                        output_file = tmp_file_name
-                        tmp = True
+            tmp_files = []
+            success = copy_started = False
+            try:
+                mapping_input, mapping_output = input_file, output_file
+                if tmp:
+                    mapping_input = create_temporary_copy(input_file, preserve_extension=True)
+                    tmp_files.append(mapping_input)
+                    with tempfile.NamedTemporaryFile(suffix=os.path.splitext(output_file)[1],
+                                                     prefix='fanc_', delete=False) as tmp_file:
+                        mapping_output = tmp_file.name
+                    tmp_files.append(mapping_output)
 
-                    logger.info("Starting mapping for {}".format(input_file))
-                    map.iterative_mapping(input_file, output_file, mapper, threads=threads,
-                                          min_size=min_size, step_size=step_size, batch_size=batch_size,
-                                          trim_front=trim_front, restriction_enzyme=restriction_enzyme)
-                    logger.debug("Mapping complete")
-                finally:
-                    if tmp:
-                        logger.debug("Removing tmp files")
-                        os.remove(input_file)
-                        shutil.copy(output_file, original_output_file)
-                        os.remove(output_file)
-                    logger.debug("Closing mapper")
-                    mapper.close()
-            else:
-                from fanc.tools.files import split_fastq, merge_sam, gzip_splitext
-
-                logger.info("Splitting FASTQ files for mapping")
-                if os.path.isdir(output_folder):
-                    split_tmpdir = tempfile.mkdtemp(dir=output_folder)
-                else:
-                    split_tmpdir = tempfile.mkdtemp(dir=os.path.dirname(output_folder))
-                try:
-                    split_fastq_tmpdir = mkdir(os.path.join(split_tmpdir, 'fastq'))
-                    split_sam_tmpdir = mkdir(os.path.join(split_tmpdir, 'sam'))
-                    split_bam_files = []
-                    split_fastq_results = []
-                    for split_file in split_fastq(input_file, split_fastq_tmpdir):
-                        basename = os.path.basename(gzip_splitext(split_file)[0])
-                        split_bam_file = split_sam_tmpdir + '/{}.bam'.format(basename)
-                        split_bam_files.append(split_bam_file)
-
-                        split_command = ['fanc', 'map', split_file, index_path, split_bam_file,
-                                         '-m', str(min_size), '-s', str(step_size), '-t', str(threads),
-                                         '-q', str(min_quality), '-b', str(batch_size)]
-                        if not iterative:
-                            split_command += ['--no-iterative']
-                        if tmp:
-                            split_command += ['-tmp']
-                        if not mapper_parallel:
-                            split_command += ['--fanc-parallel']
-                        if memory_map:
-                            split_command += ['--memory-map']
-                        if trim_front:
-                            split_command += ['--trim-front']
-                        if restriction_enzyme is not None:
-                            split_command += ['--restriction-enzyme', ",".join(restriction_enzyme)]
-
-                        rt = subprocess.call(split_command)
-                        split_fastq_results.append(rt)
-
-                    for rt in split_fastq_results:
-                        if rt != 0:
-                            raise RuntimeError("Mapping had non-zero exit status")
-
-                    logger.info("Merging BAM files into {}".format(output_file))
-                    merge_sam(split_bam_files, output_file, tmp=tmp)
-                finally:
-                    shutil.rmtree(split_tmpdir, ignore_errors=True)
+                logger.info("Starting mapping for {}".format(input_file))
+                map.iterative_mapping(mapping_input, mapping_output, mapper, threads=threads,
+                                      min_size=min_size, step_size=step_size, batch_size=batch_size,
+                                      trim_front=trim_front, restriction_enzyme=restriction_enzyme)
+                if tmp:
+                    copy_started = True
+                    shutil.copy(mapping_output, output_file)
+                success = True
+                logger.debug("Mapping complete")
+            finally:
+                for tmp_file in tmp_files:
+                    if os.path.exists(tmp_file):
+                        os.remove(tmp_file)
+                if not success and copy_started and os.path.exists(output_file):
+                    # partial copy
+                    os.remove(output_file)
     finally:
-        if tmp:
+        if mapper is not None:
+            logger.debug("Closing mapper")
+            mapper.close()
+        if index_dir is not None:
             logger.debug("Removing index dir")
             shutil.rmtree(index_dir, ignore_errors=True)
+
+
+def _map_output_file(input_file, output_folder, n_inputs):
+    """Output path for an input FASTQ: the output itself, or <folder>/<basename>.bam."""
+    from fanc.tools.general import mkdir
+    if n_inputs == 1 and not os.path.isdir(output_folder):
+        return output_folder
+    output_folder = mkdir(output_folder)
+    basename, extension = os.path.splitext(os.path.basename(input_file))
+    if basename.endswith('.fastq'):
+        basename = basename[:-6]
+    if basename.endswith('.fq'):
+        basename = basename[:-3]
+    return os.path.join(output_folder, basename + '.bam')
+
+
+def _map_split_fastq(args, input_files, index_path, output_folder, mapper_type, min_quality):
+    """
+    'fanc map --split-fastq': map chunks of each FASTQ file in separate
+    'fanc map' processes (with the same options) and merge the results.
+    """
+    import subprocess
+    import shutil
+    import tempfile
+    from fanc.tools.general import mkdir
+    from fanc.tools.files import split_fastq, merge_sam, gzip_splitext
+
+    for input_file in input_files:
+        output_file = _map_output_file(input_file, output_folder, len(input_files))
+
+        logger.info("Splitting FASTQ files for mapping")
+        split_tmpdir = tempfile.mkdtemp(dir=os.path.dirname(os.path.abspath(output_file)))
+        try:
+            split_fastq_tmpdir = mkdir(os.path.join(split_tmpdir, 'fastq'))
+            split_sam_tmpdir = mkdir(os.path.join(split_tmpdir, 'sam'))
+            split_bam_files = []
+            for split_file in split_fastq(input_file, split_fastq_tmpdir):
+                basename = os.path.basename(gzip_splitext(split_file)[0])
+                split_bam_file = os.path.join(split_sam_tmpdir, '{}.bam'.format(basename))
+                split_bam_files.append(split_bam_file)
+
+                split_command = ['fanc', 'map', split_file, index_path, split_bam_file,
+                                 '-m', str(args.min_size), '-s', str(args.step_size),
+                                 '-t', str(args.threads), '-q', str(min_quality),
+                                 '-b', str(args.batch_size), '--mapper-type', mapper_type]
+                if not args.iterative:
+                    split_command += ['--no-iterative']
+                if args.tmp:
+                    split_command += ['-tmp']
+                if not args.mapper_parallel:
+                    split_command += ['--fanc-parallel']
+                if args.memory_map:
+                    split_command += ['--memory-map']
+                if args.trim_front:
+                    split_command += ['--trim-front']
+                if args.all_alignments:
+                    split_command += ['-a']
+                elif args.max_alignments is not None:
+                    split_command += ['-k', str(args.max_alignments)]
+                if args.restriction_enzyme is not None:
+                    split_command += ['--restriction-enzyme', args.restriction_enzyme]
+
+                rt = subprocess.call(split_command)
+                if rt != 0:
+                    raise RuntimeError("Mapping had non-zero exit status")
+
+            logger.info("Merging BAM files into {}".format(output_file))
+            merge_sam(split_bam_files, output_file, tmp=args.tmp)
+        finally:
+            shutil.rmtree(split_tmpdir, ignore_errors=True)
 
 
 def fragments_parser():
@@ -545,28 +609,37 @@ def fragments(argv, **kwargs):
     chromosomes = args.chromosomes
 
     from fanc.regions import genome_regions
-    regions = genome_regions(genome_file, re_or_bin_size)
+    genome_regions_object = genome_regions(genome_file, re_or_bin_size)
 
     from fanc.tools.files import write_bed
     import warnings
     from collections import defaultdict
 
-    if chromosomes is not None:
-        chromosomes = chromosomes.split(",")
-        chromosome_regions = defaultdict(list)
-        for region in regions:
-            chromosome_regions[region.chromosome].append(region)
+    try:
+        # GenomicRegion objects (iterating a BED/GFF file object yields
+        # the file's native records)
+        regions = genome_regions_object.regions
 
-        regions = []
-        for chromosome in chromosomes:
-            if chromosome not in chromosome_regions:
-                raise ValueError("Chromosome {} is not found in genome. Please check your chromosome list!")
-            regions += chromosome_regions[chromosome]
+        if chromosomes is not None:
+            chromosomes = chromosomes.split(",")
+            chromosome_regions = defaultdict(list)
+            for region in regions:
+                chromosome_regions[region.chromosome].append(region)
 
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
+            regions = []
+            for chromosome in chromosomes:
+                if chromosome not in chromosome_regions:
+                    raise ValueError("Chromosome {} is not found in genome. Please check "
+                                     "your chromosome list!".format(chromosome))
+                regions += chromosome_regions[chromosome]
 
-        write_bed(output_file, regions)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+
+            write_bed(output_file, regions)
+    finally:
+        if hasattr(genome_regions_object, 'close'):
+            genome_regions_object.close()
 
 
 def sort_sam_parser():
@@ -593,8 +666,7 @@ def sort_sam_parser():
         '-t', '--threads', dest='threads',
         default=1,
         type=int,
-        help='Number of sorting threads (only when sambamba is available). '
-             'Default: %(default)d'
+        help='Number of sorting threads. Default: %(default)d'
     )
     
     parser.add_argument(
@@ -602,7 +674,8 @@ def sort_sam_parser():
         default=True,
         action='store_false',
         help='Do not use sambamba, even when it is available. '
-             'Use pysam instead.'
+             'Use pysam instead. sambamba is only used for BAM input '
+             'and output; if it fails, pysam is used.'
     )
 
     parser.add_argument(
@@ -633,29 +706,30 @@ def sort_sam(argv, **kwargs):
     success = False
     original_input_file = sam_file
     original_output_file = output_file
+    tmp_files = []
     try:
         if tmp:
             tmp = False
             sam_file = create_temporary_copy(sam_file)
+            tmp_files.append(sam_file)
             if output_file is not None:
                 basename, extension = os.path.splitext(output_file)
                 with tempfile.NamedTemporaryFile(delete=False, prefix='fanc_', suffix=extension) as f:
                     output_file = f.name
+                tmp_files.append(output_file)
             tmp = True
-            logger.info("Working in tmp: {}, ".format(sam_file, output_file))
+            logger.info("Working in tmp: {}, {}".format(sam_file, output_file))
 
         output_file = sort_natural_sam(sam_file, output_file, threads=threads, sambamba=use_sambamba)
         success = True
-    finally:
         if tmp:
-            if success:
-                if original_output_file is not None:
-                    shutil.copy(output_file, original_output_file)
-                else:
-                    shutil.copy(output_file, original_input_file)
-            os.remove(sam_file)
-            if os.path.normpath(sam_file) != os.path.normpath(output_file):
-                os.remove(output_file)
+            # without output file, the temporary input copy has been sorted in place
+            shutil.copy(output_file, original_input_file if original_output_file is None
+                        else original_output_file)
+    finally:
+        for tmp_file in tmp_files:
+            if os.path.exists(tmp_file):
+                os.remove(tmp_file)
 
 
 def pairs_parser():
@@ -695,7 +769,7 @@ def pairs_parser():
     )
 
     parser.add_argument(
-        '-r', '--restriction_enzyme',
+        '-r', '--restriction-enzyme', '--restriction_enzyme', dest='restriction_enzyme',
         help='Name of the restriction enzyme used in the '
              'experiment, e.g. HindIII, or MboI. Case-sensitive, '
              'only necessary when --genome is provided as FASTA. '
@@ -779,7 +853,9 @@ def pairs_parser():
     parser.add_argument(
         '-d', '--filter-re-distance', dest='redist',
         type=int,
-        help='Maximum distance for a read to the nearest restriction site. '
+        help='Maximum sum of the distances of both reads (from their 5\' ends) '
+             'to the restriction site each read points towards. '
+             'This approximates the size of the sequenced DNA molecule. '
              'Default: no RE distance filter'
     )
 
@@ -820,7 +896,8 @@ def pairs_parser():
     parser.add_argument(
         '--re-dist-plot', dest='re_dist_plot',
         help='Plot the distribution of restriction site distances '
-             'of all read pairs (sum left and right read).'
+             'of all read pairs (sum left and right read, measured from '
+             'each read\'s 5\' end in the direction it points).'
     )
 
     parser.add_argument(
@@ -925,8 +1002,9 @@ def pairs(argv, **kwargs):
     original_pairs_file = None
     pairs_file = None
     pairs = None
+    regions = None
+    success = False
     try:
-        regions = None
         if 2 <= len(input_files) <= 3:
             if not force_overwrite and os.path.exists(input_files[-1]):
                 parser.error("Output file {} exists! Use -f to force "
@@ -938,7 +1016,7 @@ def pairs(argv, **kwargs):
             logger.info("Getting genome regions (fragments or bins)")
             from fanc.regions import genome_regions
             try:
-                if tmp:
+                if tmp and os.path.isfile(genome_file):
                     tmp = False
                     genome_file = create_temporary_copy(os.path.expanduser(genome_file))
                     tmp_input_files.append(genome_file)
@@ -972,6 +1050,10 @@ def pairs(argv, **kwargs):
             from fanc.tools.general import get_sam_mapper
             bwa = get_sam_mapper(sam1_file) in ['bwa', 'bwa-mem2'] or args.bwa
             logger.info("Using filters appropriate for {}.".format('BWA' if bwa else 'Bowtie2'))
+            if filter_quality is not None and 0 < filter_quality < 1 and not bwa:
+                parser.error("A quality cutoff between 0 and 1 (alignment score fraction) "
+                             "requires BWA alignments. Use a MAPQ cutoff (> 1) for "
+                             "Bowtie2, or --bwa if the files were aligned with BWA.")
 
             from fanc.pairs import BwaMemQualityFilter, BwaMemUniquenessFilter, \
                 UniquenessFilter, ContaminantFilter, QualityFilter, UnmappedFilter
@@ -1020,9 +1102,8 @@ def pairs(argv, **kwargs):
 
             if tmp:
                 tmp = False
-                from genomic_regions.files import create_temporary_copy, create_temporary_output
                 input_file = create_temporary_copy(input_file)
-                tmp_input_files = [input_file]
+                tmp_input_files.append(input_file)
                 original_pairs_file = pairs_file
                 pairs_file = create_temporary_output(pairs_file)
                 tmp = True
@@ -1047,7 +1128,6 @@ def pairs(argv, **kwargs):
             pairs_file = os.path.expanduser(input_files[0])
             if tmp:
                 tmp = False
-                from genomic_regions.files import create_temporary_copy
                 original_pairs_file = pairs_file
                 pairs_file = create_temporary_copy(pairs_file)
                 tmp = True
@@ -1061,25 +1141,33 @@ def pairs(argv, **kwargs):
             pairs.reset_filters()
             pairs.close()
 
-        if (filter_le_auto or filter_inward or filter_outward or filter_re_distance or
-                filter_self_ligations or filter_pcr_duplicates):
+        if (filter_le_auto or filter_inward is not None or filter_outward is not None or
+                filter_re_distance is not None or filter_self_ligations or
+                filter_pcr_duplicates is not None):
             pairs = fanc.load(pairs_file, mode='a')
 
             logger.debug("Preparing read pair filters")
             if filter_le_auto:
-                logger.info("Filtering inward- and outward-facing reads using automatically"
+                logger.info("Filtering inward- and outward-facing reads using automatically "
                             "determined thresholds.")
-                pairs.filter_ligation_products(queue=True)
+                try:
+                    pairs.filter_ligation_products(queue=True)
+                except Exception as e:
+                    if 'Could not automatically detect' not in str(e):
+                        raise
+                    pairs.close()
+                    parser.error("{}. Please set the thresholds manually with "
+                                 "--filter-inward and --filter-outward.".format(e))
             else:
-                if filter_inward:
+                if filter_inward is not None:
                     logger.info("Filtering inward-facing reads at %dbp" % filter_inward)
                     pairs.filter_inward(minimum_distance=filter_inward, queue=True)
 
-                if filter_outward:
+                if filter_outward is not None:
                     logger.info("Filtering outward-facing reads at %dbp" % filter_outward)
                     pairs.filter_outward(minimum_distance=filter_outward, queue=True)
 
-            if filter_re_distance:
+            if filter_re_distance is not None:
                 logger.info("Filtering reads with RE distance > %dbp" % filter_re_distance)
                 pairs.filter_re_dist(filter_re_distance, queue=True)
 
@@ -1087,7 +1175,7 @@ def pairs(argv, **kwargs):
                 logger.info("Filtering self-ligated read pairs")
                 pairs.filter_self_ligated(queue=True)
 
-            if filter_pcr_duplicates:
+            if filter_pcr_duplicates is not None:
                 logger.info("Filtering PCR duplicates, threshold <= %dbp" % filter_pcr_duplicates)
                 pairs.filter_pcr_duplicates(threshold=filter_pcr_duplicates, queue=True)
 
@@ -1143,12 +1231,17 @@ def pairs(argv, **kwargs):
                 plt.close(fig)
 
             pairs.close()
+        success = True
     finally:
-        if tmp:
-            for tmp_input_file in tmp_input_files:
+        if regions is not None and hasattr(regions, 'close'):
+            regions.close()
+        for tmp_input_file in tmp_input_files:
+            if os.path.exists(tmp_input_file):
                 os.remove(tmp_input_file)
-
-            shutil.copy(pairs_file, original_pairs_file)
+        if original_pairs_file is not None and pairs_file is not None and os.path.exists(pairs_file):
+            # temporary working copy: only replace the destination after success
+            if success:
+                shutil.copy(pairs_file, original_pairs_file)
             os.remove(pairs_file)
 
     logger.info("All done.")
@@ -1329,7 +1422,7 @@ def hic_parser():
         '-t', '--threads', dest='threads',
         type=int,
         default=1,
-        help="Number of threads (currently used for binning only)"
+        help="Not used (binning runs in a single process); kept for compatibility"
     )
 
     parser.add_argument(
@@ -1380,7 +1473,7 @@ def hic(argv, **kwargs):
     statistics_plot_file = os.path.expanduser(args.stats_plot) if args.stats_plot is not None else None
     force_overwrite = args.force_overwrite
     reset_filters = args.reset_filters
-    marginals_plot_file = args.marginals_plot
+    marginals_plot_file = os.path.expanduser(args.marginals_plot) if args.marginals_plot is not None else None
     limit_chromosomes = args.chromosomes
     threads = args.threads
     deepcopy = args.deepcopy
@@ -1421,9 +1514,25 @@ def hic(argv, **kwargs):
     if only_interchromosomal:
         whole_matrix = True
 
+    if limit_chromosomes is not None and bin_size is None:
+        parser.error("--chromosomes is only available in conjunction with -b")
+
     import tempfile
+    import numpy as np
     import fanc
     from genomic_regions.files import create_temporary_copy, create_temporary_output
+
+    def temporary_file(suffix='.hic'):
+        f = tempfile.NamedTemporaryFile(suffix=suffix, delete=False)
+        f.close()
+        tmp_input_files.append(f.name)
+        return f.name
+
+    def close_object(obj):
+        # close once: the finally block closes only what is still open
+        obj.close()
+        if obj in open_objects:
+            open_objects.remove(obj)
 
     original_output_file = None
     output_file = None
@@ -1435,26 +1544,14 @@ def hic(argv, **kwargs):
             parser.error("Output file {} exists! Use -f to force "
                          "overwriting it!".format(output_file))
 
-        if tmp:
-            tmp = False
-            output_file = create_temporary_output(output_file)
-            tmp = True
-
     hic_files = []
     pairs_files = []
     tmp_input_files = []
+    open_objects = []
+    success = False
     try:
         for input_file in input_files:
             original_input_file = input_file
-            if tmp:
-                tmp = False
-                if output_file is None:
-                    original_output_file = input_file
-
-                input_file = create_temporary_copy(input_file)
-                tmp_input_files.append(input_file)
-                tmp = True
-
             o = None
             try:
                 o = fanc.load(input_file)
@@ -1477,30 +1574,51 @@ def hic(argv, **kwargs):
                 if o is not None and hasattr(o, 'close'):
                     o.close()
 
+        if output_file is None and (bin_size is not None or downsample is not None or
+                                    subset is not None or deepcopy or len(pairs_files) > 0):
+            parser.error("An output file is required for binning (-b), --downsample, --subset, "
+                         "--deepcopy, and for converting Pairs files. Only filtering and "
+                         "normalisation of a single Hic file can be done in place.")
+
+        if len(hic_files) + len(pairs_files) > 1 and deepcopy:
+            parser.error("Deep copy can only be performed on a single input Hi-C file!")
+
+        if tmp:
+            # work on temporary copies of the inputs and a temporary output
+            input_copies = dict()
+            for f in hic_files + pairs_files:
+                if f not in input_copies:
+                    input_copies[f] = _temporary_input_copy(f)
+                    tmp_input_files.append(_input_file_path(input_copies[f]))
+            hic_files = [input_copies[f] for f in hic_files]
+            pairs_files = [input_copies[f] for f in pairs_files]
+            if output_file is not None:
+                output_file = create_temporary_output(output_file)
+            else:
+                # in place: the copy of the single input is the output
+                original_output_file = input_files[0]
+                output_file = hic_files[0]
+                tmp_input_files.remove(output_file)
+
         if len(pairs_files) > 0:
             logger.info("Converting Pairs files")
 
             for pairs_file in pairs_files:
                 with fanc.load(pairs_file) as pairs:
-                    tmp_output_file = tempfile.NamedTemporaryFile(suffix='.hic', delete=False)
-                    tmp_input_files.append(tmp_output_file.name)
+                    hic_file_name = temporary_file()
                     logger.info("Converting {} to Hic".format(pairs_file))
-                    hic = pairs.to_hic(file_name=tmp_output_file.name)
+                    hic = pairs.to_hic(file_name=hic_file_name)
                     hic.close()
-                    hic_files.append(tmp_output_file.name)
+                    hic_files.append(hic_file_name)
 
         if len(hic_files) > 1:
-            if deepcopy:
-                parser.error("Deep copy can only be performed on a single input Hi-C file!")
             logger.info("Merging {} Hic files into {}".format(len(hic_files), original_output_file))
             hics = []
             try:
                 for hic_file in hic_files:
                     hics.append(fanc.load(hic_file))
 
-                tmp_output_file = tempfile.NamedTemporaryFile(suffix='.hic', delete=False)
-                merged_hic_file = tmp_output_file.name
-                tmp_input_files.append(merged_hic_file)
+                merged_hic_file = temporary_file()
                 merged_hic = fanc.Hic.merge(hics, file_name=merged_hic_file, mode='w')
                 merged_hic.close()
             finally:
@@ -1508,45 +1626,60 @@ def hic(argv, **kwargs):
                     hic.close()
         else:
             if deepcopy:
-                tmp_output_file = tempfile.NamedTemporaryFile(suffix='.hic', delete=False)
-                merged_hic_file = tmp_output_file.name
-                tmp_input_files.append(merged_hic_file)
-                hic = fanc.load(hic_files[0])
-                copy_hic = hic.deepcopy(target_class=fanc.Hic, file_name=merged_hic_file, mode='w')
-                copy_hic.close()
+                merged_hic_file = temporary_file()
+                with fanc.load(hic_files[0]) as hic:
+                    copy_hic = hic.deepcopy(target_class=fanc.Hic, file_name=merged_hic_file, mode='w')
+                    copy_hic.close()
             else:
                 merged_hic_file = hic_files[0]
 
-        if bin_size is not None:
-            merged_hic = fanc.load(merged_hic_file)
-
-            logger.info("Binning Hic file ({})".format(bin_size))
-            if downsample is None and subset is None:
-                output_binned_file = output_file
-            else:
-                f = tempfile.NamedTemporaryFile(delete=False, suffix='.hic')
-                output_binned_file = f.name
-                tmp_input_files.append(output_binned_file)
-            binned_hic = merged_hic.bin(bin_size, file_name=output_binned_file,
-                                        threads=threads, chromosomes=limit_chromosomes)
+        # output of the binning step (or the merged/copied matrix without binning)
+        if downsample is None and subset is None:
+            step_output = output_file
         else:
-            if downsample is None and subset is None and output_file is not None:
-                shutil.copy(merged_hic_file, output_file)
-                merged_hic_file = output_file
+            step_output = temporary_file()
+
+        if bin_size is not None:
+            with fanc.load(merged_hic_file) as merged_hic:
+                logger.info("Binning Hic file ({})".format(bin_size))
+                binned_hic = merged_hic.bin(bin_size, file_name=step_output,
+                                            threads=threads, chromosomes=limit_chromosomes)
+        elif output_file is None or merged_hic_file == output_file:
+            # in place
             binned_hic = fanc.load(merged_hic_file, mode='a')
+        elif step_output == output_file:
+            shutil.copy(merged_hic_file, output_file)
+            binned_hic = fanc.load(output_file, mode='a')
+        else:
+            # downsample or subset read from the input
+            binned_hic = fanc.load(merged_hic_file, mode='r')
+        open_objects.append(binned_hic)
 
         if downsample is not None:
-            downsampled_hic = binned_hic.downsample(downsample, file_name=output_file)
+            downsample_output = output_file if subset is None else temporary_file()
+            downsampled_hic = binned_hic.downsample(downsample, file_name=downsample_output)
+            close_object(binned_hic)
             binned_hic = downsampled_hic
+            open_objects.append(binned_hic)
 
         if subset is not None:
             subset_regions = subset.split(",")
             subset_hic = binned_hic.subset(*subset_regions, file_name=output_file)
+            close_object(binned_hic)
             binned_hic = subset_hic
+            open_objects.append(binned_hic)
 
         if reset_filters:
             logger.info("Resetting all filters")
             binned_hic.reset_filters()
+            if not np.all(binned_hic.bias_vector() == 1):
+                # the biases were calculated on the filtered matrix
+                binned_hic.bias_vector(np.ones(len(binned_hic.regions)))
+                binned_hic._update_mappability()
+                if not do_norm:
+                    warnings.warn("Filters were reset: the normalisation, which was calculated "
+                                  "on the filtered matrix, has been removed. Please normalise "
+                                  "the matrix again (-n).")
 
         filters = []
         if filter_low_coverage_auto:
@@ -1612,7 +1745,6 @@ def hic(argv, **kwargs):
                 if statistics_plot_file is not None:
                     logger.info("Saving statistics...")
                     from fanc.plotting.statistics import summary_statistics_plot
-                    statistics_plot_file = os.path.expanduser(statistics_plot_file)
                     fig, ax = plt.subplots()
                     summary_statistics_plot(statistics, ax=ax)
                     ax.set_ylabel("Non-zero pixels / Positive contacts between region pairs")
@@ -1621,18 +1753,18 @@ def hic(argv, **kwargs):
 
             if marginals_plot_file is not None:
                 from fanc.plotting.statistics import marginals_plot
+                rel_cutoff = 0.1 if filter_low_coverage_auto else filter_low_coverage_relative
                 chromosomes = binned_hic.chromosomes()
                 cols = min(len(chromosomes), 4)
                 rows, remainder = divmod(len(chromosomes), cols)
                 if remainder > 0:
                     rows += 1
-                # fig, axes = plt.subplots(rows, cols)
                 fig = plt.figure(figsize=(cols*2, rows*2))
                 for i, chromosome in enumerate(chromosomes):
                     row, col = divmod(i, cols)
                     ax = plt.subplot2grid((rows, cols), (row, col))
                     marginals_plot(binned_hic, chromosome, lower=filter_low_coverage,
-                                   rel_cutoff=filter_low_coverage_relative, ax=ax)
+                                   rel_cutoff=rel_cutoff, ax=ax)
                     ax.set_title(chromosome)
                 fig.savefig(marginals_plot_file)
                 plt.close(fig)
@@ -1644,17 +1776,25 @@ def hic(argv, **kwargs):
                                  intra_chromosomal=not only_interchromosomal,
                                  restore_coverage=restore_coverage)
 
-        binned_hic.close()
+        close_object(binned_hic)
+        success = True
     finally:
-        if tmp and original_output_file is not None:
-            if output_file is not None:
+        for o in open_objects:
+            try:
+                o.close()
+            except Exception:
+                pass
+
+        if tmp and output_file is not None and output_file != original_output_file:
+            # temporary output: only replace the destination after success
+            if success:
                 shutil.copy(output_file, original_output_file)
+            if os.path.exists(output_file):
                 os.remove(output_file)
-            elif len(tmp_input_files) == 1:
-                shutil.copy(tmp_input_files[0], original_output_file)
 
         for tmp_input_file in tmp_input_files:
-            os.remove(tmp_input_file)
+            if os.path.exists(tmp_input_file):
+                os.remove(tmp_input_file)
 
 
 def from_juicer_parser():
@@ -1670,13 +1810,13 @@ def from_juicer_parser():
 
     parser.add_argument(
         'genome',
-        help='''Path to genome (FASTA, folder with FASTA, hdf5 file)'''
+        help='''Ignored: the regions are read from the .hic file. Kept for 
+                backwards compatibility.'''
     )
 
     parser.add_argument(
         'resolution',
-        type=int,
-        help='''Resolution in base pairs'''
+        help='''Resolution in base pairs (e.g. 100000 or 100kb)'''
     )
 
     parser.add_argument(
@@ -1701,13 +1841,14 @@ def from_juicer_parser():
     parser.add_argument(
         '--juicer-norm', dest='juicer_norm',
         default='NONE',
-        help='''Juicer normalisation method. Default: NONE, 
-                see juicer documentation for alternatives.'''
+        help='''Juicer normalisation (e.g. KR, VC, SCALE), stored as bias vector 
+                of the FAN-C matrix (raw contacts are always copied). 
+                Default: NONE (no biases).'''
     )
 
     parser.add_argument(
         '--juicer-tools-jar', dest='juicer_tools_jar_path',
-        help='Path to juicer jar. You can also specify this in fanc.conf'
+        help='Ignored: juicer_tools is no longer needed. Kept for backwards compatibility.'
     )
 
     parser.add_argument(
@@ -1727,7 +1868,8 @@ def from_juicer(argv, **kwargs):
     output_file = os.path.expanduser(args.output)
     genome_path = os.path.expanduser(args.genome)
     juicer_tools_jar_path = args.juicer_tools_jar_path
-    resolution = args.resolution
+    from fanc.tools.general import str_to_int
+    resolution = str_to_int(args.resolution)
     chromosomes = args.chromosomes
     inter_chromosomal = args.inter_chromosomal
     juicer_norm = args.juicer_norm
@@ -1775,7 +1917,9 @@ def from_txt_parser():
     parser.add_argument(
         'contacts',
         help='Contacts file in sparse matrix format, i.e. each row '
-             'should contain <bin1><tab><bin2><tab><weight>.'
+             'should contain <bin1><tab><bin2><tab><weight>, or a square, '
+             'symmetric matrix (text or .npy). Bins are 0-based region '
+             'indices, or the names in the 4th column of the regions BED.'
     )
 
     parser.add_argument(
@@ -1788,6 +1932,13 @@ def from_txt_parser():
     parser.add_argument(
         'output',
         help='''Output Hic file.'''
+    )
+
+    parser.add_argument(
+        '--format', dest='matrix_format',
+        choices=['sparse', 'square'],
+        help='Format of the contacts file. Default: detected from the first '
+             'line (three fields with integer bins: sparse).'
     )
 
     parser.add_argument(
@@ -1833,7 +1984,8 @@ def from_txt(argv, **kwargs):
         hic = fanc.Hic(file_name=output_file, mode='w')
         hic.add_regions(regions)
 
-        for source, sink, weight in load_contacts(contacts_file, ix_converter=ix_converter):
+        for source, sink, weight in load_contacts(contacts_file, ix_converter=ix_converter,
+                                                  matrix_format=args.matrix_format):
             hic.add_edge_simple(source, sink, weight=weight)
         hic.flush()
         hic.close()
@@ -1850,7 +2002,7 @@ def from_txt(argv, **kwargs):
 
 def to_fanc_parser():
     parser = argparse.ArgumentParser(
-        prog="fanc from-cooler",
+        prog="fanc to-fanc",
         description="Convert a matrix file (Cooler, Juicer) file to FAN-C format."
     )
 
@@ -1893,28 +2045,7 @@ def to_fanc(argv, **kwargs):
     inter_chromosomal = args.inter_chromosomal
     tmp = args.tmp
 
-    import fanc
-    from fanc.tools.general import str_to_int
-
-    tmp_files = []
-    original_output_file = output_file
-    try:
-        if tmp:  # copy file if required
-            tmp = False  # to prevent deleting input file should this be interrupted at this point
-            tmp_file = tempfile.NamedTemporaryFile(delete=False, suffix='.hic')
-            tmp_file.close()
-            output_file = tmp_file.name
-            logger.info("Temporary output file: %s" % output_file)
-            tmp_files = [output_file]
-            tmp = True
-
-        with fanc.load(input_file, mode='r', tmpdir=tmp) as mat:
-            mat.deepcopy(fanc.Hic, file_name=output_file, mode='w', inter_chromosomal=inter_chromosomal)
-    finally:
-        if tmp:
-            shutil.copy(output_file, original_output_file)
-        for tmp_file in tmp_files:
-            os.remove(tmp_file)
+    _deepcopy_to_fanc(parser, input_file, output_file, tmp, inter_chromosomal=inter_chromosomal)
     logger.info("All done.")
     
 
@@ -1955,38 +2086,19 @@ def from_cooler(argv, **kwargs):
     tmp = args.tmp
 
     import fanc
-    from fanc.tools.general import str_to_int
 
     try:
-        import cooler
+        import hictkpy
     except ImportError:
-        parser.error("Cannot import cooler. Install cooler with 'pip install cooler'.")
+        parser.error("Cannot import hictkpy. Install hictkpy with 'pip install hictkpy'.")
 
-    tmp_files = []
-    original_output_file = output_file
-    try:
-        if tmp:  # copy file if required
-            tmp = False  # to prevent deleting input file should this be interrupted at this point
-            tmp_file = tempfile.NamedTemporaryFile(delete=False, suffix='.hic')
-            tmp_file.close()
-            output_file = tmp_file.name
-            logger.info("Temporary output file: %s" % output_file)
-            tmp_files = [output_file]
-            tmp = True
-
-        with fanc.load(input_file, mode='r', tmpdir=tmp) as cool:
-            cool.deepcopy(fanc.Hic, file_name=output_file, mode='w')
-    finally:
-        if tmp:
-            shutil.copy(output_file, original_output_file)
-        for tmp_file in tmp_files:
-            os.remove(tmp_file)
+    _deepcopy_to_fanc(parser, input_file, output_file, tmp)
     logger.info("All done.")
 
 
 def to_cooler_parser():
     parser = argparse.ArgumentParser(
-        prog="fanc hic_to_cooler",
+        prog="fanc to-cooler",
         description="""Convert a binned Hic file into cooler format.
                        See https://github.com/mirnylab/cooler for details.
                        If input Hi-C matrix is uncorrected, the uncorrected matrix is stored.
@@ -2089,28 +2201,26 @@ def to_cooler(argv, **kwargs):
     from fanc.compatibility.cooler import to_cooler
 
     if resolutions is not None:
+        if not multi:
+            parser.error("Resolutions (-r) require a multi-resolution file (do not use -M)")
         resolutions = [str_to_int(r) for r in resolutions]
 
     tmp_files = []
-    original_output_file = output_file
     try:
-        if tmp:  # copy file if required
-            tmp = False  # to prevent deleting input file should this be interrupted at this point
-            tmp_file = tempfile.NamedTemporaryFile(delete=False, suffix='.hic')
-            tmp_file.close()
-            output_file = tmp_file.name
-            logger.info("Temporary output file: %s" % output_file)
-            tmp_files = [output_file]
-            tmp = True
-
-        with fanc.load(input_file, mode='r', tmpdir=tmp) as hic:
-            to_cooler(hic, output_file, balance=norm, multires=multi, resolutions=resolutions,
-                      threads=threads, natural_order=natural_sort, chromosomes=chromosomes)
-    finally:
+        work_output = output_file
         if tmp:
-            shutil.copy(output_file, original_output_file)
-        for tmp_file in tmp_files:
-            os.remove(tmp_file)
+            work_output = _temporary_output_file(output_file)
+            tmp_files.append(work_output)
+            logger.info("Temporary output file: %s" % work_output)
+
+        with _load_matrix(parser, input_file, mode='r', tmpdir=tmp) as hic:
+            to_cooler(hic, work_output, balance=norm, multires=multi, resolutions=resolutions,
+                      threads=threads, natural_order=natural_sort, chromosomes=chromosomes).close()
+
+        if tmp:
+            shutil.copy(work_output, output_file)
+    finally:
+        _remove_files(tmp_files)
     logger.info("All done.")
 
 
@@ -2141,7 +2251,7 @@ def to_juicer_parser():
         action='store_false',
         default=True,
         help='Do not gzip intermediate pairs txt files. Can speed up '
-             'the conversion, but take3s a lot more space on disk.'
+             'the conversion, but takes a lot more space on disk.'
     )
 
     parser.add_argument(
@@ -2179,10 +2289,13 @@ def to_juicer(argv, **kwargs):
 
     pairs = [fanc.load(f, tmpdir=tmp) for f in input_files]
     try:
-        to_juicer(pairs, output_file, resolutions=resolutions,
-                  juicer_tools_jar_path=juicer_tools_jar_path,
-                  gzip_intermediates=gzip_intermediates,
-                  tmp=tmp)
+        with warnings.catch_warnings():
+            # the new file has no normalisation vectors yet
+            warnings.simplefilter('ignore')
+            to_juicer(pairs, output_file, resolutions=resolutions,
+                      juicer_tools_jar_path=juicer_tools_jar_path,
+                      gzip_intermediates=gzip_intermediates,
+                      tmp=tmp).close()
     finally:
         for p in pairs:
             p.close()
@@ -2192,7 +2305,8 @@ def to_juicer(argv, **kwargs):
 def dump_parser():
     parser = argparse.ArgumentParser(
         prog="fanc dump",
-        description='Dump Hic file to txt file(s).'
+        description='Dump Hic file to txt file(s). Regions are written in BED '
+                    'coordinates (0-based starts).'
     )
 
     parser.add_argument(
@@ -2304,17 +2418,21 @@ def dump(argv, **kwargs):
 
     logger.info("Extracting the following matrix region: {} vs {}".format(row_subset_region, col_subset_region))
 
-    original_output_matrix = output_matrix
-    try:
-        if tmp:
-            tmp = False
-            tmp_file = tempfile.NamedTemporaryFile(delete=False, suffix='.mat')
-            tmp_file.close()
-            output_matrix = tmp_file.name
-            logger.info("Temporary output file: {}".format(output_matrix))
-            tmp = True
+    if not sparse and (output_matrix is None or output_regions is None):
+        parser.error("Cannot write a dense matrix (-S) to stdout, must provide "
+                     "both matrix and regions file for output")
 
-        with fanc.load(hic_file, mode='r', tmpdir=tmp) as hic:
+    tmp_files = []
+    try:
+        # with -tmp, an output file is written in a temporary directory
+        # (stdout is written directly)
+        work_output = output_matrix
+        if tmp and output_matrix is not None:
+            work_output = _temporary_output_file(output_matrix)
+            tmp_files.append(work_output)
+            logger.info("Temporary output file: {}".format(work_output))
+
+        with _load_matrix(parser, hic_file, mode='r', tmpdir=tmp) as hic:
             ix_to_chromosome = dict()
             for i, region in enumerate(hic.regions):
                 ix_to_chromosome[region.ix] = region.chromosome
@@ -2335,23 +2453,28 @@ def dump(argv, **kwargs):
                 transform = float
 
             if not sparse:
-                if output_matrix is None or output_regions is None:
-                    raise ValueError("Cannot write matrix to stdout, must provide "
-                                     "both matrix and regions file for output")
                 m = hic.matrix(key=(row_subset_region, col_subset_region), oe=oe, log=log2, norm=norm)
-                np.savetxt(output_matrix, m)
+                if only_intra:
+                    row_chromosomes = np.array([r.chromosome for r in row_regions])
+                    col_chromosomes = np.array([r.chromosome for r in col_regions])
+                    m = np.array(np.ma.getdata(m), dtype=float)
+                    m[row_chromosomes[:, None] != col_chromosomes[None, :]] = 0
+                np.savetxt(work_output, m)
             else:
-                if output_matrix is None:
+                if work_output is None:
                     o = sys.stdout
                 else:
-                    o = open(output_matrix, 'w')
+                    o = open(work_output, 'w')
 
                 try:
                     for edge in hic.edges(key=(row_subset_region, col_subset_region), lazy=True, norm=norm):
-                        source, i = row_regions_dict[edge.source]
-                        sink, j = col_regions_dict[edge.sink]
+                        source_ix, sink_ix = edge.source, edge.sink
+                        if source_ix not in row_regions_dict or sink_ix not in col_regions_dict:
+                            # stored in the other orientation (symmetric matrix)
+                            source_ix, sink_ix = sink_ix, source_ix
+                        source, i = row_regions_dict[source_ix]
+                        sink, j = col_regions_dict[sink_ix]
                         weight = getattr(edge, hic._default_score_field)
-                        source_ix, sink_ix = source.ix, sink.ix
                         source_chromosome, sink_chromosome = ix_to_chromosome[source_ix], ix_to_chromosome[sink_ix]
 
                         if source_chromosome == sink_chromosome:
@@ -2364,9 +2487,10 @@ def dump(argv, **kwargs):
                                 weight /= expected_inter
 
                         if output_regions is None:
+                            # BED coordinates (0-based starts)
                             print("{}\t{}\t{}\t{}\t{}\t{}\t{}".format(
-                                source.chromosome, source.start, source.end,
-                                sink.chromosome, sink.start, sink.end,
+                                source.chromosome, source.start - 1, source.end,
+                                sink.chromosome, sink.start - 1, sink.end,
                                 transform(weight)
                             ), file=o)
                         else:
@@ -2376,27 +2500,27 @@ def dump(argv, **kwargs):
                 except BrokenPipeError:
                     pass
                 finally:
-                    if output_matrix is not None:
+                    if work_output is not None:
                         o.close()
-    finally:
-        if tmp and original_output_matrix is not None:
-            shutil.copy(output_matrix, original_output_matrix)
-            os.remove(output_matrix)
 
-    # write regions to file
+        if work_output != output_matrix:
+            shutil.copy(work_output, output_matrix)
+    finally:
+        _remove_files(tmp_files)
+
+    # write regions to file (BED)
+    def write_regions(file_name, regions):
+        with open(file_name, 'w') as o:
+            for region in regions:
+                o.write("{}\t{}\t{}\n".format(region.chromosome, region.start - 1, region.end))
+
     if output_regions is not None:
         if row_subset_region == col_subset_region:
-            with open(output_regions, 'w') as o:
-                for region in row_regions:
-                    o.write("{}\t{}\t{}\n".format(region.chromosome, region.start, region.end))
+            write_regions(output_regions, row_regions)
         else:
             basepath, extension = os.path.splitext(output_regions)
-            with open(basepath + '_row' + extension, 'w') as o:
-                for region in row_regions:
-                    o.write("{}\t{}\t{}\n".format(region.chromosome, region.start, region.end))
-            with open(basepath + '_col' + extension, 'w') as o:
-                for region in col_regions:
-                    o.write("{}\t{}\t{}\n".format(region.chromosome, region.start, region.end))
+            write_regions(basepath + '_row' + extension, row_regions)
+            write_regions(basepath + '_col' + extension, col_regions)
 
     logger.info("All done.")
 
@@ -2410,7 +2534,8 @@ def pca_parser():
     parser.add_argument(
         'input',
         nargs='+',
-        help='Input Hic files'
+        help='Input Hic files (two or more), or a single PCA results table of an earlier run '
+             'to plot it again (-p).'
     )
 
     parser.add_argument(
@@ -2461,7 +2586,7 @@ def pca_parser():
         '-b', '--background-filter', dest='background_filter',
         type=float,
         help='Minimum fold-enrichment over average inter-chromosomal '
-             'contacts. Default: no filter.'
+             'contacts (of each sample) in at least one sample. Default: no filter.'
     )
 
     parser.add_argument(
@@ -2510,8 +2635,17 @@ def pca_parser():
     parser.add_argument(
         '-v', '--eigenvectors', dest='eigenvectors',
         nargs=2,
+        type=int,
         default=[1, 2],
         help='Which eigenvectors to plot. Default: 1 2'
+    )
+
+    parser.add_argument(
+        '--pseudocount', dest='pseudocount',
+        type=float,
+        help='Pseudocount added to contact strengths for the fold-change '
+             'strategy. Without it, pixels with no contacts in any sample '
+             'cannot be ranked by fold-change and are not used. Default: none'
     )
 
     parser.add_argument(
@@ -2571,6 +2705,7 @@ def pca(argv, **kwargs):
     colors = args.colors
     markers = args.markers
     eigenvectors = args.eigenvectors
+    pseudocount = args.pseudocount
     scale = args.scaling
     force = args.force_overwrite
     tmp = args.tmp
@@ -2580,23 +2715,36 @@ def pca(argv, **kwargs):
     else:
         sample_names = argument_sample_names
 
-    if not force and os.path.exists(output_file):
+    n_samples = len(input_files)
+    if len(input_files) == 1:
+        # a single input is the results table of an earlier run, to plot it again
+        with open(input_files[0], 'rb') as f:
+            is_pca_table = f.readline().startswith(b'sample\t')
+            # one row per sample, then the explained variance
+            n_samples = sum(1 for line in f if line.strip()) - 1
+        if not is_pca_table:
+            parser.error("PCA needs at least two matrices. A single input must be the "
+                         "results table of an earlier 'fanc pca' run (to plot it with -p).")
+        if plot_file is None:
+            parser.error("A single input (PCA results table) can only be plotted: use -p")
+
+    if not force and len(input_files) > 1 and os.path.exists(output_file):
         parser.error("Output file {} already exists, use -f to overwrite!".format(output_file))
 
     if not force and plot_file is not None and os.path.exists(plot_file):
         parser.error("Plot file {} already exists, use -f to overwrite!".format(plot_file))
 
-    if len(sample_names) != len(input_files):
+    if argument_sample_names is not None and len(sample_names) != n_samples:
         parser.error("Number of samples ({}) does not equal number "
-                     "of sample names ({})".format(len(input_files), len(sample_names)))
+                     "of sample names ({})".format(n_samples, len(sample_names)))
 
-    if colors is not None and len(colors) != len(input_files):
+    if colors is not None and len(colors) != n_samples:
         parser.error("Number of samples ({}) does not equal number "
-                     "of colors ({})".format(len(input_files), len(colors)))
+                     "of colors ({})".format(n_samples, len(colors)))
 
-    if markers is not None and len(markers) != len(input_files):
+    if markers is not None and len(markers) != n_samples:
         parser.error("Number of samples ({}) does not equal number "
-                     "of markers ({})".format(len(input_files), len(markers)))
+                     "of markers ({})".format(n_samples, len(markers)))
 
     eigenvectors = [eigenvectors[0] - 1, eigenvectors[1] - 1]
 
@@ -2615,7 +2763,10 @@ def pca(argv, **kwargs):
             pca_info, pca_res = hic_pca(*matrices, sample_size=sample_size, region=sub_region,
                                         strategy=strategy, ignore_zeros=ignore_zeros,
                                         oe_enrichment=expected_filter,
-                                        background_ligation=background_filter,
+                                        background_ligation=background_filter is not None,
+                                        background_enrichment=background_filter
+                                        if background_filter is not None else 1.0,
+                                        pseudocount=pseudocount,
                                         min_distance=min_distance, max_distance=max_distance,
                                         min_libraries_above_background=1,
                                         inter_chromosomal=inter_chromosomal,
@@ -2636,8 +2787,8 @@ def pca(argv, **kwargs):
             import pandas
             import numpy as np
             pca_info = pandas.read_csv(pca_res_file, sep="\t")
-            pca_res = pca_info.iloc[:-1, 1:]
-            variance = pca_info.iloc[-1, 1:]
+            pca_res = np.array(pca_info.iloc[:-1, 1:], dtype=float)
+            variance = np.array(pca_info.iloc[-1, 1:], dtype=float)
 
             if argument_sample_names is None:
                 sample_names = pca_info.iloc[:-1, 0]
@@ -2645,7 +2796,7 @@ def pca(argv, **kwargs):
             import matplotlib
             matplotlib.use("agg")
             from fanc.plotting.statistics import pca_plot
-            fig, ax = pca_plot(np.array(pca_res), variance=variance, names=sample_names,
+            fig, ax = pca_plot(pca_res, variance=variance, names=sample_names,
                                markers=args.markers, colors=args.colors,
                                eigenvectors=eigenvectors)
             ax.set_title("PCA sample size {}".format(sample_size))
@@ -2674,7 +2825,8 @@ def loops_parser():
         nargs='?',
         help='Output file. If input file is already '
              'a FAN-C compatible loops object, filtering '
-             'can also be done in place.'
+             'can also be done in place (with -tmp, the '
+             'input is replaced only after successful filtering).'
     )
 
     parser.add_argument(
@@ -2695,7 +2847,10 @@ def loops_parser():
         '-w', '--neighborhood-width', dest='width',
         type=int,
         help='Width of the investigated area surrounding '
-             'pixels. If not set, will be estimated at p+3'
+             'pixels. If not set, will be estimated from the '
+             'bin size as round(25kb / bin size) + 2 '
+             '(3 at bin sizes of 25kb and above). '
+             'Must be larger than the peak size.'
     )
 
     parser.add_argument(
@@ -2712,9 +2867,21 @@ def loops_parser():
         '-d', '--min-distance', dest='min_dist',
         type=int,
         help='Minimum distance in bins for two loci '
-             'to be considered as loops. Default: peak size. '
+             'to be considered as loops. Pixels closer than '
+             'twice the peak size to the diagonal are never '
+             'tested, so smaller values have no effect. '
              'Set this value higher to exclude loops '
              'close to the diagonal.'
+    )
+
+    parser.add_argument(
+        '--max-distance', dest='max_dist',
+        type=int,
+        help='Maximum distance in bins for two loci '
+             'to be tested as loops. Default: no limit. '
+             'Limiting the distance (e.g. to 2-5Mb) '
+             'greatly reduces the run time on large '
+             'chromosomes.'
     )
 
     parser.add_argument(
@@ -2891,16 +3058,17 @@ def loops_parser():
         '--fdr-sum', dest='fdr_sum',
         type=float,
         help='FDR sum filter for merged peaks. '
-             'Merged peaks where the sum of donut FDR values of '
-             'all constituent pixels is larger than the specified '
-             'cutoff are filtered.'
+             'Merged peaks where the sum of the four neighbourhood '
+             'FDR values of the strongest pixel is larger than the '
+             'specified cutoff are filtered.'
     )
 
     parser.add_argument(
         '-b', '--bedpe', dest='bedpe',
         help='BEDPE output file. When set, merged loops '
              'will be written to this file after all '
-             'filtering steps have completed.'
+             'filtering steps have completed. Requires merged '
+             'peaks (-j, or merged peaks as input).'
     )
 
     parser.add_argument(
@@ -2935,6 +3103,7 @@ def loops(argv, **kwargs):
     width = args.width
     threads = args.threads
     min_dist = args.min_dist
+    max_dist = args.max_dist
 
     mappability_cutoff_global = args.mappability_global_cutoff
     mappability_cutoff_donut = args.mappability_donut_cutoff
@@ -2972,65 +3141,117 @@ def loops(argv, **kwargs):
         parser.error("Output file {} exists! Use -f to force "
                      "overwriting it!".format(output_file))
 
+    if width is not None and peak_size is not None and width <= peak_size:
+        parser.error("The neighborhood width (-w) must be larger than the peak size (-p)")
+
     import fanc
     import fanc.peaks
     import shutil
     from genomic_regions.files import create_temporary_output
 
-    tmp_input_files = []
+    pixel_filters = rh_filter or min_dist is not None or min_observed is not None or any(
+        cutoff is not None for cutoff in (
+            fdr_cutoff_global, fdr_cutoff_donut, fdr_cutoff_horizontal, fdr_cutoff_vertical,
+            fdr_cutoff_lower_left, mappability_cutoff_global, mappability_cutoff_donut,
+            mappability_cutoff_horizontal, mappability_cutoff_vertical, mappability_cutoff_lower_left,
+            enrichment_cutoff_global, enrichment_cutoff_donut, enrichment_cutoff_horizontal,
+            enrichment_cutoff_vertical, enrichment_cutoff_lower_left))
+    merged_filters = remove_singlets or fdr_sum is not None
 
-    original_output_file = output_file
-    if tmp:
-        tmp = False
-        if output_file is not None:
-            output_file = create_temporary_output(output_file)
-        tmp = True
+    tmp_files = []
+    open_objects = []
 
-    matrix = None
+    def temporary_file(suffix='.peaks'):
+        file_name = create_temporary_output(suffix)
+        tmp_files.append(file_name)
+        return file_name
+
+    def load(file_name, mode='r'):
+        o = fanc.load(file_name, mode=mode)
+        open_objects.append(o)
+        return o
+
+    def close(o):
+        open_objects.remove(o)
+        o.close()
+
+    def writable_copy(o, source_file, target_file):
+        """Close o and open a writable copy of source_file at target_file."""
+        close(o)
+        if target_file != source_file:
+            shutil.copy(source_file, target_file)
+        return load(target_file, mode='a')
+
+    publish = None  # (temporary file, destination) after success (-tmp)
     try:
-        matrix = fanc.load(input_file, mode='r', tmpdir=tmp)
+        # the file that is read (a temporary copy with -tmp)
+        source_file = input_file
+        if tmp:
+            source_file = _temporary_input_copy(input_file)
+            tmp_files.append(_input_file_path(source_file))
+
+        try:
+            matrix = load(source_file)
+        except ValueError:
+            parser.error("Cannot load {} (not a Hi-C matrix or FAN-C peaks file)".format(input_file))
         is_rh_peaks = isinstance(matrix, fanc.peaks.RaoPeakInfo)
         is_merged_peaks = isinstance(matrix, fanc.peaks.PeakInfo)
-        is_matrix = isinstance(matrix, fanc.matrix.RegionMatrixContainer)
 
-        if not is_matrix:
+        if not isinstance(matrix, fanc.matrix.RegionMatrixContainer):
             parser.error("Input type {} not supported".format(type(matrix)))
+        is_matrix = not is_rh_peaks and not is_merged_peaks
 
-        if (merge and not is_merged_peaks) or (is_matrix and not is_rh_peaks and not is_merged_peaks):
+        if is_matrix or (merge and not is_merged_peaks):
             if output_file is None:
                 parser.error("Must provide output file when calling or merging peaks!")
 
+        if bedpe_file is not None and not merge and not is_merged_peaks:
+            parser.error("BEDPE export (-b) requires merged peaks: use -j to merge pixels into peaks")
+
+        if is_matrix and chromosomes is not None:
+            unknown = [c for c in chromosomes if c not in matrix.chromosomes()]
+            if len(unknown) > 0:
+                parser.error("Chromosome(s) not found in {}: {}".format(input_file, ", ".join(unknown)))
+
+        # result file (a temporary file with -tmp); without output
+        # file, existing peaks are modified in place
+        if output_file is not None:
+            result_file = output_file
+            if tmp:
+                result_file = temporary_file(os.path.splitext(output_file)[1])
+                publish = (result_file, output_file)
+        else:
+            result_file = source_file
+            if tmp and (pixel_filters if is_rh_peaks else merged_filters):
+                publish = (source_file, input_file)
+
         # perform pixel loop probability estimate
-        ran_peak_calling = False
-        if is_matrix and not is_rh_peaks and not is_merged_peaks:
+        if is_matrix:
             pk = fanc.peaks.RaoPeakCaller(p=peak_size, w_init=width, min_locus_dist=peak_size,
                                           n_processes=threads, slice_size=batch_size,
-                                          cluster=sge, min_mappable_fraction=0.0)
+                                          cluster=sge, min_mappable_fraction=0.0,
+                                          max_locus_dist=max_dist)
             if chromosomes is not None:
                 chromosome_pairs = [(chromosome, chromosome) for chromosome in chromosomes]
             else:
                 chromosome_pairs = None
 
-            if not merge:
-                o = output_file
-            else:
-                o = create_temporary_output('test.peaks')
-                tmp_input_files.append(o)
-
-            peaks = pk.call_peaks(matrix, chromosome_pairs=chromosome_pairs, file_name=o)
-            matrix.close()
+            pixels_file = temporary_file() if merge else result_file
+            peaks = pk.call_peaks(matrix, chromosome_pairs=chromosome_pairs, file_name=pixels_file)
+            open_objects.append(peaks)
+            close(matrix)
             matrix = peaks
             is_rh_peaks = True
-            ran_peak_calling = True
+        elif is_rh_peaks:
+            if merge:
+                if pixel_filters:
+                    # filter a copy: the pixels are only an intermediate result
+                    matrix = writable_copy(matrix, source_file, temporary_file())
+            elif output_file is not None or pixel_filters:
+                matrix = writable_copy(matrix, source_file, result_file)
 
         # filter pixels based on loop probability
-        if is_rh_peaks and not is_merged_peaks:
-            if not ran_peak_calling and not merge and output_file is not None:
-                matrix.close()
-                import shutil
-                shutil.copy(matrix.file.filename, output_file)
-                matrix = fanc.load(output_file, mode='a')
-
+        if is_rh_peaks and pixel_filters:
             filters = []
             if (fdr_cutoff_global is not None or fdr_cutoff_donut is not None or
                     fdr_cutoff_horizontal is not None or fdr_cutoff_lower_left is not None or
@@ -3043,7 +3264,7 @@ def loops(argv, **kwargs):
                                                       fdr_v_cutoff=fdr_cutoff_vertical,
                                                       mask=fdr_mask)
                 filters.append(fdr_filter)
-            
+
             if (mappability_cutoff_global is not None or
                     mappability_cutoff_donut is not None or
                     mappability_cutoff_horizontal is not None or
@@ -3058,7 +3279,7 @@ def loops(argv, **kwargs):
                     mappability_v_cutoff=mappability_cutoff_vertical,
                     mask=mappability_mask)
                 filters.append(mappability_filter)
-                
+
             if (enrichment_cutoff_global is not None or
                     enrichment_cutoff_donut is not None or
                     enrichment_cutoff_horizontal is not None or
@@ -3098,15 +3319,17 @@ def loops(argv, **kwargs):
                 matrix.run_queued_filters()
 
         if merge and not is_merged_peaks:
-            merged_peaks = matrix.merged_peaks(output_file, euclidian_distance=merge_distance)
-            matrix.close()
+            merged_peaks = matrix.merged_peaks(result_file, euclidian_distance=merge_distance)
+            open_objects.append(merged_peaks)
+            close(matrix)
             matrix = merged_peaks
-            is_merged_peaks = True
+        elif is_merged_peaks and (output_file is not None or merged_filters):
+            matrix = writable_copy(matrix, source_file, result_file)
 
-        if is_merged_peaks:
+        if isinstance(matrix, fanc.peaks.PeakInfo):
             filters = []
             if remove_singlets:
-                mask = matrix.add_mask_description('rao', 'Mask singlet peaks'
+                mask = matrix.add_mask_description('rao', 'Mask singlet peaks '
                                                           'with a q-value sum > .02')
                 rao_filter = fanc.peaks.RaoMergedPeakFilter(mask=mask)
                 filters.append(rao_filter)
@@ -3121,20 +3344,23 @@ def loops(argv, **kwargs):
                     matrix.filter(f, queue=True)
                 matrix.run_queued_filters()
 
-        if is_merged_peaks and bedpe_file is not None:
-            logger.info("Exporting to BEDPE")
-            matrix.to_bedpe(bedpe_file)
+            if bedpe_file is not None:
+                logger.info("Exporting to BEDPE")
+                matrix.to_bedpe(bedpe_file)
 
+        close(matrix)
+        if publish is not None:
+            shutil.copy(*publish)
     finally:
-        if matrix is not None:
-            matrix.close()
+        for o in open_objects:
+            try:
+                o.close()
+            except Exception:
+                pass
 
-        for tmp_input_file in tmp_input_files:
-            os.remove(tmp_input_file)
-
-        if tmp and output_file is not None and original_output_file is not None:
-            shutil.copy(output_file, original_output_file)
-            os.remove(output_file)
+        for tmp_file in tmp_files:
+            if os.path.exists(tmp_file):
+                os.remove(tmp_file)
 
 
 def overlap_peaks_parser():
@@ -3182,6 +3408,7 @@ def overlap_peaks(argv, **kwargs):
 
     args = parser.parse_args(argv[2:])
 
+    import fanc
     import fanc.peaks as kn
     from genomic_regions.files import create_temporary_copy
 
@@ -3192,40 +3419,49 @@ def overlap_peaks(argv, **kwargs):
         names = args.names
 
     if len(original_input_paths) < 2:
-        raise ValueError("Need 2 or more inputs.")
+        parser.error("Need 2 or more inputs.")
     if len(names) != len(original_input_paths):
-        raise ValueError("Number of inputs and names is different.")
+        parser.error("Number of inputs ({}) and names ({}) is different.".format(
+            len(original_input_paths), len(names)))
     if len(set(names)) < len(names):
-        raise ValueError("Names not unique.")
+        parser.error("Names not unique ({}). Use -n to name the "
+                     "samples.".format(", ".join(names)))
+    if args.distance is not None and args.distance < 0:
+        parser.error("The distance (-d) must not be negative")
 
-    # copy file if required
-    if args.tmp:
-        logger.info("Copying data to temporary file...")
-        input_paths = [create_temporary_copy(i) for i in original_input_paths]
-    else:
-        input_paths = original_input_paths
-    import fanc
+    tmp_files = []
+    peaks = []
+    merged = dict()
+    try:
+        for path in original_input_paths:
+            if args.tmp:
+                logger.info("Copying data to temporary file...")
+                path = create_temporary_copy(path)
+                tmp_files.append(path)
+            p = fanc.load(path, mode="r")
+            peaks.append(p)
+            if not isinstance(p, kn.PeakInfo):
+                parser.error("{} is not a merged peaks file. Merge pixels into peaks "
+                             "with 'fanc loops -j' first.".format(path))
 
-    peaks = [fanc.load(i, mode="r") for i in input_paths]
+        distance = peaks[0].bin_size * 3 if args.distance is None else args.distance
 
-    if not args.distance:
-        distance = peaks[0].bin_size*3
-    else:
-        distance = args.distance
+        stats, merged = kn.overlap_peaks({n: p for n, p in zip(names, peaks)}, max_distance=distance)
 
-    stats, merged = kn.overlap_peaks({n: p for n, p in zip(names, peaks)}, max_distance=distance)
-
-    if args.tmp:
-        for i in input_paths:
-            os.remove(i)
-
-    output_path = os.path.expanduser(args.output)
-    logger.info("Writing files...")
-    if not os.path.exists(output_path):
-        os.makedirs(output_path)
-    for name_set, peaks in merged.items():
-        peaks.file.copy_file(os.path.join(output_path, "_".join(n for n in names if n in name_set) + ".peaks"), overwrite=True)
-    stats.to_csv(os.path.join(output_path, "stats_" + "_".join(names) + ".tsv"), sep="\t", index=False)
+        output_path = os.path.expanduser(args.output)
+        logger.info("Writing files...")
+        if not os.path.exists(output_path):
+            os.makedirs(output_path)
+        for name_set, overlap in merged.items():
+            overlap.file.copy_file(os.path.join(output_path, "_".join(n for n in names if n in name_set) +
+                                                ".peaks"), overwrite=True)
+        stats.to_csv(os.path.join(output_path, "stats_" + "_".join(names) + ".tsv"), sep="\t", index=False)
+    finally:
+        for p in peaks + list(merged.values()):
+            p.close()
+        for tmp_file in tmp_files:
+            if os.path.exists(tmp_file):
+                os.remove(tmp_file)
 
     logger.info("All done.")
 
@@ -3327,52 +3563,48 @@ def boundaries(argv, **kwargs):
     from fanc.architecture.domains import InsulationScores, InsulationScore, Boundaries
     from fanc.architecture.comparisons import ComparisonScores
 
+    def _write_boundaries(regions, file_name):
+        b = Boundaries.from_insulation_score(regions, min_score=min_score,
+                                             delta_window=delta,
+                                             sub_bin_precision=sub_bin_precision,
+                                             log=log, call_maxima=maxima)
+        try:
+            b.to_bed(file_name)
+        finally:
+            b.close()
+
+    from fanc.matrix import RegionPairsContainer
+
     insulation = None
     try:
         insulation = fanc.load(input_file, mode='r')
+        if isinstance(insulation, RegionPairsContainer):
+            parser.error("Boundaries need insulation scores (fanc insulation) or a region "
+                         "file with scores, not a matrix")
         if isinstance(insulation, InsulationScores) or isinstance(insulation, ComparisonScores):
             if windows is None:
                 windows = insulation.window_sizes
             else:
                 windows = [str_to_int(window) for window in windows.split(",")]
 
-            if len(windows) > 1:
-                for window in windows:
-                    regions = insulation.score_regions(window)
-                    try:
-                        b = Boundaries.from_insulation_score(regions, min_score=min_score,
-                                                            delta_window=delta,
-                                                            sub_bin_precision=sub_bin_precision,
-                                                            log=log, call_maxima=maxima)
-                        regions.close()
-                        b.to_bed('{}_{}b.bed'.format(output_path, human_format(window, lowercase=True)))
-                    finally:
-                        b.close()
-            else:
-                regions = insulation.score_regions(windows[0])
+            for window in windows:
+                if len(windows) > 1:
+                    file_name = '{}_{}b.bed'.format(output_path, human_format(window, lowercase=True))
+                else:
+                    file_name = output_path
+                regions = insulation.score_regions(window)
                 try:
-                    b = Boundaries.from_insulation_score(regions, min_score=min_score,
-                                                        delta_window=delta,
-                                                        sub_bin_precision=sub_bin_precision,
-                                                        log=log, call_maxima=maxima)
-                    b.to_bed(output_path)
+                    _write_boundaries(regions, file_name)
                 finally:
-                    b.close()
+                    regions.close()
 
         elif isinstance(insulation, InsulationScore) or isinstance(insulation, gr.RegionBased):
-            regions = insulation.regions
-            try:
-                b = Boundaries.from_insulation_score(regions, min_score=min_score,
-                                                    delta_window=delta,
-                                                    sub_bin_precision=sub_bin_precision,
-                                                    log=log, call_maxima=maxima)
-                b.to_bed(output_path)
-            finally:
-                b.close()
+            _write_boundaries(insulation.regions, output_path)
         else:
             parser.error("Cannot recognise input file format!")
     finally:
-        if insulation is not None:
+        # BED and other genomic_regions files have nothing to close
+        if insulation is not None and hasattr(insulation, 'close'):
             insulation.close()
 
     logger.info("All done.")
@@ -3488,15 +3720,34 @@ def compare(argv, **kwargs):
     log_matrix = args.log_matrix
     tmp = args.tmp
 
+    if output_format is not None and output_format.lower() not in ('bed', 'bigwig', 'bw', 'gff'):
+        parser.error("Output format (-o) must be one of bed, bigwig, or gff")
+
     import fanc
-    from fanc.architecture.comparisons import FoldChangeMatrix, DifferenceMatrix, NonzeroFilter, \
+
+    matrix1 = fanc.load(input_file1, mode='r')
+    try:
+        matrix2 = fanc.load(input_file2, mode='r')
+    except Exception:
+        if hasattr(matrix1, 'close'):
+            matrix1.close()
+        raise
+    try:
+        _compare(parser, matrix1, matrix2, output_file, scale, comparison, filter_zero,
+                 filter_infinite, output_format, norm, oe, log, log_matrix, tmp)
+    finally:
+        for m in (matrix1, matrix2):
+            if hasattr(m, 'close'):
+                m.close()
+
+
+def _compare(parser, matrix1, matrix2, output_file, scale, comparison, filter_zero,
+             filter_infinite, output_format, norm, oe, log, log_matrix, tmp):
+    from fanc.architecture.comparisons import FoldChangeMatrix, DifferenceMatrix, \
         FoldChangeScores, DifferenceScores, FoldChangeRegions, DifferenceRegions
     from fanc.matrix import RegionMatrixContainer
     from fanc.architecture.domains import RegionScoreParameterTable
     from genomic_regions import RegionBased
-
-    matrix1 = fanc.load(input_file1, mode='r')
-    matrix2 = fanc.load(input_file2, mode='r')
 
     if isinstance(matrix1, RegionMatrixContainer) and isinstance(matrix2, RegionMatrixContainer):
         if filter_zero:
@@ -3516,7 +3767,8 @@ def compare(argv, **kwargs):
                                              log_cmp=log,
                                              ignore_infinite=filter_infinite,
                                              ignore_zeros=filter_zero,
-                                             oe=oe, norm=norm, log=log_matrix)
+                                             log_matrix=log_matrix,
+                                             oe=oe, norm=norm)
         cmp.close()
     elif isinstance(matrix1, RegionScoreParameterTable) and isinstance(matrix2, RegionScoreParameterTable):
         ComparisonScores = None
@@ -3528,7 +3780,7 @@ def compare(argv, **kwargs):
             parser.error("Comparison type -c {} not recognised!".format(comparison))
 
         cmp = ComparisonScores.from_scores(matrix1, matrix2, file_name=output_file,
-                                           tmpdir=tmp, mode='w', log=log)
+                                           tmpdir=tmp, log=log)
         cmp.close()
     elif isinstance(matrix1, RegionBased) and isinstance(matrix2, RegionBased):
         ComparisonRegions = None
@@ -3545,7 +3797,7 @@ def compare(argv, **kwargs):
             output_format = output_format.lower()
             comparison_output = None
         cmp = ComparisonRegions.from_regions(matrix1, matrix2, file_name=comparison_output,
-                                             tmpdir=tmp, mode='w', log=log)
+                                             tmpdir=tmp, log=log)
 
         if output_format == 'bed':
             from fanc.tools.files import write_bed
@@ -3739,9 +3991,10 @@ def insulation_parser():
         '-s', '--subtract-mean', dest='subtract',
         action='store_true',
         default=False,
-        help='Subtract mean instead of dividing by it when "-n" is enabled. '
+        help='Subtract mean instead of dividing by it when normalising. '
              'You probably do not want this, unless you are working with '
-             'log-transformed matrices (e.g. fold-change matrices)'
+             'log-transformed matrices (e.g. fold-change matrices). '
+             'Requires --no-log (-L).'
     )
 
     parser.add_argument(
@@ -3798,6 +4051,10 @@ def insulation(argv, **kwargs):
     if output_format.lower() not in ['insulation_score', 'bed', 'gff', 'bigwig', 'bw']:
         parser.error("Output format must be one of insulation_score, bed, gff, or bigwig!")
 
+    if subtract_mean and normalise and log:
+        parser.error("--subtract-mean (-s) cannot be combined with log-transformation: "
+                     "scores below the mean would become NaN. Add --no-log (-L).")
+
     _domain_scores(parser, input_file, output_file, output_format,
                    'insulation_score', InsulationScores,
                    sub_region=sub_region, tmp=tmp,
@@ -3833,6 +4090,7 @@ def _domain_scores(parser, input_file, output_file, output_format, default_outpu
             sub_output_file = None
 
     scores = None
+    matrix = None
     try:
         matrix = fanc.load(input_file, mode='r')
 
@@ -3879,7 +4137,7 @@ def _domain_scores(parser, input_file, output_file, output_format, default_outpu
                 parser.error("Output file cannot be empty when "
                              "choosing default output format!")
             sub_scores = score_class(
-                parameter_prefix='insulation_',
+                parameter_prefix=scores._parameter_prefix,
                 parameter_values=window_sizes,
                 file_name=sub_output_file, 
                 mode='w',
@@ -3896,6 +4154,8 @@ def _domain_scores(parser, input_file, output_file, output_format, default_outpu
     finally:
         if scores is not None:
             scores.close()
+        if matrix is not None and matrix is not scores:
+            matrix.close()
 
 
 def compartments_parser():
@@ -3991,8 +4251,8 @@ def compartments_parser():
         default=(20.0, 40.0, 60.0, 80.0, 100.0),
         help='Percentiles to use for calculation of the ' 
              'enrichment profile. By default uses '
-             '20, 40, 60, 80, 100. The 0 percentile is '
-             'included by default.'
+             '20, 40, 60, 80, 100. Each percentile is the '
+             'upper cutoff of one category.'
     )
 
     parser.add_argument(
@@ -4004,7 +4264,7 @@ def compartments_parser():
 
     parser.add_argument(
         '-s', '--enrichment-symmetric-at', dest='symmetric_at',
-        type=int,
+        type=float,
         help='Make enrichment profile plot symmetric around this value '
              '(e.g. use 0 to ensure that 0 is in the center of the plot).'
     )
@@ -4045,7 +4305,10 @@ def compartments_parser():
         '--compartment-strength', dest='compartment_strength_file',
         help='File for saving the compartment strength as defined by '
              'Flyamer, Gassler, and Imakaev et. al (2017) '
-             '(https://pubmed.ncbi.nlm.nih.gov/28355183).'
+             '(https://pubmed.ncbi.nlm.nih.gov/28355183): '
+             'log(AA * BB / AB^2), where AA, BB and AB are the mean O/E '
+             'between the top (A) and bottom (B) 20%% of eigenvector '
+             'values. Independent of -p and -s.'
     )
 
     parser.add_argument(
@@ -4121,12 +4384,15 @@ def compartments(argv, **kwargs):
             else:
                 parser.error("Output file {} already exists. Use -f to override!".format(eigenvector_file))
 
-    if matrix_file is not None or enrichment_file is not None:
+    if matrix_file is not None or enrichment_file is not None or compartment_strength_file is not None:
         if output_file is None:
-            parser.error("Need Input matrix for AB compartment profile!")
+            parser.error("The enrichment profile and compartment strength need the Hi-C matrix: "
+                         "pass the Hi-C matrix as first and the AB compartment matrix "
+                         "as second argument!")
 
     import fanc
     import warnings
+    import numpy as np
     from fanc.tools.files import write_bed
     from fanc.matrix import RegionMatrixContainer
     from fanc.architecture.compartments import ABCompartmentMatrix
@@ -4146,10 +4412,14 @@ def compartments(argv, **kwargs):
                              "first argument is already an AB compartment matrix!")
 
             if os.path.exists(output_file) and not recalculate:
-                ab_matrix = fanc.load(output_file)
+                try:
+                    ab_matrix = fanc.load(output_file)
+                except ValueError:
+                    parser.error("Found existing file {}, but it is not an AB compartment matrix. "
+                                 "Use --recalculate to overwrite it.".format(output_file))
                 if not isinstance(ab_matrix, ABCompartmentMatrix):
-                    parser.error("Found existing file {}, but it is not an AB compartment matrix."
-                                 "Use -f to overwrite it.")
+                    parser.error("Found existing file {}, but it is not an AB compartment matrix. "
+                                 "Use --recalculate to overwrite it.".format(output_file))
                 logger.warning("Found existing AB compartment matrix at {}. Will not recalculate - "
                                "use --recalculate to overwrite the existing file!".format(output_file))
             else:
@@ -4162,44 +4432,62 @@ def compartments(argv, **kwargs):
             matrix.close()
             matrix = None
             ab_matrix = fanc.load(input_file, mode='a', tmpdir=tmp)
+            if matrix_file is not None or enrichment_file is not None or \
+                    compartment_strength_file is not None:
+                parser.error("The enrichment profile and compartment strength need the Hi-C "
+                             "matrix: pass the Hi-C matrix as first and the AB compartment "
+                             "matrix as second argument!")
 
-        # calculate eigenvector
+        # calculate eigenvector (genome-wide; -r only restricts the output)
         ev = None
         if eigenvector_file is not None:
             if os.path.exists(eigenvector_file) and not force:
                 ev_regions = fanc.load(eigenvector_file)
                 ev = [r.score for r in ev_regions.regions]
+                if len(ev) != len(ab_matrix.regions):
+                    logger.warning("Existing eigenvector file {} does not cover all regions of "
+                                   "the matrix (written with -r?). Using the eigenvector of the AB "
+                                   "compartment matrix instead.".format(eigenvector_file))
+                    ev = None
             else:
-                ev = ab_matrix.eigenvector(sub_region=region_subset, genome=genome_file,
+                ev = ab_matrix.eigenvector(genome=genome_file,
                                            eigenvector=ev_index, force=recalculate,
                                            exclude_chromosomes=exclude)
                 regions = []
-                for i, region in enumerate(ab_matrix.regions(region_subset)):
+                for region in ab_matrix.regions(region_subset):
                     r = region.copy()
-                    r.score = ev[i]
-                    r.name = 'A' if ev[i] >= 0 else 'B'
+                    r.score = ev[region.ix]
+                    r.name = 'A' if ev[region.ix] >= 0 else 'B' if np.isfinite(ev[region.ix]) else '.'
                     regions.append(r)
                 write_bed(eigenvector_file, regions)
 
         # Calculate domains
         if domains_file is not None:
             domains = ab_matrix.domains(sub_region=region_subset, genome=genome_file,
-                                        eigenvector=ev_index, force=recalculate)
+                                        eigenvector=ev_index, force=recalculate,
+                                        exclude_chromosomes=exclude)
             write_bed(domains_file, domains)
 
+        # vector for the enrichment profile / compartment strength
+        profile_ev = None
+        if not only_gc and (compartment_strength_file is not None or
+                            matrix_file is not None or enrichment_file is not None):
+            profile_ev = ev if ev is not None else \
+                ab_matrix.eigenvector(genome=genome_file, eigenvector=ev_index,
+                                      exclude_chromosomes=exclude)
+
         if compartment_strength_file is not None:
-            import numpy as np
+            # top and bottom 20% of EV values, independent of -p and -s
             m, cutoffs = ab_matrix.enrichment_profile(matrix,
-                                                      percentiles=[0, 20, 40, 60, 80, 100],
+                                                      percentiles=[20, 40, 60, 80, 100],
                                                       per_chromosome=not whole_genome,
                                                       only_gc=only_gc,
-                                                      symmetric_at=symmetric_at,
                                                       exclude_chromosomes=exclude,
-                                                      eigenvector=ev,
+                                                      eigenvector=profile_ev,
                                                       genome=genome_file)
             aa = 2**m[0, 0]
-            bb = 2**m[4, 4]
-            ab = 2**m[0, 4]
+            bb = 2**m[-1, -1]
+            ab = 2**m[0, -1]
             s = np.log((aa * bb) / ab ** 2)
             with open(compartment_strength_file, 'w') as o:
                 o.write("AB-strength\t{}\n".format(s))
@@ -4215,11 +4503,10 @@ def compartments(argv, **kwargs):
                                                       only_gc=only_gc,
                                                       symmetric_at=symmetric_at,
                                                       exclude_chromosomes=exclude,
-                                                      eigenvector=ev,
+                                                      eigenvector=profile_ev,
                                                       genome=genome_file)
 
             if matrix_file is not None:
-                import numpy as np
                 np.savetxt(matrix_file, m)
 
             if enrichment_file is not None:
@@ -4326,58 +4613,43 @@ def expected(argv, **kwargs):
                      "({}) as input files ({})!".format(len(labels), len(input_files)))
 
     expected_values = dict()
-    distances = dict()
-    equal_distances = True
+    bin_size = None
     for label, input_file in zip(labels, input_files):
-        with fanc.load(input_file, mode='a', tmpdir=tmp) as matrix:
+        with _load_matrix(parser, input_file, mode='a', tmpdir=tmp) as matrix:
             if chromosome is not None:
-                expected = matrix.expected_values(force=recalculate, norm=norm, 
+                if chromosome not in matrix.chromosomes():
+                    parser.error("Chromosome {} not found in {}".format(chromosome, input_file))
+                expected = matrix.expected_values(force=recalculate, norm=norm,
                                                   selected_chromosome=chromosome)
             else:
-                expected, _, inter_expected = matrix.expected_values( force=recalculate, norm=norm)
+                expected, _, inter_expected = matrix.expected_values(force=recalculate, norm=norm)
                 logger.info("Inter-chromosomal expected value: {}".format(inter_expected))
-            
+
             if expected is None:
                 parser.error("No expected values found for your settings. Use '--recalculate' to generate them. "
                              "If you are using Juicer files, try setting the '--chromosome', as "
                              "no global expected values are calculated")
 
-            bin_size = matrix.bin_size
-            distance = [i * bin_size for i in range(len(expected))]
+            # one table: all matrices need the same distances
+            if bin_size is None:
+                bin_size = matrix.bin_size
+            elif matrix.bin_size != bin_size:
+                parser.error("Matrices have different bin sizes ({}: {}, {}: {})".format(
+                    labels[0], bin_size, label, matrix.bin_size))
+            if labels[0] in expected_values and len(expected) != len(expected_values[labels[0]]):
+                parser.error("Matrices have different numbers of bins ({}: {}, {}: {}). Use the same "
+                             "chromosomes (or --chromosome) for all matrices.".format(
+                                 labels[0], len(expected_values[labels[0]]), label, len(expected)))
 
             expected_values[label] = expected
-            distances[label] = distance
-
-            equal_d = True
-            for i in range(len(distance)):
-                try:
-                    if distance[i] != distances[labels[0]][i]:
-                        equal_d = False
-                        break
-                except KeyError:
-                    equal_d = False
-                    break
-
-            if not equal_d:
-                equal_distances = False
-                logger.warning("Distances of matrices are not equal. "
-                               "({} vs {}). This may be due to "
-                               "different binning of matrices.".format(labels[0], label))
 
     with open(output_file, 'w') as o:
-        if equal_distances:
-            header = "distance"
+        o.write("\t".join(["distance"] + labels) + "\n")
+        for i in range(len(expected_values[labels[0]])):
+            line = "{}".format(i * bin_size)
             for label in labels:
-                header += "\t{}".format(label)
-            o.write(header + "\n")
-
-            for i in range(len(distances[labels[0]])):
-                line = "{}".format(distances[labels[0]][i])
-                for label in labels:
-                    line += "\t{}".format(expected_values[label][i])
-                o.write(line + "\n")
-        else:
-            logger.warning("Cannot write output file due to unequal distances / bin sizes!")
+                line += "\t{}".format(expected_values[label][i])
+            o.write(line + "\n")
 
     if plot_file is not None:
         import matplotlib
@@ -4385,15 +4657,18 @@ def expected(argv, **kwargs):
         import matplotlib.pyplot as plt
         from fanc.plotting.statistics import distance_decay_plot
 
-        hics = [fanc.load(file_name) for file_name in input_files]
+        hics = []
+        try:
+            for file_name in input_files:
+                hics.append(fanc.load(file_name))
 
-        fig, ax = plt.subplots(figsize=(4, 3), dpi=300)
-        distance_decay_plot(*hics, chromosome=chromosome, norm=norm, ax=ax, labels=labels)
-        fig.savefig(plot_file)
-        plt.close(fig)
-
-        for hic in hics:
-            hic.close()
+            fig, ax = plt.subplots(figsize=(4, 3), dpi=300)
+            distance_decay_plot(*hics, chromosome=chromosome, norm=norm, ax=ax, labels=labels)
+            fig.savefig(plot_file)
+            plt.close(fig)
+        finally:
+            for hic in hics:
+                hic.close()
 
 
 def subset_parser():
@@ -4439,11 +4714,14 @@ def subset(argv, **kwargs):
     output_file = os.path.expanduser(args.output)
     regions = args.regions
 
-    old_hic = fanc.load(input_file, mode='r')
-    if isinstance(old_hic, JuicerHic) or isinstance(old_hic, CoolerHic):
-        parser.error("Cannot use subset on Juicer or Cooler files. Use FAN-C format if you want to subset.")
-    new_hic = old_hic.subset(*regions, file_name=output_file)
-    new_hic.close()
+    with _load_matrix(parser, input_file, mode='r') as old_hic:
+        if isinstance(old_hic, JuicerHic) or isinstance(old_hic, CoolerHic):
+            parser.error("Cannot use subset on Juicer or Cooler files. Use FAN-C format if you want to subset.")
+        for region in regions:
+            if not any(True for _ in old_hic.regions(region)):
+                parser.error("Region {} not found in {}".format(region, input_file))
+        new_hic = old_hic.subset(*regions, file_name=output_file)
+        new_hic.close()
 
 
 def aggregate_parser():
@@ -4512,12 +4790,14 @@ def aggregate_parser():
     parser.add_argument(
         '--loop-strength', dest='loop_strength_file',
         help='Calculate loop strengths and save to file. Only works when providing BEDPE file, '
-             'and Hi-C matrix.'
+             'and Hi-C matrix. Uses a window of --pixels bins (16 by default). '
+             'Loops without a valid window or control get NaN.'
     )
 
     parser.add_argument(
         '--tad-strength', dest='tad_strength_file',
-        help='Calculate tad strengths and save to file. Only works with --tads preset'
+        help='Calculate tad strengths and save to file. Only works with --tads preset. '
+             'TADs whose flanks (one TAD length on either side) leave the chromosome get NaN.'
     )
 
     parser.add_argument(
@@ -4787,6 +5067,8 @@ def aggregate(argv, **kwargs):
     try:
         with fanc.load(input_file, mode='r') as matrix:
             if not isinstance(matrix, AggregateMatrix):
+                if regions_file is None:
+                    parser.error("A regions file (BED, BEDPE, ...) is required to aggregate a matrix")
                 regions = fanc.load(regions_file)
 
                 b = matrix.bin_size
@@ -4818,12 +5100,17 @@ def aggregate(argv, **kwargs):
                                   '+{}b'.format(human_format(right * b))]
 
                     if loop_strength_file is not None:
-                        loop_strengths = loop_strength_by_region_pair(matrix, region_pairs)
+                        # one line per loop (NaN if invalid); 16 pixels unless set explicitly
+                        loop_strength_pixels = args.pixels if args.pixels is not None else 16
+                        loop_strengths = loop_strength_by_region_pair(matrix, region_pairs,
+                                                                      pixels=loop_strength_pixels,
+                                                                      keep_invalid=True)
+                        # BEDPE starts are 0-based; region starts are 1-based
                         with open(loop_strength_file, 'w') as o:
                             for (r1, r2), s in loop_strengths:
                                 o.write("{}\t{}\t{}\t{}\t{}\t{}\t.\t{}\n".format(
-                                    r1.chromosome, r1.start, r1.end,
-                                    r2.chromosome, r2.start, r2.end,
+                                    r1.chromosome, r1.start - 1, r1.end,
+                                    r2.chromosome, r2.start - 1, r2.end,
                                     s
                                 ))
 
@@ -4839,14 +5126,14 @@ def aggregate(argv, **kwargs):
                                                                        cache=cache,
                                                                        region_viewpoint=region_viewpoint)
 
+                        # the window extends by whole bins on either side of the viewpoint bin
+                        half_bins = int(window / 2 / b)
                         if labels is None:
-                            wh = int(window / 2)
-                            labels = ['-{}b'.format(human_format(-wh)), '',
+                            wh = half_bins * b
+                            labels = ['-{}b'.format(human_format(wh)), '',
                                       '+{}b'.format(human_format(wh))]
 
-                        pixels = int(window/b)
-                        if pixels % 2 == 0:
-                            pixels += 1
+                        pixels = 2 * half_bins + 1
                     else:
                         logger.info("Creating aggregate matrix from differently-sized regions")
                         aggregate_matrix = AggregateMatrix.from_regions(matrix, regions.regions,
@@ -4864,11 +5151,13 @@ def aggregate(argv, **kwargs):
 
                         if tad_strength_file is not None:
                             logger.info("Calculating TAD strength")
-                            tad_strengths = tad_strength(matrix, regions.regions)
+                            # one value per region, NaN if its flanks leave the chromosome
+                            tad_strengths = tad_strength(matrix, regions.regions, keep_invalid=True)
+                            # BED starts are 0-based; region starts are 1-based
                             with open(tad_strength_file, 'w') as o:
                                 for s, r in zip(tad_strengths, regions.regions):
                                     o.write("{}\t{}\t{}\t.\t{}\n".format(
-                                        r.chromosome, r.start, r.end,
+                                        r.chromosome, r.start - 1, r.end,
                                         s
                                     ))
             else:
@@ -4895,6 +5184,8 @@ def aggregate(argv, **kwargs):
             warnings.simplefilter("ignore")
             if aggregate_matrix is not None:
                 aggregate_matrix.close()
+            if regions is not None and hasattr(regions, 'close'):
+                regions.close()
 
 
 def stats_parser():
@@ -4957,7 +5248,8 @@ def stats(argv, **kwargs):
 
     def stats(maskable, masked_table):
         import tables as t
-        statistics = maskable.mask_statistics(masked_table)
+        # all filters, including the read filters applied while loading pairs
+        statistics = maskable.filter_statistics()
 
         # calculate total
         if isinstance(masked_table, t.Group):
@@ -4985,74 +5277,41 @@ def stats(argv, **kwargs):
 
             with read(fastq_file, 'r') as f:
                 line_count = sum(1 for _ in f)
-            total_count += line_count/4
+            total_count += line_count // 4
 
             with open(output_file, 'a') as o:
-                o.write("fastq\t{}\tcount\t{}\n".format(fastq_file, line_count/4))
+                o.write("fastq\t{}\tcount\t{}\n".format(fastq_file, line_count // 4))
 
         with open(output_file, 'a') as o:
             o.write("fastq\ttotal\tcount\t{}\n".format(total_count))
 
-    # 2. Pairs statistics
-    if args.pairs is not None:
-        logger.info("Processing Pairs files.")
+    # 2. Pairs and 3. Hic statistics
+    for kind, paths, ending in (('pairs', args.pairs, '.pairs'), ('hic', args.hic, '.hic')):
+        if paths is None:
+            continue
+        logger.info("Processing {} files.".format('Pairs' if kind == 'pairs' else 'Hic'))
         import fanc
-        pairs_files = get_files(args.pairs, ('.pairs',))
-        pairs_summary = defaultdict(int)
-        for pairs_file in pairs_files:
-            logger.info("{}".format(pairs_file))
-            pairs = fanc.load(pairs_file, mode='r')
-            statistics, total = stats(pairs, pairs._pairs)
+        summary = defaultdict(int)
+        for file_name in get_files(paths, (ending,)):
+            logger.info("{}".format(file_name))
+            with fanc.load(file_name, mode='r') as maskable:
+                statistics, total = stats(maskable, maskable._edges)
 
             with open(output_file, 'a') as o:
                 for key in sorted(statistics.keys()):
-                    o.write("pairs\t{}\t{}\t{}\n".format(pairs_file, key, statistics[key]))
-                    pairs_summary[key] += statistics[key]
-
-            with open(output_file, 'a') as o:
-                o.write("pairs\t{}\ttotal\t{}\n".format(pairs_file, total))
-                pairs_summary['total'] += total
-
-            pairs_summary['filtered'] += total - statistics['valid']
-            pairs_summary['remaining'] += statistics['valid']
+                    o.write("{}\t{}\t{}\t{}\n".format(kind, file_name, key, statistics[key]))
+                    summary[key] += statistics[key]
+                o.write("{}\t{}\ttotal\t{}\n".format(kind, file_name, total))
+            summary['total'] += total
+            summary['filtered'] += total - statistics['valid']
+            summary['remaining'] += statistics['valid']
 
         with open(output_file, 'a') as o:
-            for key in sorted(pairs_summary.keys()):
+            for key in sorted(summary.keys()):
                 if key != 'filtered' and key != 'remaining':
-                    o.write("pairs\ttotal\t{}\t{}\n".format(key, pairs_summary[key]))
-            o.write("pairs\ttotal\tfiltered\t{}\n".format(pairs_summary['filtered']))
-            o.write("pairs\ttotal\tremaining\t{}\n".format(pairs_summary['remaining']))
-
-    # 3. Hic statistics
-    if args.hic is not None:
-        logger.info("Processing Hic files.")
-        import fanc
-        hic_files = get_files(args.hic, ('.hic',))
-
-        hic_summary = defaultdict(int)
-        for hic_file in hic_files:
-            logger.info("{}".format(hic_file))
-            hic = fanc.load(hic_file, mode='r')
-            statistics, total = stats(hic, hic._edges)
-
-            with open(output_file, 'a') as o:
-                for key in sorted(statistics.keys()):
-                    o.write("hic\t{}\t{}\t{}\n".format(hic_file, key, statistics[key]))
-                    hic_summary[key] += statistics[key]
-
-            with open(output_file, 'a') as o:
-                o.write("hic\t{}\ttotal\t{}\n".format(hic_file, total))
-                hic_summary['total'] = total
-
-            hic_summary['filtered'] += total - statistics['unmasked']
-            hic_summary['remaining'] += statistics['unmasked']
-
-        with open(output_file, 'a') as o:
-            for key in sorted(hic_summary.keys()):
-                if key != 'filtered' and key != 'remaining':
-                    o.write("hic\ttotal\t{}\t{}\n".format(key, hic_summary[key]))
-            o.write("hic\ttotal\tfiltered\t{}\n".format(hic_summary['filtered']))
-            o.write("hic\ttotal\tremaining\t{}\n".format(hic_summary['remaining']))
+                    o.write("{}\ttotal\t{}\t{}\n".format(kind, key, summary[key]))
+            o.write("{}\ttotal\tfiltered\t{}\n".format(kind, summary['filtered']))
+            o.write("{}\ttotal\tremaining\t{}\n".format(kind, summary['remaining']))
 
 
 def write_config_parser():
@@ -5080,7 +5339,9 @@ def write_config(argv, **kwargs):
     parser = write_config_parser()
 
     args = parser.parse_args(argv[2:])
-    file_name = args.config_file
+    file_name = os.path.expanduser(args.config_file if args.config_file is not None else '~/.fanc.conf')
+    if os.path.exists(file_name) and not args.force:
+        parser.error("Config file {} exists. Use -f to overwrite it.".format(file_name))
 
     from fanc.config import write_default_config
     write_default_config(file_name, overwrite=args.force)
@@ -5088,7 +5349,7 @@ def write_config(argv, **kwargs):
 
 def cis_trans_parser():
     parser = argparse.ArgumentParser(
-        prog="fanc cis_trans",
+        prog="fanc cis-trans",
         description='Calculate cis/trans ratio of this Hi-C object.'
     )
 
@@ -5178,52 +5439,51 @@ def downsample_parser():
 def downsample(argv, **kwargs):
     parser = downsample_parser()
 
-    print("*** fanc downsample is deprecated. Please use fanc hic --downsample instead! ***")
+    logger.warning("fanc downsample is deprecated. Please use fanc hic --downsample instead!")
 
     args = parser.parse_args(argv[2:])
 
-    import os
-    import shutil
     import fanc
-    from genomic_regions.files import create_temporary_copy, create_temporary_output
 
-    hic_file = args.hic
+    hic_file = os.path.expanduser(args.hic)
     tmp = args.tmp
     n = args.n
-    output_file = args.output
+    output_file = os.path.expanduser(args.output)
 
-    original_output_file = None
+    # sample size, fraction, or reference matrix (loaded by Hic.downsample)
+    if os.path.exists(os.path.expanduser(n)):
+        n = os.path.expanduser(n)
+        reference = True
+    else:
+        reference = False
+        try:
+            n = float(n)
+        except ValueError:
+            parser.error("Sample size must be a number, a fraction (< 1), or a "
+                         "reference Hi-C file (got '{}')".format(n))
+        if n <= 0:
+            parser.error("Sample size must be positive")
+
     tmp_files = []
     try:
-
-        if os.path.exists(os.path.expanduser(n)):
-            if tmp:
-                tmp = False
-                n = create_temporary_copy(n)
+        work_output = output_file
+        if tmp:
+            if reference:
+                n = _temporary_input_copy(n)
                 tmp_files.append(n)
-                tmp = True
-            n = fanc.load(n)
-        else:
-            n = float(n)
+            hic_file = _temporary_input_copy(hic_file)
+            tmp_files.append(hic_file)
+            work_output = _temporary_output_file(output_file)
+            tmp_files.append(work_output)
+
+        with _load_matrix(parser, hic_file) as hic:
+            output_hic = hic.downsample(n, file_name=work_output)
+            output_hic.close()
 
         if tmp:
-            tmp = False
-            hic_file = create_temporary_copy(hic_file)
-            tmp_files.append(hic_file)
-            original_output_file = output_file
-            output_file = create_temporary_output(original_output_file)
-            tmp_files.append(output_file)
-            tmp = True
-
-        with fanc.load(hic_file) as hic:
-            output_hic = hic.downsample(n, file_name=output_file)
-            output_hic.close()
+            shutil.copy(work_output, output_file)
     finally:
-        if original_output_file is not None:
-            shutil.copy(output_file, original_output_file)
-
-        for tmp_file in tmp_files:
-            os.remove(tmp_file)
+        _remove_files(tmp_files)
 
 
 def upgrade_parser():
@@ -5276,136 +5536,143 @@ def upgrade(argv, **kwargs):
     import tables
     from fanc.tools.general import RareUpdateProgressBar
 
-    original_output_file = None
     tmp_files = []
-    try:
-        if tmp:
-            tmp = False
-            from genomic_regions.files import create_temporary_copy, create_temporary_output
-            input_file = create_temporary_copy(input_file)
-            tmp_files.append(input_file)
-            original_output_file = output_file
-            output_file = create_temporary_output(output_file)
-            tmp = True
+    open_objects = []
 
-        if not force:
+    def track(o):
+        open_objects.append(o)
+        return o
+
+    try:
+        source_file = input_file
+        if tmp:
+            source_file = _temporary_input_copy(input_file)
+            tmp_files.append(source_file)
+
+        # what kind of upgrade does the file need?
+        try:
+            f = fanc.load(source_file)
+        except (ValueError, TypeError):
+            kind = 'old'  # older FAN-C format, not loadable any more
+        else:
             try:
-                f = fanc.load(input_file)
+                if isinstance(f, LegacyHic):
+                    kind = 'legacy'
+                elif isinstance(f, (fanc.ReadPairs, fanc.Hic)):
+                    kind = 'chromosome_table' if f._chromosomes_info is None else 'current'
+                else:
+                    kind = 'current_other'
+            finally:
                 f.close()
 
-                parser.error("Can already load input file. "
-                             "There does not seem to be a need for an upgrade? "
-                             "You can force an upgrade with -f")
-            except (ValueError, TypeError):
-                pass
+        if kind in ('current', 'current_other') and not force:
+            parser.error("Can already load input file. "
+                         "There does not seem to be a need for an upgrade? "
+                         "You can force an upgrade with -f")
 
-        try:
-            old_fanc = fanc.load(input_file, mode='a')
+        if kind in ('chromosome_table', 'current'):
+            # (re-)create the chromosome table, in place or in a copy
+            target_file = source_file
+            if output_file is not None:
+                target_file = _temporary_output_file(output_file) if tmp else output_file
+                if tmp:
+                    tmp_files.append(target_file)
+                shutil.copy(source_file, target_file)
+            logger.info("Updating chromosome info table")
+            with fanc.load(target_file, mode='a') as upgraded:
+                upgraded._update_chromosomes_info()
+            if tmp:
+                shutil.copy(target_file, output_file if output_file is not None else input_file)
+            return
 
-            if isinstance(old_fanc, LegacyHic):
-                import fanc
+        # all other upgrades write a new file
+        if output_file is None:
+            parser.error("Must provide an output file to upgrade this file to the latest FAN-C version!")
+        work_output = output_file
+        if tmp:
+            work_output = _temporary_output_file(output_file)
+            tmp_files.append(work_output)
 
-                if output_file is None:
-                    raise ValueError("Must provide an output file to upgrade to latest Hi-C version!")
+        if kind == 'legacy':
+            old_fanc = track(fanc.load(source_file, mode='r'))
+            new_hic = track(fanc.Hic(file_name=work_output, mode='w'))
+            new_hic.add_regions(old_fanc.regions)
 
-                new_hic = fanc.Hic(file_name=output_file, mode='w')
-                new_hic.add_regions(old_fanc.regions)
+            # edges() of a LegacyHic applies the biases to the stored (corrected)
+            # weights, so dividing by the squared biases gives raw contacts
+            bv = [row['bias']**2 for row in old_fanc.file.get_node('/', 'node_annot').iterrows()]
 
-                bv = [row['bias']**2 for row in old_fanc.file.get_node('/', 'node_annot').iterrows()]
-
-                with RareUpdateProgressBar(prefix="Upgrade", max_value=len(old_fanc.edges)) as pb:
-                    for i, edge in enumerate(old_fanc.edges(lazy=True)):
-                        source = edge.source
-                        sink = edge.sink
-                        weight = int(np.round(edge.weight / bv[source] / bv[sink]))
-                        new_hic.add_edge_simple(source, sink, weight=weight)
-                        pb.update(i)
-                new_hic.flush(update_mappability=False)
-                new_hic.bias_vector(np.sqrt(bv))
-
-                old_fanc.close()
-                new_hic.close()
-                return
-            elif isinstance(old_fanc, fanc.ReadPairs) or isinstance(old_fanc, fanc.Hic):
-                if old_fanc._chromosomes_info is None:
-                    if output_file is not None:
-                        raise ValueError("Can only do upgrade in place for chromosome table")
-                    logger.info("Updating chromosome info table")
-                    old_fanc._update_chromosomes_info()
-                    old_fanc.close()
-                return
-        except (ValueError, TypeError):
-            pass
-
-        file_based = fanc.FileBased(input_file, mode='r')
-        class_id = file_based.meta._classid
-        logger.info("Detected class ID '{}'".format(class_id))
-
-        target_class = None
-        if class_id == 'ACCESSOPTIMISEDHIC' or class_id == 'HIC':
-            target_class = fanc.Hic
-        elif class_id == 'RAOPEAKINFO':
-            target_class = fanc.RaoPeakInfo
+            with RareUpdateProgressBar(prefix="Upgrade", max_value=len(old_fanc.edges)) as pb:
+                for i, edge in enumerate(old_fanc.edges(lazy=True)):
+                    source = edge.source
+                    sink = edge.sink
+                    weight = int(np.round(edge.weight / bv[source] / bv[sink]))
+                    new_hic.add_edge_simple(source, sink, weight=weight)
+                    pb.update(i)
+            new_hic.flush(update_mappability=False)
+            new_hic.bias_vector(np.sqrt(bv))
         else:
-            parser.error("No suitable upgrade method for {} - "
-                         "please consult the developer!".format(class_id))
+            file_based = track(fanc.FileBased(source_file, mode='r'))
+            class_id = file_based.meta._classid
+            logger.info("Detected class ID '{}'".format(class_id))
 
-        bias = [row['bias'] for row in file_based.file.get_node('/', 'node_annot').iterrows()]
+            target_class = None
+            if class_id == 'ACCESSOPTIMISEDHIC' or class_id == 'HIC':
+                target_class = fanc.Hic
+            elif class_id == 'RAOPEAKINFO':
+                target_class = fanc.RaoPeakInfo
+            else:
+                parser.error("No suitable upgrade method for {} - "
+                             "please consult the developer!".format(class_id))
 
-        regions = []
-        nodes_table = file_based.file.get_node('/', 'nodes')
-        try:
-            region_fields = nodes_table.coldescrs
-        except tables.NoSuchNodeError:
-            nodes_table = nodes_table.regions
-            region_fields = nodes_table.coldescrs
+            bias = [row['bias'] for row in file_based.file.get_node('/', 'node_annot').iterrows()]
 
-        for i, row in enumerate(nodes_table.iterrows()):
-            kwargs = {name: row[name] for name in region_fields.keys()}
-            kwargs['bias'] = bias[i]
-            r = fanc.GenomicRegion(**kwargs)
-            regions.append(r)
+            regions = []
+            nodes_table = file_based.file.get_node('/', 'nodes')
+            try:
+                region_fields = nodes_table.coldescrs
+            except tables.NoSuchNodeError:
+                nodes_table = nodes_table.regions
+                region_fields = nodes_table.coldescrs
 
-        edges_table = file_based.file.get_node('/', 'edges')
-        if isinstance(edges_table, tables.Table):
-            edge_fields = edges_table.coldescrs
-        else:
-            edge_fields = edges_table.chrpair_0_0.coldescrs
+            for i, row in enumerate(nodes_table.iterrows()):
+                kwargs = {name: row[name] for name in region_fields.keys()}
+                kwargs['bias'] = bias[i]
+                r = fanc.GenomicRegion(**kwargs)
+                regions.append(r)
 
-        upgraded_hic = target_class(output_file, mode='w',
-                                    additional_region_fields=region_fields,
-                                    additional_edge_fields=edge_fields)
-        upgraded_hic.add_regions(regions, preserve_attributes=False)
+            edges_table = file_based.file.get_node('/', 'edges')
+            if isinstance(edges_table, tables.Table):
+                edge_fields = edges_table.coldescrs
+                edge_tables = [edges_table]
+            else:
+                edge_fields = edges_table.chrpair_0_0.coldescrs
+                edge_tables = list(edges_table)
 
-        if isinstance(edges_table, tables.Table):
-            for row in edges_table.iterrows():
-                kwargs = {name: row[name] for name in edge_fields.keys()}
-                source = kwargs['source']
-                sink = kwargs['sink']
-                weight = kwargs['weight']
-                # uncorrect matrix
-                uncorrected = weight / bias[source] / bias[sink]
-                kwargs['weight'] = uncorrected
-                edge = fanc.Edge(**kwargs)
-                upgraded_hic.add_edge(edge)
-        else:
-            for table in edges_table:
+            upgraded_hic = track(target_class(work_output, mode='w',
+                                              additional_region_fields=region_fields,
+                                              additional_edge_fields=edge_fields))
+            upgraded_hic.add_regions(regions, preserve_attributes=False)
+
+            for table in edge_tables:
                 for row in table.iterrows():
                     kwargs = {name: row[name] for name in edge_fields.keys()}
-                    source = kwargs['source']
-                    sink = kwargs['sink']
-                    weight = kwargs['weight']
-                    # uncorrect matrix
-                    uncorrected = weight / bias[source] / bias[sink]
-                    kwargs['weight'] = uncorrected
-                    edge = fanc.Edge(**kwargs)
-                    upgraded_hic.add_edge(edge)
-        upgraded_hic.flush()
-    finally:
-        if tmp:
-            if output_file is not None and original_output_file is not None:
-                shutil.copy(output_file, original_output_file)
-                os.remove(output_file)
+                    # stored weights are corrected: weight = raw * bias[source] * bias[sink]
+                    kwargs['weight'] = kwargs['weight'] / bias[kwargs['source']] / bias[kwargs['sink']]
+                    upgraded_hic.add_edge(fanc.Edge(**kwargs))
+            upgraded_hic.flush()
+            if hasattr(upgraded_hic, 'bias_vector'):
+                # keep the normalisation
+                upgraded_hic.bias_vector(np.array(bias))
 
-            for file_name in tmp_files:
-                os.remove(file_name)
+        while open_objects:
+            open_objects.pop().close()
+        if tmp:
+            shutil.copy(work_output, output_file)
+    finally:
+        for o in open_objects:
+            try:
+                o.close()
+            except Exception:
+                pass
+        _remove_files(tmp_files)

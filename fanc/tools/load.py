@@ -1,4 +1,3 @@
-import threading
 import logging
 import warnings
 import os
@@ -9,7 +8,13 @@ import tables
 
 logger = logging.getLogger(__name__)
 
-fanc_access_lock = threading.Lock()
+
+def _open_handlers(file_name):
+    """PyTables file handles currently open for file_name."""
+    try:
+        return set(tables.file._open_files.get_handlers_by_name(file_name))
+    except AttributeError:  # pragma: no cover (PyTables internals)
+        return set()
 
 
 def load(file_name, *args, **kwargs):
@@ -52,6 +57,7 @@ def load(file_name, *args, **kwargs):
     file_name = os.path.expanduser(file_name)
     logger.debug("Searching for file type compatible with {}".format(file_name))
 
+    classid = None
     try:
         logger.debug("Trying FileBased classes")
 
@@ -62,13 +68,28 @@ def load(file_name, *args, **kwargs):
         finally:
             f.close()
         logger.debug("Class ID string: {}".format(classid))
-        cls_ = class_id_dict[classid]
-        logger.debug("Detected {}".format(cls_))
-        return cls_(file_name=file_name, mode=mode, *args, **kwargs)
     except (tables.HDF5ExtError, AttributeError, KeyError) as e:
         logger.debug("Not a FileBased class (exception: {})".format(e))
     except OSError as e:
         logger.debug("Exact filename not found, might still be cooler uri (exception: {})".format(e))
+
+    if classid is not None:
+        # a FAN-C file: errors opening it must not be hidden by the other formats
+        try:
+            cls_ = class_id_dict[classid]
+        except KeyError:
+            raise ValueError("{} is a FAN-C file of unknown type '{}' (written by a "
+                             "different FAN-C version?)".format(file_name, classid))
+        logger.debug("Detected {}".format(cls_))
+        open_before = _open_handlers(file_name)
+        try:
+            return cls_(file_name=file_name, mode=mode, *args, **kwargs)
+        except Exception:
+            # e.g. a file from an older FAN-C version: close what the
+            # constructor opened before it failed
+            for handler in _open_handlers(file_name) - open_before:
+                handler.close()
+            raise
 
     try:
         with warnings.catch_warnings():
@@ -77,7 +98,7 @@ def load(file_name, *args, **kwargs):
         if is_cooler(file_name):
             logger.debug("Cooler file detected")
             return CoolerHic(file_name, *args, **kwargs)
-    except (ImportError, OSError, FileNotFoundError) as e:
+    except (ImportError, OSError) as e:
         logger.debug("Not a Cooler file (exception: {}".format(e))
 
     from fanc.compatibility.juicer import JuicerHic, is_juicer

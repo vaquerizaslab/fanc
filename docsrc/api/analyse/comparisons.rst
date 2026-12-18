@@ -45,9 +45,14 @@ Note that we could also have used ``scale=False`` in this case, to omit scaling 
 depth, but if you are unsure whether your matrices are comparable without scaling it is
 best to leave the setting at its default.
 
-By default, infinite values resulting from a comparison (such as NaN from division by zero)
-are omitted from the output matrix. You can keep them by disabling ``ignore_infinite``.
-If you want to omit comparisons among pixels that are 0 completely, use ``ignore_zeros``.
+By default, infinite values resulting from a comparison (such as inf from division by zero,
+or NaN from 0/0) are omitted from the output matrix. You can keep them by disabling
+``ignore_infinite``. If you want to omit comparisons among pixels that are 0 completely,
+use ``ignore_zeros``. Omitted pixels have no value: :func:`~fanc.architecture.comparisons.ComparisonMatrix.matrix`
+returns them as NaN and masks them. Pixels without contacts in both matrices are the
+comparison of two zeros: 0 for a difference, NaN (masked) for a fold-change and whenever
+``ignore_zeros`` is set. Pixels of regions that are unmappable in either matrix are not
+compared. The two matrices must have identical regions.
 
 We can show the result of the comparison using FAN-C plotting functions:
 

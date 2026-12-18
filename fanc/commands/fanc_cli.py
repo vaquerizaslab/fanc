@@ -1,4 +1,6 @@
-#!/usr/bin/env python
+"""
+The ``fanc`` command line tool (installed as a console script).
+"""
 
 import os.path
 import sys
@@ -8,6 +10,31 @@ from fanc.config import config
 
 import logging
 logger = logging.getLogger('')
+
+
+def _redacted_command(argv):
+    """The command line with the SMTP password replaced by '***'."""
+    redacted = []
+    hide_next = False
+    for arg in argv:
+        if hide_next:
+            redacted.append('***')
+            hide_next = False
+        elif arg == '--smtp-password':
+            redacted.append(arg)
+            hide_next = True
+        elif arg.startswith('--smtp-password='):
+            redacted.append('--smtp-password=***')
+        else:
+            redacted.append(arg)
+    return " ".join(redacted)
+
+
+def _is_command(name):
+    """A subcommand is a public function with a matching <name>_parser."""
+    name = name.replace("-", "_")
+    return (not name.startswith('_') and hasattr(commands, name) and
+            hasattr(commands, name + '_parser') and callable(getattr(commands, name)))
 
 
 class Fanc(object):
@@ -66,15 +93,15 @@ class Fanc(object):
         if args.print_version:
             import fanc
             print(fanc.__version__)
-            exit()
+            sys.exit()
 
-        if args.command is None or not hasattr(commands, args.command.replace("-", "_")):
+        if args.command is None or not _is_command(args.command):
             print('Unrecognized command')
             parser.print_help()
-            exit(1)
+            sys.exit(1)
 
-        # echo parameters back to user
-        fanc_command = " ".join(sys.argv)
+        # echo parameters back to user (without the SMTP password)
+        fanc_command = _redacted_command(sys.argv)
 
         # use dispatch pattern to invoke method with same name
         from datetime import datetime
@@ -90,7 +117,8 @@ class Fanc(object):
 
             fixed_command = args.command.replace("-", "_")
             command = getattr(commands, fixed_command)
-            command([sys.argv[0]] + sys.argv[option_ix:], log_level=log_level, verbosity=verbosity)
+            command([sys.argv[0]] + sys.argv[option_ix:], log_level=log_level, verbosity=verbosity,
+                    log_file=log_file, silent=args.silent)
             disable_signal_traps()
         except Exception:
             if args.email_to_address is not None:
@@ -120,8 +148,12 @@ class Fanc(object):
 
         end_time = datetime.now()
         # echo parameters back to user
-        logger.debug("Finished '{}' in {}".format(" ".join(sys.argv), end_time - start_time))
+        logger.debug("Finished '{}' in {}".format(fanc_command, end_time - start_time))
+
+
+def main():
+    Fanc()
 
 
 if __name__ == '__main__':
-    Fanc()
+    main()

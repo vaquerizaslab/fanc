@@ -1,21 +1,148 @@
+import json
+import os
+
 import tables
 
 import genomic_regions as gr
 from .helpers import vector_enrichment_profile
-from ..matrix import RegionMatrixTable, Edge
+from ..matrix import RegionMatrixTable
 import numpy as np
 from ..tools.general import RareUpdateProgressBar
 from ..config import config
 from ..regions import Genome
 from future.utils import string_types
 try:
-    from Bio.SeqUtils import GC as calculate_gc_content
-except ImportError:
-    from Bio.SeqUtils import gc_fraction as calculate_gc_content
+    from Bio.SeqUtils import gc_fraction as _gc_fraction
+
+    def _gc(sequence):
+        return _gc_fraction(sequence)
+except ImportError:  # BioPython < 1.80
+    from Bio.SeqUtils import GC as _gc_percent
+
+    def _gc(sequence):
+        return _gc_percent(sequence) / 100.
 import warnings
 import logging
 
 logger = logging.getLogger(__name__)
+
+
+def calculate_gc_content(sequence):
+    """
+    GC content of a sequence as a fraction (0-1).
+
+    Ambiguous bases (N) are ignored. Returns NaN for a sequence
+    without any unambiguous base, such as an assembly gap.
+    """
+    if len(sequence) - sequence.upper().count('N') == 0:
+        return np.nan
+    return _gc(sequence)
+
+
+def _genome_chromosome(chromosome, genome_chromosomes):
+    """
+    Name of a matrix chromosome in the genome, allowing for a missing
+    or additional "chr" prefix. None if the chromosome is not found.
+    """
+    if chromosome in genome_chromosomes:
+        return chromosome
+    if chromosome.startswith('chr') and chromosome[3:] in genome_chromosomes:
+        return chromosome[3:]
+    if 'chr{}'.format(chromosome) in genome_chromosomes:
+        return 'chr{}'.format(chromosome)
+    return None
+
+
+def gc_content_vector(regions, genome, exclude_chromosomes=()):
+    """
+    GC content of every region in a region-based object.
+
+    :param regions: A region-based object, such as a
+                    :class:`~fanc.architecture.compartments.ABCompartmentMatrix`
+    :param genome: A :class:`~fanc.regions.Genome` object or a genome string
+                   (see :func:`~fanc.regions.Genome.from_string`). Genomes opened
+                   from a string are closed again.
+    :param exclude_chromosomes: Chromosomes to skip (GC content NaN)
+    :return: :class:`~numpy.ndarray` with the GC content of each region (NaN for
+             excluded or missing chromosomes and for regions without sequence),
+             list of chromosomes not found in the genome
+    """
+    close_genome = False
+    if isinstance(genome, string_types):
+        genome = Genome.from_string(genome, mode='r')
+        close_genome = True
+
+    try:
+        genome_chromosomes = set(genome.chromosomes())
+        gc_content = np.full(len(regions.regions), np.nan)
+        missing = []
+        for chromosome in regions.chromosomes():
+            if chromosome in exclude_chromosomes:
+                continue
+            genome_chromosome = _genome_chromosome(chromosome, genome_chromosomes)
+            if genome_chromosome is None:
+                missing.append(chromosome)
+                continue
+            if genome_chromosome != chromosome:
+                logger.warning("Chromosome {} not found in genome, but found {} - "
+                               "assuming these are the same.".format(chromosome, genome_chromosome))
+            sequence = genome[genome_chromosome].sequence
+            for region in regions.regions(chromosome, lazy=True):
+                gc_content[region.ix] = calculate_gc_content(sequence[region.start - 1:region.end])
+    finally:
+        if close_genome:
+            genome.close()
+
+    return gc_content, missing
+
+
+# memory used by the intermediate matrices of one block of rows in
+# pairwise_correlation_rows (bytes)
+CORRELATION_BLOCK_BYTES = 256 * 1024 ** 2
+
+
+def pairwise_correlation_rows(x, block_rows=None):
+    """
+    Pearson correlation between all rows of a matrix, where each pair
+    of rows only uses the columns in which both rows have a finite value.
+
+    Computed in blocks of rows to bound memory: the full correlation
+    matrix is never held at once.
+
+    :param x: 2D array; NaN marks values to ignore
+    :param block_rows: number of rows per block. Default: as many as fit
+                       into :data:`CORRELATION_BLOCK_BYTES`
+    :return: iterator over (first row index, block of correlation rows)
+    """
+    x = np.asarray(x, dtype=float)
+    n = x.shape[0]
+    if block_rows is None:
+        block_rows = max(1, int(CORRELATION_BLOCK_BYTES // (6 * 8 * max(1, x.shape[0]))))
+
+    present = np.isfinite(x)
+    v = present.astype(float)
+    x0 = np.where(present, x, 0.)
+    x0_squared = x0 * x0
+
+    for start in range(0, n, block_rows):
+        rows = slice(start, min(n, start + block_rows))
+        with np.errstate(divide='ignore', invalid='ignore'):
+            count = v[rows] @ v.T
+            sum_x = x0[rows] @ v.T
+            sum_y = v[rows] @ x0.T
+            cov = x0[rows] @ x0.T - sum_x * sum_y / count
+            var_x = x0_squared[rows] @ v.T - sum_x ** 2 / count
+            var_y = v[rows] @ x0_squared.T - sum_y ** 2 / count
+            corr = cov / np.sqrt(var_x * var_y)
+        # rows/pairs with fewer than two shared values or no variance
+        corr[(count < 2) | ~(var_x > 0) | ~(var_y > 0)] = np.nan
+        yield start, np.clip(corr, -1, 1)
+
+
+def _compartment_label(value):
+    if not np.isfinite(value):
+        return ''
+    return 'A' if value >= 0 else 'B'
 
 
 class ABCompartmentMatrix(RegionMatrixTable):
@@ -47,6 +174,10 @@ class ABCompartmentMatrix(RegionMatrixTable):
         ev = ab.eigenvector(genome="path/to/genome.fa")
         domains = ab.domains(genome="path/to/genome.fa")
 
+    Regions without a correlation profile (unmappable regions, excluded
+    chromosomes) get NaN eigenvector values and are not assigned to
+    a compartment.
+
     Finally, you can calculate an AB compertment enrichment profile using
 
     .. code::
@@ -64,7 +195,7 @@ class ABCompartmentMatrix(RegionMatrixTable):
         RegionMatrixTable.__init__(self, file_name=file_name, mode=mode, tmpdir=tmpdir,
                                    additional_region_fields={
                                        'name': tables.StringCol(1, pos=0),
-                                       'score': tables.Float32Col(pos=1),
+                                       'score': tables.Float64Col(pos=1),
                                    })
         if 'per_chromosome' not in self.meta:
             self.meta['per_chromosome'] = True
@@ -84,6 +215,14 @@ class ABCompartmentMatrix(RegionMatrixTable):
         """
         Generate an AB compartment matrix from a Hi-C object.
 
+        Each entry is the Pearson correlation between the O/E profiles
+        of two regions. Only mappable regions enter the correlation, and
+        each pair of regions only uses the pixels in which both have
+        contacts: a pixel without contacts carries almost no information
+        where few contacts are expected, and would otherwise dominate the
+        correlation of sparse regions. Regions without a correlation
+        profile get no entries.
+
         :param hic: Hi-C object (FAN-C, Juicer, Cooler)
         :param file_name: Path to output file. If not specified, creates file in memory.
         :param tmpdir: Optional. Work in temporary directory until file is closed.
@@ -92,74 +231,119 @@ class ABCompartmentMatrix(RegionMatrixTable):
                                profile on the whole matrix - make sure your normalisation
                                is suitable for this (i.e. whole matrix!)
         :param oe_per_chromosome: Use the expected value vector matching each chromosome.
-                                  Do not modify this unless you know what you are doing.+
+                                  Defaults to the value of ``per_chromosome``.
+                                  Do not modify this unless you know what you are doing.
         :param exclude_chromosomes: Exclude these chromosomes from compartment calculations.
         :return: :class:`~fanc.architecture.compartments.ABCompartmentMatrix` object
         """
+        if oe_per_chromosome is None:
+            oe_per_chromosome = bool(per_chromosome)
+        exclude_chromosomes = set() if exclude_chromosomes is None else set(exclude_chromosomes)
+
         ab_matrix = cls(file_name=file_name, mode='w', tmpdir=tmpdir)
         ab_matrix.add_regions(hic.regions, preserve_attributes=False)
         ab_matrix.meta.per_chromosome = per_chromosome
         ab_matrix.meta.oe_per_chromosome = oe_per_chromosome
 
+        mappable = np.array(hic.mappable(), dtype=bool)
         if per_chromosome:
-            if oe_per_chromosome is None:
-                oe_per_chromosome = True
-            chromosomes = hic.chromosomes()
+            chromosomes = [c for c in hic.chromosomes() if c not in exclude_chromosomes]
             with RareUpdateProgressBar(max_value=len(chromosomes), silent=config.hide_progressbars,
                                        prefix="AB") as pb:
                 for chr_ix, chromosome in enumerate(chromosomes):
-                    if exclude_chromosomes is not None and chromosome in exclude_chromosomes:
-                        continue
-                    
-                    m = hic.matrix((chromosome, chromosome), oe=True, oe_per_chromosome=oe_per_chromosome)
-                    with np.errstate(divide='ignore', invalid='ignore'):
-                        corr_m = np.corrcoef(m)
-
                     logger.debug("Chromosome {}".format(chromosome))
-                    for i, row_region in enumerate(m.row_regions):
-                        for j, col_region in enumerate(m.col_regions):
-                            if j < i:
-                                continue
-
-                            source = row_region.ix
-                            sink = col_region.ix
-
-                            try:
-                                if np.isnan(corr_m[i, j]):
-                                    continue
-                                ab_matrix.add_edge(Edge(source=source, sink=sink, weight=corr_m[i, j]))
-                            except IndexError:
-                                pass
+                    m = hic.matrix((chromosome, chromosome), oe=True, oe_per_chromosome=oe_per_chromosome)
+                    ab_matrix._add_correlations(m, mappable)
                     pb.update(chr_ix)
         else:
-            if oe_per_chromosome is None:
-                oe_per_chromosome = False
+            valid = mappable.copy()
+            cb = hic.chromosome_bins
+            for chromosome in exclude_chromosomes:
+                if chromosome in cb:
+                    start, end = cb[chromosome]
+                    valid[start:end] = False
             m = hic.matrix(oe=True, oe_per_chromosome=oe_per_chromosome)
-            corr_m = np.corrcoef(m)
-            with RareUpdateProgressBar(max_value=m.shape[0], silent=config.hide_progressbars,
-                                       prefix="AB") as pb:
-                for i, row_region in enumerate(m.row_regions):
-                    for j in range(i, len(m.col_regions)):
-                        if j < i:
-                            continue
-                        col_region = m.row_regions[j]
-                        source = row_region.ix
-                        sink = col_region.ix
-                        ab_matrix.add_edge(Edge(source=source, sink=sink, weight=corr_m[i, j]))
-                    pb.update(i)
+            ab_matrix._add_correlations(m, valid)
 
         ab_matrix.flush()
-
-        mappable = hic.mappable()
         ab_matrix.region_data('valid', mappable)
 
         return ab_matrix
+
+    def _add_correlations(self, m, valid):
+        """
+        Add the correlations between the rows of a square O/E matrix
+        as edges, using only rows and columns of valid regions.
+        """
+        ix = np.array([r.ix for r in m.row_regions], dtype=int)
+        use = valid[ix]
+        if use.sum() < 2:
+            return
+        data = np.array(m.data, dtype=float)[np.ix_(use, use)]
+        # pixels without contacts (O/E 0) are ignored
+        data[data == 0] = np.nan
+
+        used_ix = ix[use]
+        for start, corr in pairwise_correlation_rows(data):
+            rows, cols = np.nonzero(np.triu(np.ones(corr.shape, dtype=bool), k=start))
+            weights = corr[rows, cols]
+            finite = np.isfinite(weights)
+            self.add_edges(zip(used_ix[start + rows[finite]].tolist(), used_ix[cols[finite]].tolist(),
+                               weights[finite].tolist()), flush=False)
+
+    def _block_eigenvector(self, m, valid, eigenvector, name, ev):
+        """
+        Write eigenvector ``eigenvector`` (0: largest eigenvalue) of a square
+        correlation matrix into ``ev``, using only valid regions that have
+        a correlation profile.
+        """
+        ix = np.array([r.ix for r in m.row_regions], dtype=int)
+        data = np.array(m.data, dtype=float)
+        diagonal = np.diag(data)
+        use = valid[ix] & np.isfinite(diagonal) & (diagonal != 0)
+
+        n = int(use.sum())
+        if n <= eigenvector:
+            warning_text = 'Cannot extract EV {} from chromosome {}, ' \
+                           'because it is too small. ' \
+                           'Setting EV values on this chromosome ' \
+                           'to NaN.'.format(eigenvector, name)
+            warnings.warn(warning_text)
+            logger.warning(warning_text)
+            return
+
+        sub = data[np.ix_(use, use)]
+        sub[~np.isfinite(sub)] = 0
+        w, v = np.linalg.eigh(sub)
+        order = np.argsort(w)[::-1]
+        ev[ix[use]] = v[:, order[eigenvector]]
+
+    def _ev_cache_key(self, per_chromosome, eigenvector, genome, exclude_chromosomes):
+        """
+        Parameters identifying a stored eigenvector, as a string.
+        None if the eigenvector cannot be cached (genome given as object).
+        """
+        if genome is None:
+            genome_key = None
+        elif isinstance(genome, string_types):
+            genome_key = os.path.abspath(os.path.expanduser(genome))
+        else:
+            return None
+        return json.dumps({'per_chromosome': bool(per_chromosome),
+                           'eigenvector': int(eigenvector),
+                           'genome': genome_key,
+                           'exclude_chromosomes': sorted(exclude_chromosomes)},
+                          sort_keys=True)
 
     def eigenvector(self, sub_region=None, genome=None, eigenvector=0,
                     per_chromosome=None, oe_per_chromosome=None,
                     exclude_chromosomes=None, force=False):
         """
         Calculate the eigenvector (EV) of this AB matrix.
+
+        Regions without a correlation profile (unmappable regions,
+        excluded chromosomes, chromosomes with too few regions) get
+        NaN values.
 
         :param sub_region: Optional region string to only output the EV of
                            that region.
@@ -170,18 +354,22 @@ class ABCompartmentMatrix(RegionMatrixTable):
                        as otherwise the sign of the EV is arbitrary and
                        will not allow for between-sample comparisons.
         :param eigenvector: Index of the eigenvector to calculate. This
-                            parameter is 0-based! Always try "0" first,
+                            parameter is 0-based! Eigenvectors are sorted
+                            by decreasing eigenvalue. Always try "0" first,
                             and if that EV does not seem to reflect A/B
                             compartments, try increasing that value.
         :param per_chromosome: Calculate the eigenvector on a per-chromosome
-                               basis (``True`` by default). If your matrix
+                               basis. Defaults to the ``per_chromosome``
+                               setting used to build the matrix. If your matrix
                                is whole-genome normalised and you know what
                                you are doing, set this to ``False`` to calculate
                                the EV on the whole matrix.
-        :param oe_per_chromosome: Use the expected value vector matching each chromosome.
-                                  Do not modify this unless you know what you are doing.
+        :param oe_per_chromosome: Ignored. The O/E transformation happens in
+                                  :func:`~ABCompartmentMatrix.from_hic`; the parameter
+                                  is kept for backwards compatibility.
         :param exclude_chromosomes: List of chromosome names to exclude from the EV
-                                    calculation. Can sometimes be useful if certain
+                                    calculation (their EV values are NaN). Can
+                                    sometimes be useful if certain
                                     chromosomes do not produce reasonable compartment
                                     profiles.
         :param force: Force EV recalculation, even if the EV has already been previously
@@ -191,139 +379,28 @@ class ABCompartmentMatrix(RegionMatrixTable):
         if per_chromosome is None:
             per_chromosome = self.meta.per_chromosome
 
-        if oe_per_chromosome is None:
-            oe_per_chromosome = self.meta.oe_per_chromosome
-
         if exclude_chromosomes is None:
             exclude_chromosomes = set()
         else:
             exclude_chromosomes = set(exclude_chromosomes)
-        
+
         logger.debug("Excluding chromosomes: {}".format(exclude_chromosomes))
 
-        if (not force and self.meta.has_ev and
-                oe_per_chromosome == self.meta.oe_per_chromosome and
-                per_chromosome == self.meta.per_chromosome and
-                eigenvector == self.meta.eigenvector and
-                (genome is not None) == self.meta.gc):
+        cache_key = self._ev_cache_key(per_chromosome, eigenvector, genome, exclude_chromosomes)
+        if (not force and cache_key is not None and self.meta.has_ev and
+                'ev_parameters' in self.meta and self.meta['ev_parameters'] == cache_key):
             logger.info("Returning pre-calculated eigenvector!")
-            ev = np.array([region.score for region in self.regions])
+            ev = np.array(list(self.region_data('score')), dtype=float)
         else:
-            ev = np.zeros(len(self.regions))
-            if per_chromosome:
-                for chromosome_sub in self.chromosomes():
-                    m = self.matrix((chromosome_sub, chromosome_sub))
-                    m[np.isnan(m)] = 0
-                    w, v = np.linalg.eig(m)
-                    # v might end up being masked
-                    if hasattr(v, 'mask'):
-                        v.mask = False
-
-                    if v.shape[1] <= eigenvector:
-                        warning_text = 'Cannot extract EV {} from chromosome {}, ' \
-                                       'because it is too small. ' \
-                                       'Setting EV values on this chromosome ' \
-                                       'to NaN.'.format(eigenvector, chromosome_sub)
-                        warnings.warn(warning_text)
-                        logger.warning(warning_text)
-                        for i, region in enumerate(m.row_regions):
-                            ev[region.ix] = np.nan
-                    else:
-                        ab_vector = v[:, eigenvector]
-                        for i, region in enumerate(m.row_regions):
-                            ev[region.ix] = ab_vector[i]
-            else:
-                m = self.matrix()
-                m[np.isnan(m)] = 0
-                w, v = np.linalg.eig(m)
-                # v might end up being masked
-                if hasattr(v, 'mask'):
-                    v.mask = False
-                ab_vector = v[:, eigenvector]
-                for i, region in enumerate(m.row_regions):
-                    ev[region.ix] = ab_vector[i]
-
-            if genome is not None:
-                logger.info("Using GC content to orient eigenvector...")
-                close_genome = False
-                if isinstance(genome, string_types):
-                    genome = Genome.from_string(genome, mode='r')
-                    close_genome = True
-                genome_chromosomes = genome.chromosomes()
-
-                ignored_chromosomes = []
-                gc_content = [np.nan] * len(self.regions)
-                for chromosome_sub in self.chromosomes():
-                    if chromosome_sub in exclude_chromosomes:
-                        continue
-                    logger.debug("{}".format(chromosome_sub))
-
-                    if chromosome_sub not in genome_chromosomes:
-                        if chromosome_sub.startswith('chr') and chromosome_sub[3:] in genome_chromosomes:
-                            logger.warning("Chromosome {} not found in genome, "
-                                           "but found {} - assuming these are the same.".format(chromosome_sub, 
-                                                                                                chromosome_sub[3:]))
-                            chromosome_sub = chromosome_sub[3:]
-                        elif 'chr{}'.format(chromosome_sub) in genome_chromosomes:
-                            logger.warning("Chromosome {} not found in genome, "
-                                           "but found {} - assuming these are the same.".format(chromosome_sub, 
-                                                                                                'chr{}'.format(chromosome_sub)))
-                            chromosome_sub = 'chr{}'.format(chromosome_sub)
-                        else:
-                            ignored_chromosomes.append(chromosome_sub)
-                            exclude_chromosomes.add(chromosome_sub)
-                            continue
-                    
-                    chromosome_sequence = genome[chromosome_sub].sequence
-                    for region in self.regions(chromosome_sub):
-                        s = chromosome_sequence[region.start - 1:region.end]
-                        gc_content[region.ix] = calculate_gc_content(s)
-                
-                if len(ignored_chromosomes) > 0:
-                    warnings.warn("Several chromosomes could not be found in the provided genome: "
-                                "{chromosomes}. GC eigenvector orientation has not been run for "
-                                "these chromosomes! Please ensure that this is what you intended!"
-                                "".format(chromosomes=", ".join(ignored_chromosomes)))
-                    logger.warning("Several chromosomes could not be found in the provided genome: "
-                                "{chromosomes}. GC eigenvector orientation has not been run for "
-                                "these chromosomes! Please ensure that this is what you intended!"
-                                "".format(chromosomes=", ".join(ignored_chromosomes)))
-                
-                gc_content = np.array(gc_content)
-
-                if close_genome:
-                    genome.close()
-
-                # use gc content to orient AB domain vector per chromosome
-                cb = self.chromosome_bins
-                for chromosome_sub, (start, end) in cb.items():
-                    ev_sub = ev[start:end]
-                    gc_sub = gc_content[start:end]
-                    a_ixs = np.where(ev_sub >= 0.)
-                    b_ixs = np.where(ev_sub < 0.)
-                    
-                    with warnings.catch_warnings():
-                        warnings.simplefilter("ignore", category=RuntimeWarning)
-                        gc_a = np.nanmean(gc_sub[a_ixs])
-                        gc_b = np.nanmean(gc_sub[b_ixs])
-
-                    logger.debug("Chromosome {} GC content A: {}, B: {}".format(
-                        chromosome_sub, gc_a, gc_b
-                    ))
-
-                    if gc_a < gc_b:  # AB compartments are reversed!
-                        logger.debug("Reversing EV for chromosome {}".format(chromosome_sub))
-                        ev[start:end] = -1 * ev_sub
-
+            ev = self._calculate_eigenvector(genome, eigenvector, per_chromosome,
+                                             exclude_chromosomes)
             try:
                 self.region_data('score', ev)
-                self.meta.per_chromosome = per_chromosome
-                self.meta.oe_per_chromosome = oe_per_chromosome
+                self.region_data('name', [_compartment_label(v) for v in ev])
                 self.meta.has_ev = True
                 self.meta.eigenvector = eigenvector
                 self.meta.gc = genome is not None
-                compartments = ['A' if s >= 0 else 'B' for s in ev]
-                self.region_data('name', compartments)
+                self.meta['ev_parameters'] = cache_key if cache_key is not None else ''
             except OSError:
                 logger.warning("Cannot save eigenvector to ABCompartmentMatrix since the file "
                                "is opened in read-only mode.")
@@ -333,6 +410,60 @@ class ABCompartmentMatrix(RegionMatrixTable):
 
         regions = list(self.regions(sub_region))
         return ev[regions[0].ix:regions[-1].ix + 1]
+
+    def _calculate_eigenvector(self, genome, eigenvector, per_chromosome, exclude_chromosomes):
+        ev = np.full(len(self.regions), np.nan)
+        valid = np.array(self.mappable(), dtype=bool)
+        cb = self.chromosome_bins
+        for chromosome in exclude_chromosomes:
+            if chromosome in cb:
+                start, end = cb[chromosome]
+                valid[start:end] = False
+
+        if per_chromosome:
+            for chromosome in self.chromosomes():
+                if chromosome in exclude_chromosomes:
+                    continue
+                m = self.matrix((chromosome, chromosome), mask=False)
+                self._block_eigenvector(m, valid, eigenvector, chromosome, ev)
+        else:
+            m = self.matrix(mask=False)
+            self._block_eigenvector(m, valid, eigenvector, 'genome', ev)
+
+        if genome is not None:
+            logger.info("Using GC content to orient eigenvector...")
+            gc_content, missing = gc_content_vector(self, genome,
+                                                    exclude_chromosomes=exclude_chromosomes)
+            if len(missing) > 0:
+                warning_text = "Several chromosomes could not be found in the provided genome: " \
+                               "{chromosomes}. GC eigenvector orientation has not been run for " \
+                               "these chromosomes! Please ensure that this is what you intended!" \
+                               "".format(chromosomes=", ".join(missing))
+                warnings.warn(warning_text)
+                logger.warning(warning_text)
+
+            # use gc content to orient AB domain vector per chromosome,
+            # considering only regions with an EV value and a sequence
+            for chromosome, (start, end) in cb.items():
+                ev_sub = ev[start:end]
+                gc_sub = gc_content[start:end]
+                finite = np.isfinite(ev_sub) & np.isfinite(gc_sub)
+                a = finite & (ev_sub >= 0)
+                b = finite & (ev_sub < 0)
+                if not a.any() or not b.any():
+                    continue
+                gc_a = np.mean(gc_sub[a])
+                gc_b = np.mean(gc_sub[b])
+
+                logger.debug("Chromosome {} GC content A: {}, B: {}".format(
+                    chromosome, gc_a, gc_b
+                ))
+
+                if gc_a < gc_b:  # AB compartments are reversed!
+                    logger.debug("Reversing EV for chromosome {}".format(chromosome))
+                    ev[start:end] = -1 * ev_sub
+
+        return ev
 
     def domains(self, *args, **kwargs):
         """
@@ -346,40 +477,59 @@ class ABCompartmentMatrix(RegionMatrixTable):
             for region in domains.regions:
                 print(region.name)  # A or B
 
+        Domains are runs of regions with the same EV sign on the same
+        chromosome. Regions with NaN EV values (no correlation profile)
+        are not part of any domain.
+
         :param args: Positional arguments for
-                     :func:`~fanc.architecture.compartments.ABCompartmentMatrix.eigenvector`
+                     :func:`~fanc.architecture.compartments.ABCompartmentMatrix.eigenvector`.
+                     The first one (``sub_region``) restricts domains to that region.
         :param kwargs: Keyword arguments for
                       :func:`~fanc.architecture.compartments.ABCompartmentMatrix.eigenvector`
         :return: A :class:`~genomic_regions.RegionWrapper` object
         """
-        ev = self.eigenvector(*args, **kwargs)
+        args = list(args)
+        sub_region = args.pop(0) if len(args) > 0 else None
+        if sub_region is None:
+            sub_region = kwargs.pop('sub_region', None)
+        else:
+            kwargs.pop('sub_region', None)
+        region = kwargs.pop('region', None)
+        if sub_region is None:
+            sub_region = region
 
-        region_subset = kwargs.get('region', None)
+        ev = self.eigenvector(None, *args, **kwargs)
 
-        current_ev_scores = []
         domains = []
         current_domain = None
-        for i, region in enumerate(self.regions(region_subset)):
-            if current_domain is None:
+        current_ev_scores = []
+        last_ix = None
+
+        def _close():
+            if current_domain is not None:
+                current_domain.score = float(np.mean(current_ev_scores))
+                domains.append(current_domain)
+
+        for region in self.regions(sub_region):
+            value = ev[region.ix]
+            label = _compartment_label(value)
+            if label == '':
+                _close()
+                current_domain = None
+                continue
+
+            if (current_domain is not None and current_domain.chromosome == region.chromosome and
+                    current_domain.name == label and last_ix == region.ix - 1):
+                current_domain.end = region.end
+                current_ev_scores.append(value)
+            else:
+                _close()
                 current_domain = gr.GenomicRegion(chromosome=region.chromosome,
                                                   start=region.start, end=region.end,
-                                                  name='A' if ev[i] >= 0 else 'B')
-                current_ev_scores = [ev[i]]
-            else:
-                if current_domain.chromosome == region.chromosome and \
-                        (ev[i] < 0) == (current_ev_scores[0] < 0):
-                    current_domain.end = region.end
-                    current_ev_scores.append(ev[i])
-                else:
-                    current_domain.score = np.nanmean(current_ev_scores)
-                    domains.append(current_domain)
-                    current_domain = gr.GenomicRegion(chromosome=region.chromosome,
-                                                      start=region.start, end=region.end,
-                                                      name='A' if ev[i] >= 0 else 'B')
-                    current_ev_scores = [ev[i]]
-        if current_domain is not None:
-            current_domain.score = np.nanmean(current_ev_scores)
-            domains.append(current_domain)
+                                                  name=label)
+                current_ev_scores = [value]
+            last_ix = region.ix
+        _close()
 
         return gr.RegionWrapper(domains)
 
@@ -414,7 +564,8 @@ class ABCompartmentMatrix(RegionMatrixTable):
         :param exclude_chromosomes: List of chromosome names to exclude from the
                                     profile calculation.
         :param intra_chromosomal: If ``True`` (default), include intra-chromosomal contacts
-                                  in the calculation
+                                  in the calculation. An integer is a minimum distance
+                                  (in base pairs) of intra-chromosomal contacts.
         :param inter_chromosomal: If ``True``, include inter-chromosomal contacts
                                   in the calculation. This is disabled by defaults, due to
                                   the way matrices are typically normalised (per-chromosome)
@@ -437,7 +588,7 @@ class ABCompartmentMatrix(RegionMatrixTable):
         """
 
         if eigenvector is not None:
-            ev = np.array(eigenvector)
+            ev = np.array(eigenvector, dtype=float)
             if not len(ev) == len(hic.regions):
                 raise ValueError("Eigenvector must have same number of "
                                  "entries ({}) as regions in genome ({})!"
@@ -449,27 +600,24 @@ class ABCompartmentMatrix(RegionMatrixTable):
                 if genome is None:
                     raise ValueError("genome cannot be 'None' when using GC content "
                                      "for compartment analysis.")
-                # calculate GC content
-                if isinstance(genome, string_types):
-                    logger.info("Loading genome...")
-                    genome = Genome.from_string(genome)
-
                 logger.info("Calculating GC content...")
-                gc_content = [np.nan] * len(self.regions)
-                for chromosome in self.chromosomes():
-                    logger.info("{}".format(chromosome))
-                    chromosome_sequence = genome[chromosome].sequence
-                    for region in self.regions(chromosome):
-                        s = chromosome_sequence[region.start - 1:region.end]
-                        gc_content[region.ix] = calculate_gc_content(s)
-                gc_content = np.array(gc_content)
-                ev = gc_content
+                ev, missing = gc_content_vector(self, genome, exclude_chromosomes=exclude_chromosomes)
+                if len(missing) > 0:
+                    warning_text = "Several chromosomes could not be found in the provided genome: " \
+                                   "{}. Their regions are not part of the GC enrichment profile." \
+                                   "".format(", ".join(missing))
+                    warnings.warn(warning_text)
+                    logger.warning(warning_text)
             else:
                 ev = self.eigenvector(exclude_chromosomes=exclude_chromosomes, *args, **kwargs)
 
+        per_chromosome = kwargs.get('per_chromosome', None)
+        if per_chromosome is None:
+            per_chromosome = self.meta.per_chromosome
+
         mappable = self.mappable()
         return vector_enrichment_profile(hic, ev, mappable=mappable,
-                                         per_chromosome=kwargs.get('per_chromosome', True),
+                                         per_chromosome=per_chromosome,
                                          percentiles=percentiles, symmetric_at=symmetric_at,
                                          exclude_chromosomes=exclude_chromosomes,
                                          intra_chromosomal=intra_chromosomal,

@@ -5,10 +5,10 @@ Generally, some FAN-C behaviour can be controlled using a "fanc.conf"
 file in one of the following locations, in order of preference:
 
 1. fanc.conf in current directory
-2. File specified by environment variable fanc_CONF
+2. File specified by environment variable FANC_CONF
 3. fanc.conf in home folder
 4. .fanc.conf in home folder
-5. ~/.config/fanc.conf
+5. ~/.config/fanc.conf or ~/.config/fanc/fanc.conf
 6. /etc/fanc/fanc.conf
 
 All configuration files will be read, but the options of lower-ranking
@@ -134,7 +134,8 @@ _config_file_locations = (
     os.path.join(os.path.expanduser("~"), _config_file_name),
     # home folder (hidden file)
     os.path.join(os.path.expanduser("~"), '.' + _config_file_name),
-    # home folder (.config directory)
+    # home folder (.config directory, as documented, and .config/fanc)
+    os.path.join(os.path.expanduser("~"), '.config', _config_file_name),
     os.path.join(os.path.expanduser("~"), '.config', 'fanc', _config_file_name),
     # /etc/fanc (MySQL style)
     os.path.join("/etc/fanc/", _config_file_name)
@@ -146,14 +147,18 @@ def read_file_configs(config_file_locations=None):
     """
     Read all fanc.conf configuration files found in
     1. current directory
-    2. specified by environment variable fanc_CONF
+    2. specified by environment variable FANC_CONF
     3. fanc.conf in home folder
     4. .fanc.conf in home folder
-    5. ~/.config/fanc.conf
+    5. ~/.config/fanc.conf or ~/.config/fanc/fanc.conf
     6. /etc/fanc/fanc.conf
 
+    Empty files are skipped. Files that cannot be read, are not valid YAML,
+    or do not contain a mapping of options are skipped with a warning, so
+    that a broken file does not stop FAN-C from loading.
+
     :param config_file_locations: optional custom config file paths in a list
-    :return: dictionaries of parsed configs
+    :return: list of (path, dictionary) of parsed configs
     """
 
     if config_file_locations is None:
@@ -165,16 +170,28 @@ def read_file_configs(config_file_locations=None):
             continue
 
         config_path = os.path.expanduser(location)
-        if os.path.exists(config_path):
-            logger.debug("Loading config from {}".format(config_path))
-            try:
-                with open(config_path, 'r') as config_file:
-                    config_file_content = config_file.read()
-                    file_config = yaml.safe_load(config_file_content)
-                    configs.append((config_path, file_config))
-            except IOError as e:
-                logger.error("Could not read config file {}".format(config_path), e)
-                pass
+        if not os.path.isfile(config_path):
+            continue
+        if any(os.path.realpath(config_path) == os.path.realpath(p) for p, _ in configs):
+            # e.g. FANC_CONF pointing to ./fanc.conf
+            continue
+        logger.debug("Loading config from {}".format(config_path))
+        try:
+            with open(config_path, 'r') as config_file:
+                file_config = yaml.safe_load(config_file.read())
+        except (IOError, OSError, UnicodeDecodeError) as e:
+            warnings.warn("Could not read config file {} ({}), ignoring it".format(config_path, e))
+            continue
+        except yaml.YAMLError as e:
+            warnings.warn("Config file {} is not valid YAML, ignoring it: {}".format(config_path, e))
+            continue
+        if file_config is None:
+            continue
+        if not isinstance(file_config, dict):
+            warnings.warn("Config file {} does not contain 'option: value' lines, "
+                          "ignoring it".format(config_path))
+            continue
+        configs.append((config_path, file_config))
     return configs
 
 
@@ -184,7 +201,7 @@ _config_dict = copy.deepcopy(default_config)
 for current_config_path, current_file_config in reversed(file_configs):
     for key, value in current_file_config.items():
         if key not in default_config:
-            warnings.warn("Config option '{}' is not known".format(key))
+            warnings.warn("Config option '{}' in {} is not known".format(key, current_config_path))
         else:
             _config_dict[key] = value
 

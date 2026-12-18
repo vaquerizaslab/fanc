@@ -111,7 +111,7 @@ then you can use
    python -m pip install fanc
 
 You can also directly download the FAN-C source code from Github by cloning its repository.
-The installation is then done via setup.py:
+The installation is then done with pip:
 
 .. code:: bash
 

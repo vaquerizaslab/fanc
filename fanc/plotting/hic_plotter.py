@@ -14,7 +14,7 @@ import matplotlib.gridspec as grd
 import matplotlib.patches as patches
 from abc import ABCMeta
 import numpy as np
-from scipy.ndimage.filters import gaussian_filter
+from scipy.ndimage import gaussian_filter
 import itertools as it
 import types
 import seaborn as sns
@@ -143,7 +143,10 @@ class BufferedMatrix(object):
             self._BUFFERING_STRATEGIES[self.buffering_strategy](self, *regions)
         m = self.buffered_matrix[tuple(regions)]
         if self.smooth_sigma is not None:
-            mf = gaussian_filter(m, self.smooth_sigma)
+            # non-finite values (log O/E of pixels without contacts) would spread
+            data = np.array(np.ma.getdata(m), dtype=float)
+            data[~np.isfinite(data)] = 0
+            mf = gaussian_filter(data, self.smooth_sigma)
             m = fanc.matrix.RegionMatrix(mf, row_regions=m.row_regions, col_regions=m.col_regions)
         return m
 
@@ -242,7 +245,8 @@ class BufferedCombinedMatrix(BufferedMatrix):
         if top_matrix.bin_size != bottom_matrix.bin_size:
             raise ValueError("Can only combine matrices with equal binning!")
 
-        scaling_factor = top_matrix.scaling_factor(bottom_matrix) if scale_matrices else 1.
+        scaling_factor = top_matrix.scaling_factor(bottom_matrix, norm=kwargs.get('norm', True)) \
+            if scale_matrices else 1.
         self.data = SplitMatrix(top_matrix, bottom_matrix, scaling_factor=scaling_factor)
 
 
@@ -278,6 +282,21 @@ class BasePlotterHic(BasePlotterMatrix):
         self.adjust_range = adjust_range
         self.vmax_slider = None
 
+    def _resolve_region(self, region):
+        if region is None or (region.start is not None and region.end is not None):
+            return region
+        try:
+            chromosome_length = self.hic_data.chromosome_lengths[region.chromosome]
+        except KeyError:
+            raise ValueError("Requested chromosome {} was not found in this "
+                             "matrix.".format(region.chromosome))
+        region = region.copy()
+        if region.start is None:
+            region.start = 1
+        if region.end is None:
+            region.end = chromosome_length
+        return region
+
 
 class SquareMatrixPlot(BasePlotterHic, BasePlotter2D):
     """
@@ -296,6 +315,8 @@ class SquareMatrixPlot(BasePlotterHic, BasePlotter2D):
         self.im = None
 
     def _plot(self, region):
+        # an image of an earlier figure is not ours to remove any more
+        self.im = None
         self._refresh(region)
 
         self.ax.spines['right'].set_visible(False)
@@ -305,8 +326,6 @@ class SquareMatrixPlot(BasePlotterHic, BasePlotter2D):
 
         if self.adjust_range:
             self.add_adj_slider()
-
-        return self.ax
 
     def add_adj_slider(self, ax=None):
         if ax is None:
@@ -326,12 +345,13 @@ class SquareMatrixPlot(BasePlotterHic, BasePlotter2D):
     def _slider_refresh(self, val):
         # new_vmin = self.vmin_slider.val
         new_vmax = self.vmax_slider.val
+        # the slider only moves vmax (vmin stays, as in the triangular plot)
         if self.colorbar_symmetry is not None:
             diff = abs(self.colorbar_symmetry - new_vmax)
-            self.im.set_clim(vmin=self.colorbar_symmetry - diff, vmax=self.colorbar_symmetry + diff)
+            self._update_norm(vmin=self.colorbar_symmetry - diff, vmax=self.colorbar_symmetry + diff)
         else:
-            self.im.set_clim(vmin=self.hic_buffer.buffered_min, vmax=new_vmax)
-        # Hack to force redraw of image data
+            self._update_norm(vmax=new_vmax)
+        # redraw the image (it holds pre-computed colours)
         self._refresh(None)
 
         if self.colorbar is not None:
@@ -352,12 +372,14 @@ class SquareMatrixPlot(BasePlotterHic, BasePlotter2D):
                       self.current_matrix.col_regions[-1].end, self.current_matrix.col_regions[0].start]
 
         color_matrix = self.get_color_matrix(m)
+        # color_matrix holds RGBA colours (colour map and norm already applied;
+        # the colour bar has its own ScalarMappable). Passing the norm as well
+        # makes matplotlib >= 3.10 try to autoscale a log norm on the RGBA array,
+        # which fails.
         self.im = self.ax.imshow(
-            color_matrix, 
-            interpolation='none', 
+            color_matrix,
+            interpolation='none',
             aspect='auto',
-            cmap=self.colormap, 
-            norm=self._map_norm, 
             extent=extent,
         )
 
@@ -426,6 +448,7 @@ class HicSlicePlot(ScalarDataPlot):
         self.x = None
         self.y = None
         self.lines = []
+        self.fills = []
         self.fill = fill
 
         if colors is None:
@@ -437,9 +460,10 @@ class HicSlicePlot(ScalarDataPlot):
         self.colors = colors
 
     def _refresh(self, region):
-        for line in self.lines:
-            line.remove()
+        for artist in self.lines + self.fills:
+            artist.remove()
         self.lines = []
+        self.fills = []
 
         color_cycle = cycle(self.colors)
         for i, b in enumerate(self.hic_buffers):
@@ -453,9 +477,13 @@ class HicSlicePlot(ScalarDataPlot):
             self.lines.append(line)
 
             if self.fill:
-                self.ax.fill_between(bin_coords, [0] * len(m), m, color=line.get_color())
+                self.fills.append(self.ax.fill_between(bin_coords, [0] * len(m), m,
+                                                       color=line.get_color()))
 
     def _plot(self, region):
+        # artists of an earlier figure are not ours to remove any more
+        self.lines = []
+        self.fills = []
         self._refresh(region)
 
         # plot patch at slice region
@@ -490,6 +518,8 @@ class TriangularMatrixPlot(BasePlotterHic, BasePlotter1D):
         kwargs.setdefault("aspect", None)
         super(TriangularMatrixPlot, self).__init__(hic_data=hic_data, **kwargs)
         self.proportional = proportional
+        # aspect ratio last set automatically (recomputed for each region)
+        self._auto_aspect = None
         self.max_dist = str_to_int(max_dist)
         self.hm = None
         self.rasterized = rasterized
@@ -503,15 +533,21 @@ class TriangularMatrixPlot(BasePlotterHic, BasePlotter1D):
             region.start = 1
         if region.end is None:
             region.end = self.hic_data.chromosome_lengths[region.chromosome]
-        if self.aspect is None and self.proportional:
+        # an aspect ratio set by the user is kept; an automatic one depends
+        # on the length of each plotted region
+        if self.proportional and (self.aspect is None or self.aspect == self._auto_aspect):
             if self.max_dist is None:
-                self.aspect = .5
+                aspect = .5
             else:
                 rl = region.end - region.start
-                self.aspect = .5*min(self.max_dist, rl)/rl
-            self._dimensions_stale = True
+                aspect = .5*min(self.max_dist, rl)/rl
+            if aspect != self.aspect:
+                self.aspect = aspect
+                self._dimensions_stale = True
+            self._auto_aspect = aspect
 
-        # Have to copy unfortunately, otherwise modifying matrix in buffer
+        # a mesh of an earlier figure is not ours to remove any more
+        self.collection = None
         self._refresh(region)
 
         # set limits and aspect ratio
@@ -532,8 +568,10 @@ class TriangularMatrixPlot(BasePlotterHic, BasePlotter1D):
 
     def _mesh_data(self, region):
         hm = self.hic_buffer.get_matrix(region, region)
-        hm_copy = fanc.matrix.RegionMatrix(np.copy(hm), col_regions=hm.col_regions,
+        hm_copy = fanc.matrix.RegionMatrix(np.copy(np.ma.getdata(hm)), col_regions=hm.col_regions,
                                            row_regions=hm.row_regions)
+        # keep pixel masks (e.g. log O/E of pixels without contacts)
+        hm_copy.mask = np.ma.getmaskarray(hm_copy) | np.ma.getmaskarray(hm)
         # update coordinates
         bin_coords = np.r_[[x.start for x in hm_copy.row_regions], hm_copy.row_regions[-1].end]
         # Make sure the matrix is not protruding over the end of the requested plotting region
@@ -627,7 +665,9 @@ class HicPeakPlot(BaseOverlayPlotter):
 
     @property
     def compatibility(self):
-        return ["HicPlot", "HicPlot2D"]
+        # HicPlot and HicPlot2D are aliases of these classes
+        return ["HicPlot", "HicPlot2D", "TriangularMatrixPlot", "SquareMatrixPlot",
+                "SplitMatrixPlot"]
 
     def _plot(self, base_plot, region):
         def plot_hicplot(start, end, radius):
@@ -646,13 +686,21 @@ class HicPeakPlot(BaseOverlayPlotter):
             "HicPlot": plot_hicplot,
             "HicPlot2D": plot_hicplot2d
         }
-        base_plot_class = base_plot.__class__.__name__
-        plot_func = plot_dispatch[base_plot_class]
-        peaks_gen = self.peaks.edge_subset((region, region), distances_in_bp=True)
+        if isinstance(base_plot, TriangularMatrixPlot):
+            plot_func = plot_hicplot
+        elif isinstance(base_plot, SquareMatrixPlot):
+            plot_func = plot_hicplot2d
+        else:
+            plot_func = plot_dispatch[base_plot.__class__.__name__]
+        # with distances_in_bp, peak radii are in base pairs; peaks without
+        # a radius (single pixels) are drawn with a radius of 3 bins
+        # square plots pass their (x, y) region pair
+        key = tuple(region) if isinstance(region, (tuple, list)) else (region, region)
+        peaks_gen = self.peaks.edge_subset(key, distances_in_bp=True)
         for p in peaks_gen:
             plot_func((p.source_node.start + p.source_node.end)/2,
                       (p.sink_node.start + p.sink_node.end)/2,
-                      self.radius if self.radius is not None else getattr(p, "radius", self.peaks.bin_size*3)*self.peaks.bin_size)
+                      self.radius if self.radius is not None else getattr(p, "radius", self.peaks.bin_size*3))
 
 
 class EdgeFilterBuffer(object):
@@ -950,9 +998,9 @@ class PeakParameterPlot(object):
                                               enrichment_v_cutoff=self.oe_init['v'],
                                               enrichment_ll_cutoff=self.oe_init['l'])
         self.fdr_filter = FdrPeakFilter(fdr_d_cutoff=self.fdr_init['d'],
-                                        fdr_ll_cutoff=self.fdr_init['h'],
-                                        fdr_h_cutoff=self.fdr_init['v'],
-                                        fdr_v_cutoff=self.fdr_init['l'])
+                                        fdr_h_cutoff=self.fdr_init['h'],
+                                        fdr_v_cutoff=self.fdr_init['v'],
+                                        fdr_ll_cutoff=self.fdr_init['l'])
         self.mappability_filter = MappabilityPeakFilter(mappability_d_cutoff=self.mappability_init['d'],
                                                         mappability_h_cutoff=self.mappability_init['h'],
                                                         mappability_v_cutoff=self.mappability_init['v'],

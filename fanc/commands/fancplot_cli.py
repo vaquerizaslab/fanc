@@ -1,4 +1,6 @@
-#!/usr/bin/env python
+"""
+The ``fancplot`` command line tool (installed as a console script).
+"""
 
 import warnings
 import sys
@@ -36,7 +38,7 @@ class FancPlot(object):
         if global_args.print_version:
             import fanc
             print(fanc.__version__)
-            exit()
+            sys.exit()
             
         # configure logger
         verbosity = global_args.verbosity
@@ -95,7 +97,11 @@ class FancPlot(object):
                                      "to file or install a backend that supports interactive "
                                      "plots, such as Tkinter!")
             raise
-        
+        # close the data files the plots read from before PyTables' own
+        # exit handler (registered earlier) warns about them
+        import atexit
+        atexit.register(commands.close_files)
+
         from fanc import config as fanc_config
         if global_args.pdf_text_as_font:
             logger.debug("Using text for PDF export instead of paths")
@@ -142,7 +148,7 @@ class FancPlot(object):
                     regions.append(region)
 
         if len(regions) == 0:
-            raise RuntimeError("Must provide at least one region for plotting!")
+            self.global_parser.error("Must provide at least one region for plotting")
 
         logger.info("Found {} regions".format(len(regions)))
 
@@ -154,9 +160,16 @@ class FancPlot(object):
 
         import fanc.plotting as kplt
         from fanc.tools.general import str_to_int
+        try:
+            window_size = str_to_int(global_args.window_size)
+            tick_locations = None if global_args.tick_locations is None else \
+                [str_to_int(x) for x in global_args.tick_locations]
+        except ValueError as e:
+            self.global_parser.error(str(e))
+
+        failed_regions = []
         for i, region in enumerate(regions):
-            if global_args.window_size is not None:
-                window_size = str_to_int(global_args.window_size)
+            if window_size is not None:
                 chromosome = region.chromosome
                 start = int(max(1, region.center - int(window_size / 2)))
                 end = int(region.center + int(window_size / 2))
@@ -171,9 +184,7 @@ class FancPlot(object):
                     for plot_ix, plot in enumerate(plots):
                         plot_args = all_subplot_args[plot_ix]
 
-                        if global_args.tick_locations is not None:
-                            tick_locations = [str_to_int(x) for x in global_args.tick_locations]
-
+                        if tick_locations is not None:
                             axes[plot_ix].set_xticks(tick_locations)
 
                         plot.remove_genome_ticks(minor=not plot_args.show_minor_ticks,
@@ -183,12 +194,12 @@ class FancPlot(object):
                         if plot_args.hide_x:
                             plot.remove_genome_labels()
                 except Exception as error:
-                    tb = traceback.format_exc()
-                    warnings.warn("There was an error with plot {}, region {}:{}-{} ({})".format(i, region.chromosome,
-                                                                                                 region.start,
-                                                                                                 region.end,
-                                                                                                 tb))
-                    logger.warning(error)
+                    # keep plotting the other regions, but fail at the end
+                    logger.debug(traceback.format_exc())
+                    logger.error("Could not plot region {} ({}:{}-{}): {}: {}".format(
+                        i, region.chromosome, region.start, region.end,
+                        type(error).__name__, error))
+                    failed_regions.append(region)
                     continue
 
                 if output_file is not None:
@@ -205,6 +216,10 @@ class FancPlot(object):
                 else:
                     kplt.plt.show()
                 kplt.plt.close(fig)
+
+        if len(failed_regions) > 0:
+            logger.error("Plotting failed for {} of {} regions".format(len(failed_regions), len(regions)))
+            sys.exit(1)
 
     def _parse_argument_vector(self, argv):
         subplot_data = []
@@ -227,7 +242,7 @@ class FancPlot(object):
         script = os.path.expanduser(script)
 
         if not os.path.isfile(script):
-            print('fancplot: error: This is not a script file: {}'.format(script))
+            self.global_parser.error('This is not a script file: {}'.format(script))
 
         import re
         import shlex
@@ -257,5 +272,9 @@ class FancPlot(object):
         return self._parse_argument_vector(parameters)
 
 
-if __name__ == '__main__':
+def main():
     FancPlot()
+
+
+if __name__ == '__main__':
+    main()

@@ -1,6 +1,7 @@
 import gzip
+import itertools
+import queue
 import logging
-import multiprocessing
 import os.path
 import pyBigWig
 import random
@@ -31,7 +32,7 @@ def get_number_of_lines(file_name):
         return sum(1 for _ in f)
 
 
-def tmp_file_name(tmpdir, prefix='tmp_fanc', extension='h5'):
+def tmp_file_name(tmpdir, prefix='tmp_fanc', extension='.h5'):
     with tempfile.NamedTemporaryFile('w', prefix=prefix, dir=tmpdir, suffix=extension) as f:
         name = f.name
     return name
@@ -57,7 +58,7 @@ def create_or_open_pytables_file(file_name=None, mode='a'):
             f = t.open_file(file_name, "r", chunk_cache_size=270536704, chunk_cache_nelmts=2084)
             f.close()
         except t.HDF5ExtError:
-            raise ImportError("File exists and is not an HDF5 dict")
+            raise ValueError("File {} exists and is not an HDF5 file".format(file_name))
     
     if in_memory:
         return t.open_file(file_name, mode, driver="H5FD_CORE", driver_core_backing_store=0)
@@ -148,6 +149,16 @@ def gzip_splitext(file_name):
     return basepath, extension
 
 
+# split FASTQ chunks are temporary: fast compression
+_SPLIT_FASTQ_COMPRESSLEVEL = 1
+
+
+def _fastq_chunk_writer(extension):
+    if extension.endswith('.gz') or extension.endswith('.gzip'):
+        return lambda name: gzip.open(name, 'wb', compresslevel=_SPLIT_FASTQ_COMPRESSLEVEL)
+    return lambda name: open(name, 'wb')
+
+
 def _split_fastq_worker(fastq_file, output_folder, chunk_size=10000000, unzip=False, q=None):
     fastq_file = os.path.expanduser(fastq_file)
     output_folder = mkdir(output_folder)
@@ -156,30 +167,31 @@ def _split_fastq_worker(fastq_file, output_folder, chunk_size=10000000, unzip=Fa
     basename = os.path.basename(basepath)
 
     fastq_open = fastq_reader(fastq_file)
-    fastq_write = fastq_open if not unzip else open
-
     if unzip:
         extension = '.fastq'
+    fastq_write = _fastq_chunk_writer(extension)
 
-    with fastq_open(fastq_file, 'r') as fastq:
+    with fastq_open(fastq_file, 'rb') as fastq:
         current_chunk_number = 0
         current_chunk_size = 0
         current_file_name = os.path.join(output_folder, '{}_{}{}'.format(current_chunk_number,
                                                                          basename, extension))
-        current_split_file = fastq_write(current_file_name, 'w')
-        for i, line in enumerate(fastq):
-            if i % 4 == 0:
-                if current_chunk_size >= chunk_size:
-                    current_split_file.close()
-                    q.put(current_file_name)
-                    current_chunk_size = 0
-                    current_chunk_number += 1
-                    current_file_name = os.path.join(output_folder, '{}_{}{}'.format(current_chunk_number,
-                                                                                     basename, extension))
-                    current_split_file = fastq_write(current_file_name, 'w')
-                current_chunk_size += 1
-            current_split_file.write(line)
-    current_split_file.close()
+        current_split_file = fastq_write(current_file_name)
+        try:
+            for i, line in enumerate(fastq):
+                if i % 4 == 0:
+                    if current_chunk_size >= chunk_size:
+                        current_split_file.close()
+                        q.put(current_file_name)
+                        current_chunk_size = 0
+                        current_chunk_number += 1
+                        current_file_name = os.path.join(output_folder, '{}_{}{}'.format(current_chunk_number,
+                                                                                         basename, extension))
+                        current_split_file = fastq_write(current_file_name)
+                    current_chunk_size += 1
+                current_split_file.write(line)
+        finally:
+            current_split_file.close()
     q.put(current_file_name)
     q.put(None)
 
@@ -195,80 +207,106 @@ def _split_fastq_pair_worker(fastq_pair, output_folder, chunk_size=10000000, unz
     basepath_2, extension_2 = gzip_splitext(fastq_file_2)
     basename_2 = os.path.basename(basepath_2)
 
+    # mates with the same file name (in different folders) need distinct chunk names
+    if basename_1 == basename_2:
+        basename_1 += '_1'
+        basename_2 += '_2'
+
     fastq_open_1 = fastq_reader(fastq_file_1)
     fastq_open_2 = fastq_reader(fastq_file_2)
-
-    fastq_write_1 = fastq_open_1 if not unzip else open
-    fastq_write_2 = fastq_open_2 if not unzip else open
 
     if unzip:
         extension_1 = '.fastq'
         extension_2 = '.fastq'
 
-    with fastq_open_1(fastq_file_1, 'r') as fastq_1:
-        with fastq_open_2(fastq_file_2, 'r') as fastq_2:
+    fastq_write_1 = _fastq_chunk_writer(extension_1)
+    fastq_write_2 = _fastq_chunk_writer(extension_2)
+
+    def chunk_names(n):
+        return (os.path.join(output_folder, '{}_{}{}'.format(n, basename_1, extension_1)),
+                os.path.join(output_folder, '{}_{}{}'.format(n, basename_2, extension_2)))
+
+    with fastq_open_1(fastq_file_1, 'rb') as fastq_1:
+        with fastq_open_2(fastq_file_2, 'rb') as fastq_2:
             current_chunk_number = 0
             current_chunk_size = 0
-            current_file_name_1 = os.path.join(output_folder, '{}_{}{}'.format(current_chunk_number,
-                                                                               basename_1, extension_1))
-            current_file_name_2 = os.path.join(output_folder, '{}_{}{}'.format(current_chunk_number,
-                                                                               basename_2, extension_2))
-            current_split_file_1 = fastq_write_1(current_file_name_1, 'w')
-            current_split_file_2 = fastq_write_2(current_file_name_2, 'w')
-            fastq2_iter = iter(fastq_2)
-            for i, line_1 in enumerate(fastq_1):
-                line_2 = next(fastq2_iter)
-                if i % 4 == 0:
-                    if current_chunk_size >= chunk_size:
-                        current_split_file_1.close()
-                        current_split_file_2.close()
-                        q.put((current_file_name_1, current_file_name_2))
-                        current_chunk_size = 0
-                        current_chunk_number += 1
-                        current_file_name_1 = os.path.join(output_folder, '{}_{}{}'.format(current_chunk_number,
-                                                                                           basename_1, extension_1))
-                        current_file_name_2 = os.path.join(output_folder, '{}_{}{}'.format(current_chunk_number,
-                                                                                           basename_2, extension_2))
-                        current_split_file_1 = fastq_write_1(current_file_name_1, 'w')
-                        current_split_file_2 = fastq_write_2(current_file_name_2, 'w')
-                    current_chunk_size += 1
-                current_split_file_1.write(line_1)
-                current_split_file_2.write(line_2)
-    current_split_file_1.close()
-    current_split_file_2.close()
+            current_file_name_1, current_file_name_2 = chunk_names(current_chunk_number)
+            current_split_file_1 = fastq_write_1(current_file_name_1)
+            current_split_file_2 = fastq_write_2(current_file_name_2)
+            try:
+                for i, (line_1, line_2) in enumerate(itertools.zip_longest(fastq_1, fastq_2)):
+                    if line_1 is None or line_2 is None:
+                        raise ValueError("FASTQ files {} and {} have a different number of "
+                                         "lines!".format(fastq_file_1, fastq_file_2))
+                    if i % 4 == 0:
+                        if current_chunk_size >= chunk_size:
+                            current_split_file_1.close()
+                            current_split_file_2.close()
+                            q.put((current_file_name_1, current_file_name_2))
+                            current_chunk_size = 0
+                            current_chunk_number += 1
+                            current_file_name_1, current_file_name_2 = chunk_names(current_chunk_number)
+                            current_split_file_1 = fastq_write_1(current_file_name_1)
+                            current_split_file_2 = fastq_write_2(current_file_name_2)
+                        current_chunk_size += 1
+                    current_split_file_1.write(line_1)
+                    current_split_file_2.write(line_2)
+            finally:
+                current_split_file_1.close()
+                current_split_file_2.close()
     q.put((current_file_name_1, current_file_name_2))
     q.put(None)
 
 
+class _SplitError(object):
+    def __init__(self, exception):
+        self.exception = exception
+
+
 def split_fastq(fastq_file, output_folder, chunk_size=10000000, parallel=True, unzip=False):
+    """
+    Split a FASTQ file (or a pair of FASTQ files) into chunks.
+
+    :param fastq_file: Path to FASTQ file (may be gzipped), or tuple/list of
+                       two paths (mates)
+    :param output_folder: Output folder for the chunk files
+    :param chunk_size: Number of reads per chunk
+    :param parallel: Split in a thread while chunks are being consumed
+    :param unzip: Write uncompressed chunks
+    :return: iterator over chunk file names (tuples of two names for pairs)
+    """
     if isinstance(fastq_file, string_types):
         _worker = _split_fastq_worker
     else:
+        if len(fastq_file) != 2:
+            raise ValueError("Need exactly two FASTQ files for pairs, got {}".format(len(fastq_file)))
         _worker = _split_fastq_pair_worker
 
-    q = multiprocessing.Queue()
+    q = queue.Queue()
+
+    def _run():
+        try:
+            _worker(fastq_file, output_folder, chunk_size=chunk_size, q=q, unzip=unzip)
+        except BaseException as e:
+            q.put(_SplitError(e))
+
     t = None
     if parallel:
-        t = threading.Thread(target=_worker, args=(
-            fastq_file, output_folder
-        ), kwargs={
-            'chunk_size': chunk_size,
-            'q': q,
-            'unzip': unzip
-        })
+        t = threading.Thread(target=_run)
         t.daemon = True
         t.start()
     else:
-        _worker(fastq_file, output_folder, chunk_size=chunk_size, q=q, unzip=unzip)
+        _run()
 
     while True:
         file_name = q.get()
         if file_name is None:
             break
+        if isinstance(file_name, _SplitError):
+            if t is not None:
+                t.join()
+            raise file_name.exception
         yield file_name
-
-    q.close()
-    q.join_thread()
 
     if parallel:
         t.join()
@@ -311,9 +349,11 @@ def merge_sam(input_sams, output_sam, tmp=None):
     output_sam = os.path.expanduser(output_sam)
     first_sam = os.path.expanduser(input_sams[0])
 
+    # tmp: True for a new temporary directory, or the path of a directory in
+    # which one is created. Only that new directory is removed afterwards.
     if tmp is not None:
         if isinstance(tmp, string_types):
-            tmp = os.path.expanduser(tmp)
+            tmp = tempfile.mkdtemp(dir=os.path.expanduser(tmp))
         elif tmp:
             tmp = tempfile.mkdtemp()
 
@@ -342,6 +382,16 @@ def merge_sam(input_sams, output_sam, tmp=None):
 
 
 def reads_with_same_qname(iterator, last_read=None):
+    """
+    Collect consecutive alignments with the same read name.
+
+    :param iterator: iterator over :class:`~pysam.AlignedSegment`
+    :param last_read: first alignment of the group, if already read
+                      from the iterator
+    :return: tuple (read name as bytes, list of mapped alignments,
+             first alignment of the next group or None at the end)
+    :raises StopIteration: if there are no more alignments
+    """
     if last_read is not None:
         read = last_read
     else:
@@ -349,18 +399,29 @@ def reads_with_same_qname(iterator, last_read=None):
     qname = read.qname.encode('utf-8')
 
     reads = []
+    next_read = read
     try:
-        next_read = read
         while natural_cmp(next_read.qname.encode('utf-8'), qname) == 0:
             if not next_read.is_unmapped:
                 reads.append(next_read)
             next_read = next(iterator)
     except StopIteration:
         next_read = None
-        if len(reads) == 0:
-            raise
 
     return qname, reads, next_read
+
+
+def _qname_groups(iterator):
+    """Iterate over (read name, mapped alignments) of consecutive groups."""
+    last_read = None
+    while True:
+        try:
+            qname, reads, last_read = reads_with_same_qname(iterator, last_read=last_read)
+        except StopIteration:
+            return
+        yield qname, reads
+        if last_read is None:
+            return
 
 
 def split_sam_pairs(sam_file_1, sam_file_2, output_prefix,
@@ -371,26 +432,37 @@ def split_sam_pairs(sam_file_1, sam_file_2, output_prefix,
     :param sam_file_1: Path to SAM/BAM file or :class:`~pysam.AlignmentFile`
     :param sam_file_2: Path to SAM/BAM file or :class:`~pysam.AlignmentFile`
     :param output_prefix: prefix str that will form the output files of the form
-                          <output_prefix>_<n>.bam
+                          <output_prefix>_<n>.sam
     :param check_sorted: If True, will raise an Exception if SAM/BAM files are not
                          sorted by read name
-    :param chunk_size: Number of
+    :param chunk_size: Number of read pairs per chunk
     :return: iterator over tuples with path to chunk output file, valid read pairs,
-             unmappable read pairs
+             unmappable read pairs (read names without a mapped alignment in
+             both files)
     """
     logger.debug("Chunk size: {}".format(chunk_size))
+    opened = []
     if isinstance(sam_file_1, pysam.AlignmentFile):
         sam1 = sam_file_1
     else:
         sam1 = pysam.AlignmentFile(sam_file_1)
+        opened.append(sam1)
 
     if isinstance(sam_file_2, pysam.AlignmentFile):
         sam2 = sam_file_2
     else:
         sam2 = pysam.AlignmentFile(sam_file_2)
+        opened.append(sam2)
 
-    sam1_iter = iter(sam1)
-    sam2_iter = iter(sam2)
+    def groups(sam, label):
+        previous = None
+        for qname, reads in _qname_groups(iter(sam)):
+            if check_sorted and previous is not None and natural_cmp(previous, qname) > 0:
+                raise ValueError("{} SAM file is not sorted by "
+                                 "read name (samtools sort -n)! Read names:"
+                                 "{} and {}".format(label, previous, qname))
+            previous = qname
+            yield qname, reads
 
     output_counter = 0
     output_base = output_prefix + "_{}.sam"
@@ -398,29 +470,32 @@ def split_sam_pairs(sam_file_1, sam_file_2, output_prefix,
     output_file = open(output_file_name, 'w')
     output_file.write(str(sam1.header))
 
-    get_reads = reads_with_same_qname
     unmappable = 0
     total = 0
     try:
-        qname1, reads1, next_read1 = get_reads(sam1_iter)
-        qname2, reads2, next_read2 = get_reads(sam2_iter)
+        groups1 = groups(sam1, 'First')
+        groups2 = groups(sam2, 'Second')
+        group1 = next(groups1, None)
+        group2 = next(groups2, None)
 
-        while True:
-            check1 = False
-            check2 = False
-            previous_qname1 = qname1
-            previous_qname2 = qname2
-
+        while group1 is not None and group2 is not None:
+            qname1, reads1 = group1
+            qname2, reads2 = group2
             cmp = natural_cmp(qname1, qname2)
             if cmp == 0:  # read name identical
-                read_counter = 0
-                if len(reads1) + len(reads2) > 1:
+                # both mates need at least one mapped alignment, otherwise
+                # alignments of a single mate would be paired with each other
+                if len(reads1) > 0 and len(reads2) > 0:
                     total += 1
-                    for read in reads1 + reads2:
+                    # mates are mapped separately, so mark which mate each
+                    # alignment belongs to (needed to resolve chimeric reads)
+                    for read in reads1:
+                        read.flag = (read.flag | 0x40) & ~0x80
                         output_file.write(read.to_string() + '\n')
-                        read_counter += 1
-
-                if read_counter == 0:
+                    for read in reads2:
+                        read.flag = (read.flag | 0x80) & ~0x40
+                        output_file.write(read.to_string() + '\n')
+                else:
                     unmappable += 1
 
                 if total >= chunk_size:
@@ -433,35 +508,62 @@ def split_sam_pairs(sam_file_1, sam_file_2, output_prefix,
                     total = 0
                     unmappable = 0
 
-                qname1, reads1, next_read1 = get_reads(sam1_iter, last_read=next_read1)
-                qname2, reads2, next_read2 = get_reads(sam2_iter, last_read=next_read2)
-            elif cmp < 0:  # first pointer behind
-                qname1, reads1, next_read1 = get_reads(sam1_iter, last_read=next_read1)
-                check1 = True
+                group1 = next(groups1, None)
+                group2 = next(groups2, None)
+            elif cmp < 0:  # first pointer behind: no mate in the second file
                 unmappable += 1
-            else:  # second pointer behind
-                qname2, reads2, next_read2 = get_reads(sam2_iter, last_read=next_read2)
-                check2 = True
+                group1 = next(groups1, None)
+            else:  # second pointer behind: no mate in the first file
                 unmappable += 1
+                group2 = next(groups2, None)
 
-            # check that the files are sorted
-            if check_sorted:
-                if check1 and natural_cmp(previous_qname1, qname1) > 0:
-                    raise ValueError("First SAM file is not sorted by "
-                                     "read name (samtools sort -n)! Read names:"
-                                     "{} and {}".format(previous_qname1, qname1))
-                if check2 and natural_cmp(previous_qname2, qname2) > 0:
-                    raise ValueError("Second SAM file is not sorted by "
-                                     "read name (samtools sort -n)! Read names:"
-                                     "{} and {}".format(previous_qname2, qname2))
-    except StopIteration:
-        pass
+        # reads left in one of the files have no mate
+        while group1 is not None:
+            unmappable += 1
+            group1 = next(groups1, None)
+        while group2 is not None:
+            unmappable += 1
+            group2 = next(groups2, None)
     finally:
         output_file.close()
+        for f in opened:
+            f.close()
+
+    # not in 'finally': yielding there breaks closing the generator early and
+    # would hand out the last chunk even after an error
+    if total == 0 and unmappable == 0 and output_counter > 0:
+        # the previous chunk was exactly full
+        os.remove(output_file_name)
+    else:
         yield output_file_name, total, unmappable
 
 
+def _bed_line(region, **kwargs):
+    # FAN-C regions are 1-based and closed, BED is 0-based and half-open
+    # (GenomicRegion.as_bed_line writes the start unchanged)
+    fields = region.as_bed_line(**kwargs).split('\t')
+    fields[1] = str(int(region.start) - 1)
+    return '\t'.join(fields)
+
+
+def _gff_line(region, **kwargs):
+    # FAN-C regions and GFF are both 1-based and closed
+    # (GenomicRegion.as_gff_line writes start + 1)
+    fields = region.as_gff_line(**kwargs).split('\t')
+    fields[3] = str(int(region.start))
+    return '\t'.join(fields)
+
+
 def write_bed(file_name, regions, mode='w', **kwargs):
+    """
+    Write FAN-C regions (1-based, closed intervals) to a BED file
+    (0-based, half-open intervals).
+
+    :param file_name: Output path, '-' for stdout, or an open file
+    :param regions: iterable of :class:`~genomic_regions.GenomicRegion`
+    :param mode: File mode
+    :param kwargs: Passed to :func:`~genomic_regions.GenomicRegion.as_bed_line`
+    """
     if file_name == '-':
         bed_file = sys.stdout
         must_close = False
@@ -474,7 +576,7 @@ def write_bed(file_name, regions, mode='w', **kwargs):
 
     try:
         for region in regions:
-            bed_file.write(region.as_bed_line(**kwargs) + '\n')
+            bed_file.write(_bed_line(region, **kwargs) + '\n')
     finally:
         if must_close:
             bed_file.close()
@@ -485,6 +587,14 @@ def write_bed(file_name, regions, mode='w', **kwargs):
 
 
 def write_gff(file_name, regions, mode='w', **kwargs):
+    """
+    Write FAN-C regions (1-based, closed intervals) to a GFF file.
+
+    :param file_name: Output path, '-' for stdout, or an open file
+    :param regions: iterable of :class:`~genomic_regions.GenomicRegion`
+    :param mode: File mode
+    :param kwargs: Passed to :func:`~genomic_regions.GenomicRegion.as_gff_line`
+    """
     if file_name == '-':
         gff_file = sys.stdout
         must_close = False
@@ -497,7 +607,7 @@ def write_gff(file_name, regions, mode='w', **kwargs):
 
     try:
         for region in regions:
-            gff_file.write(region.as_gff_line(**kwargs) + '\n')
+            gff_file.write(_gff_line(region, **kwargs) + '\n')
     finally:
         if must_close:
             gff_file.close()
@@ -508,77 +618,121 @@ def write_gff(file_name, regions, mode='w', **kwargs):
 
 
 def write_bigwig(file_name, regions, mode='w', score_field='score'):
+    """
+    Write region scores to a BigWig file.
+
+    Chromosomes appear in the order of their first region, intervals are
+    sorted by start, and each chromosome length is the largest region end.
+    Regions without the score field get NaN.
+
+    :param file_name: Output path
+    :param regions: iterable of :class:`~genomic_regions.GenomicRegion`
+                    (1-based, closed intervals)
+    :param mode: File mode
+    :param score_field: Region attribute holding the value
+    """
     logger.debug("Writing output...")
-    bw = pyBigWig.open(file_name, mode)
 
-    chromosomes = []
+    chromosome_order = dict()
     chromosome_lengths = defaultdict(int)
-    interval_chromosomes = []
-    interval_starts = []
-    interval_ends = []
-    interval_values = []
+    intervals = []
     for region in regions:
-        if not isinstance(region.chromosome, str):
-            chromosome = region.chromosome.decode() if isinstance(region.chromosome, bytes) \
-                else region.chromosome.encode('ascii', 'ignore')
-        else:
-            chromosome = region.chromosome
+        chromosome = region.chromosome
+        if isinstance(chromosome, bytes):
+            chromosome = chromosome.decode()
+        elif not isinstance(chromosome, str):
+            chromosome = str(chromosome)
 
-        if chromosome not in chromosome_lengths:
-            chromosomes.append(chromosome)
-        chromosome_lengths[chromosome] = region.end
+        if chromosome not in chromosome_order:
+            chromosome_order[chromosome] = len(chromosome_order)
+        chromosome_lengths[chromosome] = max(chromosome_lengths[chromosome], int(region.end))
 
-        interval_chromosomes.append(chromosome)
-        interval_starts.append(region.start - 1)
-        interval_ends.append(region.end)
         try:
             score = float(getattr(region, score_field))
-        except AttributeError:
+        except (AttributeError, TypeError):
             score = np.nan
-        interval_values.append(score)
+        intervals.append((chromosome_order[chromosome], int(region.start) - 1, int(region.end),
+                          chromosome, score))
 
-    header = []
-    for chromosome in chromosomes:
-        chromosome_length = chromosome_lengths[chromosome]
-        header.append((chromosome, chromosome_length))
-    bw.addHeader(header)
+    if len(intervals) == 0:
+        raise ValueError("No regions to write to {}".format(file_name))
+    intervals.sort(key=lambda x: (x[0], x[1], x[2]))
 
-    bw.addEntries(interval_chromosomes, interval_starts, ends=interval_ends, values=interval_values)
-
-    bw.close()
+    bw = pyBigWig.open(file_name, mode)
+    try:
+        bw.addHeader([(chromosome, chromosome_lengths[chromosome]) for chromosome in chromosome_order])
+        bw.addEntries([i[3] for i in intervals], [i[1] for i in intervals],
+                      ends=[i[2] for i in intervals], values=[i[4] for i in intervals])
+    finally:
+        bw.close()
     return file_name
 
 
+def _is_bam(file_name):
+    """True if the file is BAM (BGZF-compressed with the BAM magic)."""
+    try:
+        with gzip.open(file_name, 'rb') as f:
+            return f.read(4) == b'BAM\x01'
+    except (OSError, EOFError):
+        return False
+
+
 def sort_natural_sam(sam_file, output_file=None, sambamba=True, threads=1, _sambamba_path='sambamba'):
-    if which(_sambamba_path) is None and sambamba:
+    """
+    Sort a SAM/BAM file by read name (``samtools sort -n`` order).
+
+    Uses sambamba for BAM input and output if available, otherwise (and if
+    sambamba fails) samtools via pysam. The result is written to a temporary
+    file next to the destination and only moved into place if sorting
+    succeeded, so the input is never replaced by a partial or empty file.
+
+    :param sam_file: Path to SAM/BAM file
+    :param output_file: Output path. If None, the input file is replaced by
+                        the sorted file
+    :param sambamba: Use sambamba if possible
+    :param threads: Number of sorting threads
+    :return: path to the sorted file
+    """
+    sam_file = os.path.expanduser(sam_file)
+    replace_input = output_file is None
+    output_file = sam_file if replace_input else os.path.expanduser(output_file)
+    extension = os.path.splitext(output_file)[1]
+
+    if sambamba and which(_sambamba_path) is None:
         logger.info('Cannot find {} on this machine, falling back to samtools sort. '
                     'This is not a problem, but if you want to speed up your SAM/BAM '
                     'file sorting, install sambamba and ensure it is in your PATH!'.format(_sambamba_path))
         sambamba = False
 
-    basename, extension = os.path.splitext(sam_file)
+    if sambamba and (extension.lower() != '.bam' or not _is_bam(sam_file)):
+        # sambamba reads and writes BAM only
+        logger.info("sambamba needs BAM input and output, using samtools sort")
+        sambamba = False
 
-    replace_input = False
-    if output_file is None:
-        with tempfile.NamedTemporaryFile(delete=False, prefix='fanc_', suffix=extension) as f:
-            output_file = f.name
-        replace_input = True
+    fd, tmp_output_file = tempfile.mkstemp(prefix='fanc_sort_', suffix=extension,
+                                           dir=os.path.dirname(os.path.abspath(output_file)))
+    os.close(fd)
+    try:
+        sorted_ok = False
+        if sambamba:
+            logger.debug("Using sambamba to sort")
+            sambamba_command = [_sambamba_path, 'sort', '-N', '-t', str(threads),
+                                '-o', tmp_output_file, sam_file]
+            ret = subprocess.call(sambamba_command)
+            if ret == 0:
+                sorted_ok = True
+            else:
+                logger.warning("{} failed, falling back to pysam/samtools".format(_sambamba_path))
 
-    if sambamba:
-        logger.debug("Using sambamba to sort")
-        sambamba_command = [_sambamba_path, 'sort', '-N', '-t', str(threads), '-o', output_file, sam_file]
-        ret = subprocess.call(sambamba_command)
-        if ret != 0:
-            sambamba = False
-            logger.warning("{} failed, falling back to pysam/samtools".format(_sambamba_path))
-    else:
-        logger.debug("Using pysam to sort")
-        pysam.sort('-n', '-o', output_file, sam_file)
+        if not sorted_ok:
+            logger.debug("Using pysam to sort")
+            pysam.sort('-n', '-@', str(max(0, threads - 1)), '-o', tmp_output_file, sam_file)
 
-    if replace_input:
-        logger.info("Replacing input SAM/BAM file {} with sorted version...".format(sam_file))
-        shutil.copy(output_file, sam_file)
-        os.remove(output_file)
-        output_file = sam_file
+        if replace_input:
+            logger.info("Replacing input SAM/BAM file {} with sorted version...".format(sam_file))
+        shutil.move(tmp_output_file, output_file)
+    finally:
+        if os.path.exists(tmp_output_file):
+            os.remove(tmp_output_file)
 
     return output_file

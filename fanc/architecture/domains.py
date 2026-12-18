@@ -20,9 +20,8 @@ class RegionScoreTable(RegionsTable):
     _classid = 'REGIONSCORETABLE'
 
     def __init__(*args, **kwargs):
-        additional_fields = kwargs.get('additional_fields', None)
-        if additional_fields is None:
-            additional_fields = {}
+        # copy, so the caller's dict is not modified
+        additional_fields = dict(kwargs.get('additional_fields', None) or {})
         additional_fields['score'] = tables.Float32Col(pos=0)
         kwargs['additional_fields'] = additional_fields
 
@@ -34,7 +33,7 @@ class RegionScoreTable(RegionsTable):
 
         :return: list of float
         """
-        return self.region_data('score')
+        return list(self.region_data('score'))
 
 
 class RegionMultiScoreTable(RegionsTable):
@@ -43,9 +42,8 @@ class RegionMultiScoreTable(RegionsTable):
 
     def __init__(self, score_fields=None, *args, **kwargs):
         if score_fields is not None:
-            additional_fields = kwargs.get('additional_fields', None)
-            if additional_fields is None:
-                additional_fields = {}
+            # copy, so the caller's dict is not modified
+            additional_fields = dict(kwargs.get('additional_fields', None) or {})
             for i, score_field in enumerate(score_fields):
                 additional_fields[score_field] = tables.Float32Col(pos=i)
             kwargs['additional_fields'] = additional_fields
@@ -60,9 +58,17 @@ class RegionScoreParameterTable(RegionMultiScoreTable):
     def __init__(self, parameter_values=None, parameter_prefix='score_', *args, **kwargs):
         if parameter_values is None:
             RegionMultiScoreTable.__init__(self, None, *args, **kwargs)
-            prefix = self.meta.parameter_prefix
+            try:
+                prefix = self.meta.parameter_prefix
+                parameters = self.meta.parameter_values
+            except (AttributeError, KeyError):
+                # new object without parameters (or a file written without them)
+                prefix, parameters = parameter_prefix, []
+                if self.file.mode != 'r':
+                    self.meta['parameter_values'] = parameters
+                    self.meta['parameter_prefix'] = prefix
             self._parameter_prefix = prefix.decode('utf-8') if isinstance(prefix, bytes) else prefix
-            self._parameters = self.meta.parameter_values
+            self._parameters = list(parameters)
             self._score_fields = self._score_field_converter()
         else:
             self._parameter_prefix = parameter_prefix
@@ -86,7 +92,7 @@ class RegionScoreParameterTable(RegionMultiScoreTable):
         :return: list of scores
         """
         score_field = self._score_field_converter([parameter])[0]
-        return self.region_data(score_field, scores)
+        return list(self.region_data(score_field, scores))
 
     def score_regions(self, parameter, **kwargs):
         """
@@ -176,9 +182,12 @@ class InsulationScore(RegionScoreTable):
                  *args, **kwargs):
 
         insulation_scores = InsulationScores.from_hic(hic, window_size_in_bp, *args, **kwargs)
-        insulation_score_regions = cls(file_name=file_name, mode='w', tmpdir=tmpdir)
-        insulation_score_regions.add_regions(hic.regions, preserve_attributes=False)
-        insulation_score_regions.region_data('score', insulation_scores.scores(window_size_in_bp))
+        try:
+            insulation_score_regions = cls(file_name=file_name, mode='w', tmpdir=tmpdir)
+            insulation_score_regions.add_regions(hic.regions, preserve_attributes=False)
+            insulation_score_regions.region_data('score', insulation_scores.scores(window_size_in_bp))
+        finally:
+            insulation_scores.close()
 
         return insulation_score_regions
 
@@ -191,6 +200,9 @@ class InsulationScores(RegionScoreParameterTable):
     _classid = 'INSULATIONSCORES'
 
     def __init__(*args, **kwargs):
+        # args: (self, parameter_values, parameter_prefix, ...)
+        if len(args) < 3:
+            kwargs.setdefault('parameter_prefix', 'insulation_')
         RegionScoreParameterTable.__init__(*args, **kwargs)
 
     @property
@@ -247,6 +259,8 @@ class InsulationScores(RegionScoreParameterTable):
                                from different samples for comparison, this is
                                recommended
         :param subtract_mean: For normalisation, subtract mean instead of dividing by it.
+                              Intended for matrices that are already log-transformed, and
+                              therefore cannot be combined with ``log=True``.
         :param log: Log2-transform insulation scores after calculation. In the default
                     parameters, this makes scores roughly symmetrical around 0.
         :return: :class:`~fanc.architecture.domains.InsulationScores`
@@ -255,7 +269,18 @@ class InsulationScores(RegionScoreParameterTable):
             window_sizes = [window_sizes]
         window_sizes = sorted(window_sizes)
 
+        if normalise and subtract_mean and log:
+            raise ValueError("Cannot log2-transform insulation scores after subtracting the "
+                             "mean: scores below the mean would become NaN. Mean subtraction "
+                             "is intended for log-transformed matrices, use log=False.")
+        if window_offset < 0:
+            raise ValueError("window_offset must be 0 or larger, got {}".format(window_offset))
+
         bin_window_sizes = [int(hic.distance_to_bins(w) / 2) for w in window_sizes]
+        for window_size, bin_window_size in zip(window_sizes, bin_window_sizes):
+            if bin_window_size < 1:
+                raise ValueError("Insulation window size {} is too small: it must span at least "
+                                 "two bins ({} bp)".format(window_size, 2 * hic.bin_size))
 
         insulation_scores = cls(parameter_prefix='insulation_',
                                 parameter_values=window_sizes,
@@ -264,7 +289,10 @@ class InsulationScores(RegionScoreParameterTable):
         insulation_scores.add_regions(hic.regions, preserve_attributes=False)
 
         if geometric_mean:
-            avg_stat = nangmean
+            def avg_stat(a):
+                # zero scores have no logarithm; leave them out of the mean
+                a = np.asarray(a)
+                return nangmean(a[a > 0])
         else:
             avg_stat = np.nanmean
 
@@ -300,38 +328,29 @@ class InsulationScores(RegionScoreParameterTable):
             # add imputed values, if requested
             if impute_missing:
                 expected = intra_expected_chromosome[chromosome]
+                unmappable = [ix for ix in range(chromosome_start, chromosome_stop)
+                              if not mappable[ix]]
 
-                covered = set()
-                for ix in range(chromosome_start, chromosome_stop):
-                    if not mappable[ix]:
-                        for w_ix, bin_window_size in enumerate(bin_window_sizes):
-                            sink = ix
-                            for source in range(max(chromosome_start, ix - bin_window_size - window_offset - 2), ix):
-                                if (source, sink) in covered:
-                                    continue
-                                covered.add((source, sink))
-                                weight = expected[sink - source]
-                                i = source - chromosome_start + window_offset
-                                j = sink - chromosome_start - window_offset
+                for w_ix, bin_window_size in enumerate(bin_window_sizes):
+                    # distance between the first row and the last column of a window
+                    max_distance = 2 * bin_window_size + 2 * window_offset - 2
+                    # pixels already imputed for this window size (both bins unmappable)
+                    covered = set()
+                    for ix in unmappable:
+                        for other in range(max(chromosome_start, ix - max_distance),
+                                           min(chromosome_stop, ix + max_distance + 1)):
+                            source, sink = (other, ix) if other < ix else (ix, other)
+                            if (source, sink) in covered:
+                                continue
+                            covered.add((source, sink))
+                            weight = expected[sink - source]
+                            i = source - chromosome_start + window_offset
+                            j = sink - chromosome_start - window_offset
 
-                                start = max(i, j - bin_window_size + 1)
-                                stop = min(j + 1, i + bin_window_size)
-                                for ii_bin in range(start, stop):
-                                    values_by_chromosome[w_ix][ii_bin] += weight
-
-                            source = ix
-                            for sink in range(ix, min(chromosome_stop, ix + window_offset + bin_window_size + 2)):
-                                if (source, sink) in covered:
-                                    continue
-                                covered.add((source, sink))
-                                weight = expected[sink - source]
-                                i = source - chromosome_start + window_offset
-                                j = sink - chromosome_start - window_offset
-
-                                start = max(i, j - bin_window_size + 1)
-                                stop = min(j + 1, i + bin_window_size)
-                                for ii_bin in range(start, stop):
-                                    values_by_chromosome[w_ix][ii_bin] += weight
+                            start = max(i, j - bin_window_size + 1)
+                            stop = min(j + 1, i + bin_window_size)
+                            for ii_bin in range(start, stop):
+                                values_by_chromosome[w_ix][ii_bin] += weight
 
                 for w_ix, bin_window_size in enumerate(bin_window_sizes):
                     for k in range(len(values_by_chromosome[w_ix])):
@@ -380,10 +399,8 @@ class InsulationScores(RegionScoreParameterTable):
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore", category=RuntimeWarning)
 
-                    ii_by_chromosome = np.array(ii_by_chromosome)
-                    if geometric_mean:
-                        ii_by_chromosome[ii_by_chromosome == 0] = np.nan
-                    
+                    ii_by_chromosome = np.array(ii_by_chromosome, dtype=float)
+
                     if normalise:
                         logger.debug("Normalising insulation score")
                         
@@ -429,9 +446,12 @@ class DirectionalityIndex(RegionScoreTable):
     def from_hic(cls, hic, window_size=2000000,
                  file_name=None, tmpdir=None, *args, **kwargs):
         directionality_indexes = DirectionalityIndexes.from_hic(hic, window_size, *args, **kwargs)
-        directionality_index_regions = cls(file_name=file_name, mode='w', tmpdir=tmpdir)
-        directionality_index_regions.add_regions(hic.regions, preserve_attributes=False)
-        directionality_index_regions.region_data('score', directionality_indexes.score(window_size))
+        try:
+            directionality_index_regions = cls(file_name=file_name, mode='w', tmpdir=tmpdir)
+            directionality_index_regions.add_regions(hic.regions, preserve_attributes=False)
+            directionality_index_regions.region_data('score', directionality_indexes.scores(window_size))
+        finally:
+            directionality_indexes.close()
 
         return directionality_index_regions
 
@@ -441,6 +461,9 @@ class DirectionalityIndexes(RegionScoreParameterTable):
     _classid = 'DIRECTIONALITYINDEXES'
 
     def __init__(*args, **kwargs):
+        # args: (self, parameter_values, parameter_prefix, ...)
+        if len(args) < 3:
+            kwargs.setdefault('parameter_prefix', 'directionality_')
         RegionScoreParameterTable.__init__(*args, **kwargs)
 
     @property
@@ -458,6 +481,14 @@ class DirectionalityIndexes(RegionScoreParameterTable):
         """
         Compute the directionality index for multiple window sizes.
 
+        For each bin, contacts with up to w bins upstream (A) and downstream (B)
+        are summed, where w is half the window size in bins. Near a chromosome
+        end, both sides are shortened to the distance d from that end, so that
+        A and B are always summed over windows of equal size. Each sum is
+        corrected for unmappable bins in its window (bins i-d..i-1 and
+        i+1..i+d). The index is NaN for unmappable bins and where fewer than
+        w/2 bins of either window are mappable.
+
         :param hic: A compatible Hi-C object
         :param window_sizes: A list of window sizes
         :param weight_field: Internal. Key of the weight attribute for an edge in this object.
@@ -467,12 +498,14 @@ class DirectionalityIndexes(RegionScoreParameterTable):
         :param kwargs: Keyword arguments passed on to :class:`~fanc.matrix.RegionMatrixTable.edges`
         :return: :class:`~fanc.architecture.domains.DirectionalityIndexes`
         """
-        kwargs['lazy'] = True
-
         if isinstance(window_sizes, int):
             window_sizes = [window_sizes]
         window_sizes = list(window_sizes)
         bin_window_sizes = [int(hic.distance_to_bins(w) / 2) for w in window_sizes]
+        for window_size, bin_window_size in zip(window_sizes, bin_window_sizes):
+            if bin_window_size < 1:
+                raise ValueError("Directionality window size {} is too small: it must span at "
+                                 "least two bins ({} bp)".format(window_size, 2 * hic.bin_size))
 
         directionality_indexes = cls(parameter_prefix='directionality_',
                                      parameter_values=list(window_sizes),
@@ -484,21 +517,11 @@ class DirectionalityIndexes(RegionScoreParameterTable):
 
         n_bins = len(hic.regions)
 
-        # find the distances of each region to the chromosome ends in bins
+        # distance of each bin to the nearest end of its chromosome, in bins
         boundary_dist = np.zeros(n_bins, dtype=int)
-        last_chromosome = None
-        last_chromosome_index = 0
-        for i, region in enumerate(hic.regions(lazy=True)):
-            chromosome = region.chromosome
-            if last_chromosome is not None and chromosome != last_chromosome:
-                chromosome_length = i - last_chromosome_index
-                for j in range(chromosome_length):
-                    boundary_dist[last_chromosome_index + j] = min(j, i - last_chromosome_index - 1 - j)
-                last_chromosome_index = i
-            last_chromosome = chromosome
-        chromosome_length = n_bins - last_chromosome_index
-        for j in range(chromosome_length):
-            boundary_dist[last_chromosome_index + j] = min(j, n_bins - last_chromosome_index - 1 - j)
+        for chromosome, (start, stop) in hic.chromosome_bins.items():
+            ix = np.arange(start, stop)
+            boundary_dist[start:stop] = np.minimum(ix - start, stop - 1 - ix)
 
         left_sums = [np.zeros(n_bins) for _ in window_sizes]
         right_sums = [np.zeros(n_bins) for _ in window_sizes]
@@ -507,47 +530,39 @@ class DirectionalityIndexes(RegionScoreParameterTable):
         for edge in hic.edges(**kwargs):
             source = edge.source
             sink = edge.sink
-            weight = getattr(edge, weight_field)
             if source == sink:
                 continue
+            weight = getattr(edge, weight_field)
+            distance = sink - source
 
             for w_ix, bin_window_size in enumerate(bin_window_sizes):
-                if sink - source <= bin_window_size:
-                    if boundary_dist[sink] >= sink - source:
+                if distance <= bin_window_size:
+                    if distance <= boundary_dist[sink]:
                         left_sums[w_ix][sink] += weight
-                    if boundary_dist[source] >= sink - source:
+                    if distance <= boundary_dist[source]:
                         right_sums[w_ix][source] += weight
 
-        mappability = hic.mappable()
+        mappable = np.asarray(hic.mappable(), dtype=bool)
+        # cumulative[k] = number of mappable bins before bin k
+        cumulative = np.concatenate([[0], np.cumsum(mappable)])
+        ix = np.arange(n_bins)
 
-        directionality_index = [np.zeros(n_bins) for _ in window_sizes]
-        for w_ix, bin_window_size in enumerate(bin_window_sizes):
-            corr, uncorr = 0, 0
-            for i in range(n_bins):
-                lm = np.sum(mappability[max(0, i - bin_window_size):i])
-                rm = np.sum(mappability[i:i + bin_window_size])
-                if lm / bin_window_size < 0.5 or rm / bin_window_size < 0.5:
-                    directionality_index[w_ix][i] = np.nan
-                    continue
+        for w_ix, (window_size, bin_window_size) in enumerate(zip(window_sizes, bin_window_sizes)):
+            d = np.minimum(bin_window_size, boundary_dist)
+            lm = cumulative[ix] - cumulative[ix - d]  # bins i-d .. i-1
+            rm = cumulative[ix + d + 1] - cumulative[ix + 1]  # bins i+1 .. i+d
+            valid = mappable & (lm >= bin_window_size / 2) & (rm >= bin_window_size / 2)
 
-                Au = left_sums[w_ix][i]
-                Bu = right_sums[w_ix][i]
-                # correct for mappability
-                A = Au + Au / lm * (bin_window_size - lm)
-                B = Bu + Bu / rm * (bin_window_size - rm)
+            with np.errstate(divide='ignore', invalid='ignore'):
+                # correct for unmappable bins in each window
+                a = left_sums[w_ix] * d / lm
+                b = right_sums[w_ix] * d / rm
+                e = (a + b) / 2
+                di = np.sign(b - a) * ((a - e) ** 2 / e + (b - e) ** 2 / e)
+            di[(e == 0) | (a == b)] = 0.
+            di[~valid] = np.nan
 
-                if Au != A:
-                    corr += 1
-                else:
-                    uncorr += 1
-
-                E = (A + B) / 2
-                if E != 0 and B - A != 0:
-                    directionality_index[w_ix][i] = ((B - A) / abs(B - A)) * ((((A - E) ** 2) / E) +
-                                                                              (((B - E) ** 2) / E))
-
-        for w_ix, window_size in enumerate(window_sizes):
-            directionality_indexes.scores(window_size, directionality_index[w_ix])
+            directionality_indexes.scores(window_size, di)
 
         return directionality_indexes
 
@@ -569,13 +584,17 @@ class Boundaries(RegionScoreTable):
         """
         Call insulation boundaries based on minima in an insulation vector of this object.
 
+        Boundaries are called separately for each chromosome.
+
         :param insulation_score: :class:`~fanc.architecture.domains.InsulationScores` or
-                                 :class:`~fanc.architecture.domains.InsulationScore` object
+                                 :class:`~fanc.architecture.domains.InsulationScore` object,
+                                 or any other region-based object or iterable of regions
         :param window_size: Window size in base pairs. Only necessary for
                             :class:`~fanc.architecture.domains.InsulationScores` objects
         :param min_score: Minimum difference between minimum and the closest maximum
                           in the insulation vector for a region to be considered a
-                          boundary
+                          boundary. Boundaries without a score (no maximum on one side)
+                          are dropped when this is set.
         :param delta_window: Window size in bins to control smoothing of the delta function
                              used to calculate the derivative of the insulation index.
                              Calculation takes into account d bins upstream and d
@@ -584,51 +603,70 @@ class Boundaries(RegionScoreTable):
         :param sub_bin_precision: Call boundaries with sub bin precision, by taking
                                   into account the precise zero transition of the delta vector.
         :param call_maxima: Call maxima instead of minima as boundaries
-        :param score_field:
-        :return: list of :class:`~fanc.data.genomic.GenomicRegion`
+        :param score_field: Region attribute holding the insulation score (not used
+                            for :class:`~fanc.architecture.domains.InsulationScores`)
+        :param kwargs: Keyword arguments passed to the new
+                       :class:`~fanc.architecture.domains.Boundaries` object
+        :return: :class:`~fanc.architecture.domains.Boundaries`
         """
         if isinstance(insulation_score, InsulationScores):
             logger.debug("Found multiple insulation scores, extracting window size {}".format(window_size))
             if window_size is None:
                 raise ValueError("Must provide window size!")
-            index = list(insulation_score.region_data('insulation_{}'.format(window_size)))
-            regions = list(insulation_score.regions)
-        elif isinstance(insulation_score, RegionBased):
-            logger.debug("Found RegionBased object, extracting regions and scores")
-            index = [getattr(r, score_field) for r in insulation_score.regions]
+            field = insulation_score._score_field_converter([window_size])[0]
+            index = list(insulation_score.region_data(field))
             regions = list(insulation_score.regions)
         else:
-            logger.debug("Assuming region iterator")
-            index = [getattr(r, score_field) for r in insulation_score]
-            regions = list(insulation_score)
+            if isinstance(insulation_score, RegionBased):
+                logger.debug("Found RegionBased object, extracting regions and scores")
+                regions = list(insulation_score.regions)
+            else:
+                logger.debug("Assuming region iterator")
+                # materialise first: the iterator may only be consumed once
+                regions = list(insulation_score)
+            index = [getattr(r, score_field) for r in regions]
 
+        index = np.array(index, dtype=float)
         if log:
             index = np.log2(index)
-        peaks = MaximaCallerDelta(index, window_size=delta_window, sub_bin_precision=sub_bin_precision)
-        if call_maxima:
-            minima, scores = peaks.get_maxima()
-        else:
-            minima, scores = peaks.get_minima()
+
+        # call boundaries per chromosome (runs of consecutive regions)
+        chromosome_ranges = []
+        for i, region in enumerate(regions):
+            if i == 0 or region.chromosome != regions[i - 1].chromosome:
+                chromosome_ranges.append([i, i + 1])
+            else:
+                chromosome_ranges[-1][1] = i + 1
 
         boundaries = []
-        for i, ix in enumerate(minima):
-            if min_score is not None and scores[i] < min_score:
-                continue
-            if sub_bin_precision:
-                region = regions[int(ix)]
-                fraction = ix % 1
-                shift = int((fraction - .5) * (region.end - region.start))
-                b = GenomicRegion(chromosome=region.chromosome,
-                                  start=region.start + shift,
-                                  end=region.end + shift,
-                                  score=scores[i])
+        for start, stop in chromosome_ranges:
+            peaks = MaximaCallerDelta(index[start:stop], window_size=delta_window,
+                                      sub_bin_precision=sub_bin_precision)
+            if call_maxima:
+                minima, scores = peaks.get_maxima()
             else:
-                region = regions[ix]
-                b = GenomicRegion(chromosome=region.chromosome,
-                                  start=region.start,
-                                  end=region.end,
-                                  score=scores[i])
-            boundaries.append(b)
+                minima, scores = peaks.get_minima()
+
+            for ix, score in zip(minima, scores):
+                if min_score is not None and not score >= min_score:
+                    continue
+                if sub_bin_precision:
+                    region = regions[start + int(ix)]
+                    # ix is a position in bin coordinates (bin centres at integers):
+                    # move the region by the fractional part of a bin
+                    fraction = ix % 1
+                    shift = int(round(fraction * (region.end - region.start + 1)))
+                    b = GenomicRegion(chromosome=region.chromosome,
+                                      start=region.start + shift,
+                                      end=region.end + shift,
+                                      score=score)
+                else:
+                    region = regions[start + ix]
+                    b = GenomicRegion(chromosome=region.chromosome,
+                                      start=region.start,
+                                      end=region.end,
+                                      score=score)
+                boundaries.append(b)
 
         boundary_regions = cls(**kwargs)
         boundary_regions.add_regions(boundaries)

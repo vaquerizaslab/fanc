@@ -4,11 +4,14 @@
 
 """
 
+import copy
+import inspect
 import logging
+import numbers
 import os
 import warnings
 from bisect import bisect_right
-from collections import defaultdict
+from collections import defaultdict, ChainMap
 
 import intervaltree
 import numpy as np
@@ -18,12 +21,39 @@ from future.utils import string_types
 from genomic_regions import RegionBased, GenomicRegion
 from .config import config
 from .general import Maskable, MaskedTable
-from .regions import LazyGenomicRegion, RegionsTable, RegionBasedWithBins
+from .regions import LazyGenomicRegion, RegionsTable, RegionBasedWithBins, all_regions
 from .tools.general import RareUpdateProgressBar, create_col_index, range_overlap, str_to_int
 from .tools.load import load
-import datetime
 
 logger = logging.getLogger(__name__)
+
+
+def mappable_pairs_by_distance(mappable):
+    """
+    Number of region pairs in which both regions are mappable, by distance.
+
+    :param mappable: boolean vector, one entry per region of a chromosome
+    :return: float array c with c[k] = number of regions i with both i and
+             i + k mappable, for k = 0 .. len(mappable) - 1
+    """
+    m = np.asarray(mappable).astype(bool).astype(np.float64)
+    d = len(m)
+    if d == 0:
+        return np.zeros(0)
+    if d <= 2048:
+        counts = np.correlate(m, m, mode='full')[d - 1:]
+    else:
+        # autocorrelation by FFT; the counts are integers far below the
+        # float64 precision, so rounding gives them exactly
+        n = 1 << int(np.ceil(np.log2(2 * d)))
+        f = np.fft.rfft(m, n)
+        counts = np.rint(np.fft.irfft(f * np.conj(f), n)[:d])
+    return counts + 0.0  # no negative zeros
+
+
+def _is_index(key):
+    """True for a single integer index (including numpy integers), not for bool."""
+    return isinstance(key, numbers.Integral) and not isinstance(key, (bool, np.bool_))
 
 
 class Edge(object):
@@ -68,16 +98,20 @@ class Edge(object):
         object.__setattr__(self, '_weight', None)
 
         for key, value in kwargs.items():
-            setattr(self, key.decode() if isinstance(key, bytes) else key, value)
+            setattr(self, key, value)
 
     def __getattr__(self, item):
         if item == '_weight_field' or item != self._weight_field:
             return object.__getattribute__(self, item)
 
+        weight = object.__getattribute__(self, '_weight')
+        if weight is None:
+            raise AttributeError("Edge has no {}".format(item))
+
         if self.expected is None:
-            return object.__getattribute__(self, '_weight') * self.bias
+            return weight * self.bias
         else:
-            return (object.__getattribute__(self, '_weight') * self.bias) / self.expected
+            return (weight * self.bias) / self.expected
 
     def __setattr__(self, key, value):
         if key == object.__getattribute__(self, '_weight_field'):
@@ -264,9 +298,8 @@ def as_edge(edge):
             isinstance(edge[0], GenomicRegion) and isinstance(edge[1], GenomicRegion):
         try:
             source, sink = edge[0].ix, edge[1].ix
-            if len(edge) > 2:
-                return Edge(source, sink, weight=edge[2])
-            return Edge(source, sink)
+            weight = edge[2] if len(edge) > 2 else 1
+            return Edge(source, sink, weight=weight)
         except AttributeError:
             pass
 
@@ -398,12 +431,12 @@ class RegionPairsContainer(RegionBased):
             row_key = key
             col_key = None
 
-        if isinstance(row_key, list) and isinstance(row_key[0], GenomicRegion):
+        if isinstance(row_key, list) and (len(row_key) == 0 or isinstance(row_key[0], GenomicRegion)):
             row_regions = row_key
         else:
             row_regions = self.regions(row_key, *args, **kwargs)
 
-        if isinstance(col_key, list) and isinstance(col_key[0], GenomicRegion):
+        if isinstance(col_key, list) and (len(col_key) == 0 or isinstance(col_key[0], GenomicRegion)):
             col_regions = col_key
         else:
             col_regions = self.regions(col_key, *args, **kwargs)
@@ -455,14 +488,14 @@ class RegionPairsContainer(RegionBased):
                        :func:`~RegionPairsContainer._add_edge`
         """
         if isinstance(edge, Edge):
-            self._add_edge(edge, *args, **kwargs)
-
             if check_nodes_exist:
                 n_regions = len(self.regions)
                 if edge.source >= n_regions or edge.sink >= n_regions:
                     raise ValueError("Node index ({}/{}) exceeds number of nodes ({}) in object".format(
                         edge.source, edge.sink, n_regions
                     ))
+
+            self._add_edge(edge, *args, **kwargs)
         elif isinstance(edge, list) or isinstance(edge, tuple):
             self.add_edge_from_list(edge)
         elif isinstance(edge, dict):
@@ -690,8 +723,6 @@ class RegionPairsContainer(RegionBased):
                 oe = kwargs.pop('oe', False)
                 oe_per_chromosome = kwargs.pop('oe_per_chromosome', True)
 
-                start = datetime.datetime.now()
-
                 if norm and hasattr(self._regions_pairs, 'bias_vector'):
                     bias = self._regions_pairs.bias_vector()
                 else:
@@ -727,14 +758,25 @@ class RegionPairsContainer(RegionBased):
                 for r in col_regions:
                     col_regions_by_chromosome[r.chromosome].append(r)
 
-                d = datetime.datetime.now() - start
-                # print("Startup: {}".format(d.total_seconds()))
+                def _ix(regions):
+                    return {r.ix for r in regions}
 
+                # Edges are undirected: the block (A, B) returns edges between rows on A
+                # and columns on B in either orientation. The mirrored block (B, A) is
+                # therefore redundant when rows and columns select the same regions on
+                # both chromosomes. Otherwise it is queried as well, skipping the edges
+                # the (A, B) block already returned.
                 chromosome_pairs = set()
                 for row_chromosome, row_chromosome_regions in row_regions_by_chromosome.items():
                     for col_chromosome, col_chromosome_regions in col_regions_by_chromosome.items():
+                        already_returned = None
                         if (col_chromosome, row_chromosome) in chromosome_pairs:
-                            continue
+                            previous_rows = _ix(row_regions_by_chromosome[col_chromosome])
+                            previous_cols = _ix(col_regions_by_chromosome[row_chromosome])
+                            if previous_rows == _ix(col_chromosome_regions) and \
+                                    previous_cols == _ix(row_chromosome_regions):
+                                continue
+                            already_returned = previous_rows, previous_cols
                         chromosome_pairs.add((row_chromosome, col_chromosome))
 
                         if row_chromosome == col_chromosome:
@@ -761,6 +803,10 @@ class RegionPairsContainer(RegionBased):
                             source, sink = edge.source, edge.sink
                             if check_valid and (not valid[source] or not valid[sink]):
                                 continue
+                            if already_returned is not None:
+                                a, b = already_returned
+                                if (source in a and sink in b) or (sink in a and source in b):
+                                    continue
                             edge.bias = bias[source] * bias[sink]
                             edge.expected = ex[abs(sink - source)]
                             yield edge
@@ -804,6 +850,8 @@ class RegionPairsContainer(RegionBased):
         logger.info("Checking if regions are identical")
         regions = list(pairs[0].regions)
         for matrix_object in pairs[1:]:
+            if len(matrix_object.regions) != len(regions):
+                return False
             try:
                 for r1, r2 in zip(regions, matrix_object.regions):
                     assert r1.chromosome == r2.chromosome
@@ -833,10 +881,11 @@ class RegionPairsContainer(RegionBased):
         if not RegionPairsContainer.regions_identical(pairs):
             raise ValueError("Regions in pair objects are not identical, cannot perform merge!")
 
-        merged_pairs.add_regions(pairs[0].regions(lazy=True))
+        merged_pairs.add_regions(all_regions(pairs[0]))
 
+        # non-lazy, unnormalised edges, so that all edge attributes are copied as stored
         for pair_object in pairs:
-            merged_pairs.add_edges(pair_object.edges(lazy=True))
+            merged_pairs.add_edges(pair_object.edges(lazy=False, norm=False, check_valid=False))
 
         return merged_pairs
 
@@ -962,34 +1011,55 @@ class RegionMatrixContainer(RegionPairsContainer, RegionBasedWithBins):
         """
         row_regions, col_regions, edges_iter = self.regions_and_edges(key, *args, **kwargs)
 
-        try:
-            row_offset = row_regions[0].ix
-            col_offset = col_regions[0].ix
-        except IndexError:
+        if len(row_regions) == 0 or len(col_regions) == 0:
             return row_regions, col_regions, []
 
         if score_field is None:
             score_field = self._default_score_field
 
+        def is_contiguous(regions):
+            first = regions[0].ix
+            return all(region.ix == first + i for i, region in enumerate(regions))
+
+        n_rows, n_cols = len(row_regions), len(col_regions)
+
         def offset_iter(edge_iter):
+            # contiguous regions: matrix position is the region index minus an offset
+            row_offset = row_regions[0].ix
+            col_offset = col_regions[0].ix
             for edge in edge_iter:
                 source, sink, weight = edge.source, edge.sink, getattr(edge, score_field, self._default_value)
 
                 i = source - row_offset
                 j = sink - col_offset
-                if i >= 0 and j >= 0:
-                    yield source, sink, i, j, weight
+                if 0 <= i < n_rows and 0 <= j < n_cols:
+                    yield i, j, weight
 
-                l = source - col_offset
                 k = sink - row_offset
-                if (i, j) != (k, l) and k >= 0 and l >= 0:
-                    yield source, sink, k, l, weight
+                l = source - col_offset
+                if (i, j) != (k, l) and 0 <= k < n_rows and 0 <= l < n_cols:
+                    yield k, l, weight
 
-        #edges_iter = self.edges((row_regions, col_regions), *args, **kwargs)
-        entry_iter = ((i, j, weight)
-                      for _, _, i, j, weight in offset_iter(edges_iter))
+        def lookup_iter(edge_iter):
+            # arbitrary region lists: look up the matrix position of each region index
+            row_positions = {region.ix: i for i, region in enumerate(row_regions)}
+            col_positions = {region.ix: i for i, region in enumerate(col_regions)}
+            for edge in edge_iter:
+                source, sink, weight = edge.source, edge.sink, getattr(edge, score_field, self._default_value)
 
-        return row_regions, col_regions, entry_iter
+                i = row_positions.get(source)
+                j = col_positions.get(sink)
+                if i is not None and j is not None:
+                    yield i, j, weight
+
+                k = row_positions.get(sink)
+                l = col_positions.get(source)
+                if k is not None and l is not None and (i, j) != (k, l):
+                    yield k, l, weight
+
+        if is_contiguous(row_regions) and is_contiguous(col_regions):
+            return row_regions, col_regions, offset_iter(edges_iter)
+        return row_regions, col_regions, lookup_iter(edges_iter)
 
     def matrix(self, key=None,
                log=False,
@@ -1004,7 +1074,10 @@ class RegionMatrixContainer(RegionPairsContainer, RegionBasedWithBins):
         :param log_base: Base of the log transformation. Default: 2; only used when
                          log=True
         :param default_value: (optional) set the default value of matrix entries
-                              that have no associated edge/contact
+                              that have no associated edge/contact. Pixels without
+                              contacts have an observed count of 0, so their O/E
+                              (``oe=True``) is 0 by default. In log O/E matrices they
+                              are -inf and masked (unless ``mask=False``).
         :param mask: If False, do not mask unmappable regions
         :param args: Positional arguments passed to
                      :func:`~fanc.matrix.RegionMatrixContainer.regions_and_matrix_entries`
@@ -1012,12 +1085,12 @@ class RegionMatrixContainer(RegionPairsContainer, RegionBasedWithBins):
                        :func:`~fanc.matrix.RegionMatrixContainer.regions_and_matrix_entries`
         :return: :class:`~fanc.matrix.RegionMatrix`
         """
+        oe = kwargs.get('oe', False)
+        # observed zero in O/E: log O/E is -inf (masked), not the log of a default
+        mask_log_zero = log and oe and default_value is None
 
         if default_value is None:
-            default_value = self._default_value
-
-        if kwargs.get('oe', False):
-            default_value = 1.0
+            default_value = 0.0 if oe else self._default_value
 
         kwargs['lazy'] = True
         row_regions, col_regions, matrix_entries = self.regions_and_matrix_entries(key,
@@ -1026,30 +1099,42 @@ class RegionMatrixContainer(RegionPairsContainer, RegionBasedWithBins):
 
         m = np.full((len(row_regions), len(col_regions)), default_value)
 
-        for source, sink, weight in matrix_entries:
-            ir = source
-            jr = sink
-            if 0 <= ir < m.shape[0] and 0 <= jr < m.shape[1]:
-                m[ir, jr] = weight
+        for i, j, weight in matrix_entries:
+            m[i, j] = weight
 
+        log_zero = None
         if log:
-            m = np.log(m) / np.log(log_base)
-            m[~np.isfinite(m)] = default_value
+            with np.errstate(divide='ignore', invalid='ignore'):
+                m = np.log(m) / np.log(log_base)
+            if mask_log_zero:
+                log_zero = np.isneginf(m)
+            else:
+                # zero or missing entries get the log of the default value,
+                # or the default itself if that has no log
+                with np.errstate(divide='ignore', invalid='ignore'):
+                    log_default = np.log(default_value) / np.log(log_base) \
+                        if default_value > 0 else default_value
+                m[~np.isfinite(m)] = log_default
+
+        m = RegionMatrix(m, row_regions=row_regions, col_regions=col_regions, mask=mask)
+        if mask and log_zero is not None and log_zero.any():
+            m.mask = np.ma.getmaskarray(m) | log_zero
 
         if isinstance(key, tuple) and len(key) == 2:
-            if isinstance(key[0], int) and isinstance(key[1], int):
-                return m[0, 0]
-            elif isinstance(key[0], int):
-                m = m[0, :]
-            elif isinstance(key[1], int):
-                m = m[:, 0]
+            row_int, col_int = (_is_index(k) for k in key)
+            if row_int and col_int:
+                return m.data[0, 0]
+            elif row_int:
+                return m[0, :]
+            elif col_int:
+                return m[:, 0]
 
-        return RegionMatrix(m, row_regions=row_regions, col_regions=col_regions, mask=mask)
+        return m
 
     def __getitem__(self, item):
         return self.matrix(item)
 
-    def possible_contacts(self):
+    def possible_contacts(self, mappability=None):
         """
         Calculate the possible number of contacts in the genome.
 
@@ -1062,6 +1147,8 @@ class RegionMatrixContainer(RegionPairsContainer, RegionBasedWithBins):
         list index corresponds to the number of bins separating two regions,
         and a dictionary of lists for each chromosome.
 
+        :param mappability: (optional) boolean vector with one entry per region.
+                            Default: :func:`~RegionPairsContainer.mappable`
         :return: possible intra-chromosomal pairs,
                  possible intra-chromosomal pairs by chromosome,
                  possible inter-chromosomal pairs
@@ -1070,7 +1157,8 @@ class RegionMatrixContainer(RegionPairsContainer, RegionBasedWithBins):
 
         logger.debug("Setup for possible counts")
         chromosomes = self.chromosomes()
-        mappability = self.mappable()
+        if mappability is None:
+            mappability = self.mappable()
         cb = self.chromosome_bins
 
         max_distance = 0
@@ -1082,27 +1170,14 @@ class RegionMatrixContainer(RegionPairsContainer, RegionBasedWithBins):
             mappable_chromosome = np.array(mappability[chromosome_start_bin:chromosome_end_bin])
             max_distance = max(max_distance, chromosome_end_bin - chromosome_start_bin)
 
-            possible_by_distance = np.zeros(chromosome_end_bin - chromosome_start_bin)
-            sub = np.ones(chromosome_end_bin - chromosome_start_bin)
-            d = len(mappable_chromosome)
-            for i, mappable in enumerate(mappable_chromosome):
-                if mappable:
-                    possible_by_distance[:(d - i)] += np.ones(d - i)
-                else:
-                    # subtract vertical
-                    sub[i] = 0
-                    possible_by_distance[:(i+1)] -= sub[:(i+1)][::-1]
-
-            chromosome_intra_total[chromosome] = possible_by_distance
+            chromosome_intra_total[chromosome] = mappable_pairs_by_distance(mappable_chromosome)
             chromosome_mappable_counts[chromosome] = np.sum(mappable_chromosome)
 
-        possible_by_distance_whole_matrix = defaultdict(int)
+        # whole genome: sum over chromosomes (exact, the counts are integers)
+        intra_total = np.zeros(max_distance)
         for possible_by_distance in chromosome_intra_total.values():
-            for distance, count in enumerate(possible_by_distance):
-                possible_by_distance_whole_matrix[distance] += count
-
-        intra_total = [possible_by_distance_whole_matrix[i]
-                       for i in range(max_distance)]
+            intra_total[:len(possible_by_distance)] += possible_by_distance
+        intra_total = list(intra_total)
 
         inter_total = 0
         for i in range(len(chromosomes)):
@@ -1112,6 +1187,104 @@ class RegionMatrixContainer(RegionPairsContainer, RegionBasedWithBins):
                 inter_total += chromosome_mappable_counts[chromosome1] * chromosome_mappable_counts[chromosome2]
 
         return intra_total, chromosome_intra_total, inter_total
+
+    def _expected_value_sums(self, norm=True):
+        """
+        Sum up edge weights by distance and region in a single pass over all edges.
+
+        :return: dict with intra-chromosomal sums by distance (genome-wide and
+                 per chromosome), the inter-chromosomal sum, the marginals and a
+                 list of regions that have at least one non-default edge weight.
+        """
+        weight_field = getattr(self, '_default_score_field', None)
+        default_value = getattr(self, '_default_value', 1.)
+
+        # get all the bins of the different chromosomes
+        chromosome_bins = self.chromosome_bins
+        chromosome_dict = dict()
+
+        chromosome_max_distance = defaultdict(int)
+        max_distance = 0
+        for chromosome, (start, stop) in chromosome_bins.items():
+            max_distance = max(max_distance, stop - start)
+            chromosome_max_distance[chromosome] = max(chromosome_max_distance[chromosome], stop - start)
+
+            for i in range(start, stop):
+                chromosome_dict[i] = chromosome
+
+        chromosome_intra_sums = dict()
+        for chromosome, d in chromosome_max_distance.items():
+            chromosome_intra_sums[chromosome] = [0.0] * d
+
+        # get the sums of edges at any given distance
+        marginals = [0.0] * len(self.regions)
+        valid = [False] * len(self.regions)
+        inter_sums = 0.0
+        intra_sums = [0.0] * max_distance
+        with RareUpdateProgressBar(max_value=len(self.edges), prefix='Expected') as pb:
+            for i, edge in enumerate(self.edges(lazy=True, norm=norm, check_valid=False)):
+                source, sink = edge.source, edge.sink
+                try:
+                    weight = getattr(edge, weight_field)
+                except (AttributeError, TypeError):
+                    weight = default_value
+
+                source_chromosome = chromosome_dict[source]
+                sink_chromosome = chromosome_dict[sink]
+
+                marginals[source] += weight
+                if source != sink:
+                    marginals[sink] += weight
+                if weight != self._default_value:
+                    valid[source] = True
+                    valid[sink] = True
+
+                if sink_chromosome != source_chromosome:
+                    inter_sums += weight
+                else:
+                    distance = abs(sink - source)
+                    intra_sums[distance] += weight
+                    chromosome_intra_sums[source_chromosome][distance] += weight
+                pb.update(i)
+
+        return dict(intra_sums=intra_sums, chromosome_intra_sums=chromosome_intra_sums,
+                    inter_sums=inter_sums, marginals=marginals, valid=valid,
+                    max_distance=max_distance, chromosome_max_distance=chromosome_max_distance)
+
+    def _expected_values_from_sums(self, sums, mappability=None):
+        """
+        Divide the sums from :func:`~RegionMatrixContainer._expected_value_sums`
+        by the number of possible contacts.
+
+        :param mappability: region mappability used to count possible contacts.
+                            Default: :func:`~RegionPairsContainer.mappable`
+        :return: intra-chromosomal expected values, dict of intra-chromosomal
+                 expected values by chromosome, inter-chromosomal expected value
+        """
+        intra_total, chromosome_intra_total, inter_total = self.possible_contacts(mappability=mappability)
+
+        inter_sums = sums['inter_sums']
+        inter_expected = 0 if inter_total == 0 else inter_sums / inter_total
+
+        # whole genome
+        intra_sums = sums['intra_sums']
+        intra_expected = [0.0] * sums['max_distance']
+        for d in range(sums['max_distance']):
+            count = intra_total[d]
+            if count > 0:
+                intra_expected[d] = intra_sums[d] / count
+
+        # chromosomes
+        chromosome_intra_expected = dict()
+        for chromosome, d_max in sums['chromosome_max_distance'].items():
+            chromosome_sums = sums['chromosome_intra_sums'][chromosome]
+            chromosome_intra_expected[chromosome] = [0.0] * d_max
+            for d in range(d_max):
+                chromosome_count = chromosome_intra_total[chromosome][d]
+                if chromosome_count > 0:
+                    chromosome_intra_expected[chromosome][d] = chromosome_sums[d] / chromosome_count
+
+        return intra_expected, chromosome_intra_expected, inter_expected
 
     def expected_values_and_marginals(self, selected_chromosome=None, norm=True,
                                       *args, **kwargs):
@@ -1124,98 +1297,29 @@ class RegionMatrixContainer(RegionPairsContainer, RegionBasedWithBins):
         as the average weight of edges between region pairs with the same
         genomic separation, taking into account unmappable regions.
 
-        It will return a tuple with three values: a list of genome-wide
+        It will return a tuple with five values: a list of genome-wide
         intra-chromosomal expected values (list index corresponds to number
         of separating bins), a dict with chromosome names as keys and
-        intra-chromosomal expected values specific to each chromosome, and
-        a float for inter-chromosomal expected value.
+        intra-chromosomal expected values specific to each chromosome,
+        a float for inter-chromosomal expected value, the marginals, and a
+        list with the mappability (non-zero marginals) of each region.
 
         :param selected_chromosome: (optional) Chromosome name. If provided,
-                                    will only return expected values for this
-                                    chromosome.
+                                    will return the expected values for this
+                                    chromosome, the marginals and the mappability
+                                    (three values).
         :param norm: If False, will calculate the expected values on the
                      unnormalised matrix.
         :param args: Not used in this context
         :param kwargs: Not used in this context
         :return: list of intra-chromosomal expected values,
                  dict of intra-chromosomal expected values by chromosome,
-                 inter-chromosomal expected value
+                 inter-chromosomal expected value,
+                 marginals, mappability
         """
-        weight_field = getattr(self, '_default_score_field', None)
-        default_value = getattr(self, '_default_value', 1.)
-
-        # get all the bins of the different chromosomes
-        chromosome_bins = self.chromosome_bins
-        chromosome_dict = defaultdict(list)
-
-        chromosome_max_distance = defaultdict(int)
-        max_distance = 0
-        for chromosome, (start, stop) in chromosome_bins.items():
-            max_distance = max(max_distance, stop - start)
-            chromosome_max_distance[chromosome] = max(chromosome_max_distance[chromosome], stop - start)
-
-            for i in range(start, stop):
-                chromosome_dict[i] = chromosome
-
-        chromosome_intra_sums = dict()
-        chromosome_intra_expected = dict()
-        for chromosome, d in chromosome_max_distance.items():
-            chromosome_intra_sums[chromosome] = [0.0] * d
-            chromosome_intra_expected[chromosome] = [0.0] * d
-
-        # get the sums of edges at any given distance
-        marginals = [0.0] * len(self.regions)
-        valid = [False] * len(self.regions)
-        inter_sums = 0.0
-        intra_sums = [0.0] * max_distance
-        with RareUpdateProgressBar(max_value=len(self.edges), prefix='Expected') as pb:
-            for i, edge in enumerate(self.edges(lazy=True, norm=norm, check_valid=False)):
-                source, sink = edge.source, edge.sink
-                try:
-                    weight = getattr(edge, weight_field)
-                except AttributeError:
-                    weight = default_value
-
-                source_chromosome = chromosome_dict[source]
-                sink_chromosome = chromosome_dict[sink]
-
-                marginals[source] += weight
-                marginals[sink] += weight
-                if weight != self._default_value:
-                    valid[source] = True
-                    valid[sink] = True
-
-                if sink_chromosome != source_chromosome:
-                    inter_sums += weight
-                else:
-                    distance = sink - source
-                    intra_sums[distance] += weight
-                    chromosome_intra_sums[source_chromosome][distance] += weight
-                pb.update(i)
-
-        intra_total, chromosome_intra_total, inter_total = self.possible_contacts()
-
-        # expected values
-        inter_expected = 0 if inter_total == 0 else inter_sums / inter_total
-
-        intra_expected = [0.0] * max_distance
-        bin_size = self.bin_size
-        distances = []
-        for d in range(max_distance):
-            distances.append(bin_size * d)
-
-            # whole genome
-            count = intra_total[d]
-            if count > 0:
-                intra_expected[d] = intra_sums[d] / count
-
-        # chromosomes
-        for chromosome in chromosome_intra_expected:
-            for d in range(chromosome_max_distance[chromosome]):
-                chromosome_count = chromosome_intra_total[chromosome][d]
-                if chromosome_count > 0:
-                    chromosome_intra_expected[chromosome][d] = chromosome_intra_sums[chromosome][
-                                                                   d] / chromosome_count
+        sums = self._expected_value_sums(norm=norm)
+        intra_expected, chromosome_intra_expected, inter_expected = self._expected_values_from_sums(sums)
+        marginals, valid = sums['marginals'], sums['valid']
 
         if selected_chromosome is not None:
             return chromosome_intra_expected[selected_chromosome], marginals, valid
@@ -1246,62 +1350,63 @@ class RegionMatrixContainer(RegionPairsContainer, RegionBasedWithBins):
         :param kwargs: Not used in this context
         :return: list of intra-chromosomal expected values,
                  dict of intra-chromosomal expected values by chromosome,
-                 inter-chromosomal expected value
+                 inter-chromosomal expected value; or only the expected
+                 values of the selected chromosome
 
         """
         result = self.expected_values_and_marginals(selected_chromosome=selected_chromosome,
                                                     norm=norm, *args, **kwargs)
+        if selected_chromosome is not None:
+            return result[0]
         return result[:-2]
 
-    def marginals(self, masked=True, *args, **kwargs):
+    def marginals(self, key=None, masked=True, *args, **kwargs):
         """
         Get the marginals vector of this Hic matrix.
 
-        Sums up all contacts for each bin of the Hi-C matrix.
-        Unmappable regoins will be masked in the returned vector unless
-        the :code:`masked` parameter is set to :code:`False`.
+        Sums up all contacts for each bin (row) of the Hi-C matrix, or of
+        the sub-matrix selected by :code:`key`, i.e. the row sums of
+        :code:`matrix(key)`. Unmappable regions will be masked in the returned
+        vector unless the :code:`masked` parameter is set to :code:`False`.
 
         By default, corrected matrix entries are summed up.
         To get uncorrected matrix marginals use :code:`norm=False`.
         Generally, all parameters accepted by :func:`~RegionMatrixContainer.edges`
         are supported.
 
+        :param key: Matrix selector, see :func:`~RegionMatrixContainer.matrix`.
+                    Default: the whole matrix
         :param masked: Use a numpy masked array to mask entries
                        corresponding to unmappable regions
         :param kwargs: Keyword arguments passed to :func:`~RegionPairsContainer.edges`
         """
         kwargs.setdefault('lazy', True)
-        row_regions, col_regions, edges_iter = self.regions_and_matrix_entries(*args, **kwargs)
-        min_ix = min(row_regions[0].ix, col_regions[0].ix)
-        max_ix = max(row_regions[-1].ix, col_regions[-1].ix)
+        row_regions, col_regions, entries = self.regions_and_matrix_entries(key, *args, **kwargs)
 
-        marginals = np.zeros(max_ix - min_ix + 1)
+        marginals = np.zeros(len(row_regions))
 
         logger.debug("Calculating marginals...")
-        for i, (source, sink, weight) in enumerate(edges_iter):
-            if source <= sink:
-                marginals[source] += weight
-            if source < sink:
-                marginals[sink] += weight
+        for i, j, weight in entries:
+            marginals[i] += weight
 
         if masked:
-            mask = np.zeros(len(marginals), dtype=bool)
-            for r in row_regions + col_regions:
-                mask[r.ix - min_ix] = not r.valid
+            mask = np.array([not getattr(r, 'valid', True) for r in row_regions], dtype=bool)
             marginals = np.ma.masked_where(mask, marginals)
 
         return marginals
 
-    def scaling_factor(self, matrix, weight_column=None):
+    def scaling_factor(self, matrix, weight_column=None, norm=True):
         """
         Compute the scaling factor to another matrix.
 
         Calculates the ratio between the number of contacts in
         this Hic object to the number of contacts in another
-        Hic object.
+        Hic object. Multiply the other matrix by this factor to
+        scale it to the sequencing depth of this one.
 
         :param matrix: A :class:`~Hic` object
         :param weight_column: Name of the column to calculate the scaling factor on
+        :param norm: If False, use unnormalised contacts
         :return: float
         """
         if weight_column is None:
@@ -1309,12 +1414,12 @@ class RegionMatrixContainer(RegionPairsContainer, RegionBasedWithBins):
 
         logger.info("Calculating scaling factor...")
         m1_sum = 0
-        for v1 in self.edge_data(weight_column, lazy=True):
+        for v1 in self.edge_data(weight_column, lazy=True, norm=norm):
             if np.isfinite(v1):
                 m1_sum += v1
 
         m2_sum = 0
-        for v2 in matrix.edge_data(weight_column, lazy=True):
+        for v2 in matrix.edge_data(weight_column, lazy=True, norm=norm):
             if np.isfinite(v2):
                 m2_sum += v2
 
@@ -1326,11 +1431,13 @@ class RegionMatrixContainer(RegionPairsContainer, RegionBasedWithBins):
         cls = self.__class__ if target_class is None else target_class
 
         copy = cls(**kwargs)
-        copy.add_regions(self.regions(lazy=True))
+        copy.add_regions(all_regions(self))
 
         total = len(self.edges)
         with RareUpdateProgressBar(max_value=total) as pb:
-            for i, edge in enumerate(self.edges(lazy=True, norm=False, oe=False,
+            # all raw contacts, including those of invalid regions: validity
+            # is copied with the regions
+            for i, edge in enumerate(self.edges(lazy=True, norm=False, oe=False, check_valid=False,
                                                 inter_chromosomal=inter_chromosomal)):
                 copy.add_edge_simple(edge.source, edge.sink, edge.weight)
                 pb.update(i)
@@ -1359,9 +1466,6 @@ class TableBuffer(object):
         self._template_row = None
         self._buffer = dict()
         self._counter = dict()
-        self._buffer_size = buffer_size
-        self._small_buffer_size = 0
-        self._large_buffer_size = 0
         self._large_distance = large_distance
         self._large_fraction = large_fraction
         self._colnames = None
@@ -1393,6 +1497,9 @@ class TableBuffer(object):
 
         for i, name in enumerate(self._colnames):
             self._template_row[i] = matrix_table.coldflts[name]
+        # an edge added without a weight counts as one contact
+        if self._weight_field is not None:
+            self._template_row[self._weight_field] = 1
 
         n_partitions = int(len(self._matrix._partition_breaks) ** 2 / 2 +
                            len(self._matrix._partition_breaks))
@@ -1522,6 +1629,12 @@ class TableBuffer(object):
         if partition is None:
             partition = self._matrix._get_edge_table_tuple(source, sink)
 
+        if weight is not None:
+            if not self._is_initialised:
+                self.initialise_buffers()
+            if self._weight_field is None:
+                raise ValueError("Cannot add an edge weight: this object has no weight field")
+
         row = self._current_buffer_row(partition)
         row[self._source_field] = source
         row[self._sink_field] = sink
@@ -1568,8 +1681,7 @@ class RegionPairsTable(RegionPairsContainer, Maskable, RegionsTable):
         # initialise inherited objects
         RegionPairsContainer.__init__(self)
 
-        if additional_region_fields is None:
-            additional_region_fields = {}
+        additional_region_fields = dict(additional_region_fields or {})
         additional_region_fields['valid'] = tables.BoolCol(dflt=True)
 
         RegionsTable.__init__(self, file_name=file_name, _table_name_regions=_table_name_regions,
@@ -1596,6 +1708,9 @@ class RegionPairsTable(RegionPairsContainer, Maskable, RegionsTable):
                     # IsDescription subclass case
                     additional_edge_fields = additional_edge_fields.columns
 
+                # positions are assigned below: work on copies of the column definitions
+                additional_edge_fields = {key: copy.copy(value)
+                                          for key, value in additional_edge_fields.items()}
                 for field in additional_edge_fields.values():
                     if field._v_pos is None:
                         field._v_pos = len(additional_edge_fields)
@@ -1746,12 +1861,13 @@ class RegionPairsTable(RegionPairsContainer, Maskable, RegionsTable):
                 if region.chromosome != previous_chromosome and previous_chromosome is not None:
                     partition_breaks.append(i)
                 previous_chromosome = region.chromosome
-        elif isinstance(self._partition_strategy, int) or isinstance(self._partition_strategy, np.int64):
-            for i in range(self._partition_strategy, n_regions, int(self._partition_strategy)):
+        elif _is_index(self._partition_strategy):
+            for i in range(int(self._partition_strategy), n_regions, int(self._partition_strategy)):
                 partition_breaks.append(i)
-        elif (isinstance(self._partition_strategy, list) or
-              isinstance(self._partition_strategy, tuple)):
-            partition_breaks = self._partition_strategy
+        elif isinstance(self._partition_strategy, (list, tuple, np.ndarray)):
+            # explicit breaks, e.g. read back from a file as a numpy array
+            partition_breaks = [int(b) for b in self._partition_strategy]
+            self._partition_strategy = partition_breaks
         else:
             raise ValueError("{} is not a valid partition strategy!".format(self._partition_strategy))
 
@@ -1786,6 +1902,10 @@ class RegionPairsTable(RegionPairsContainer, Maskable, RegionsTable):
             self._edge_field_defaults[name] = edge_table.coldescrs[name].dflt
 
     def _get_edge_table_tuple(self, source, sink):
+        if self._regions_dirty:
+            # partitions are only defined once the regions are written
+            self._flush_regions()
+
         if source > sink:
             source, sink = sink, source
 
@@ -1794,26 +1914,21 @@ class RegionPairsTable(RegionPairsContainer, Maskable, RegionsTable):
 
         return source_partition, sink_partition
 
-    def _add_edge(self, edge, row=None, replace=False):
+    def _add_edge(self, edge, *args, **kwargs):
         """
-        Add an edge to an internal edge table.
+        Add an edge to the edge buffer.
+
+        Additional arguments are accepted for compatibility and ignored.
         """
-        if row is None:
-            self._edge_buffer.add_edge(edge)
-        else:
-            row['source'] = edge.source
-            row['sink'] = edge.sink
-            for name in self.field_names:
-                if not name == 'source' and not name == 'sink':
-                    try:
-                        value = getattr(edge, name)
-                        if replace:
-                            row[name] = value
-                        else:
-                            row[name] += value
-                    except AttributeError:
-                        pass
-            row.update()
+        self._edge_buffer.add_edge(edge)
+
+    def add_edge(self, edge, check_nodes_exist=True, *args, **kwargs):
+        if self._regions_dirty:
+            # regions must be written before node indices can be checked
+            self._flush_regions()
+        return RegionPairsContainer.add_edge(self, edge, check_nodes_exist, *args, **kwargs)
+
+    add_edge.__doc__ = RegionPairsContainer.add_edge.__doc__
 
     def add_edge_from_dict(self, edge, *args, **kwargs):
         self._edge_buffer.add_dict(edge, **kwargs)
@@ -1830,8 +1945,104 @@ class RegionPairsTable(RegionPairsContainer, Maskable, RegionsTable):
     def add_edge_from_edge(self, edge, *args, **kwargs):
         self._edge_buffer.add_edge(edge, **kwargs)
 
-    def _add_edge_from_tuple(self, edge):
-        self._edge_buffer.add_list(edge)
+    def _add_edge_arrays(self, sources, sinks, weights=None):
+        """
+        Add many edges given as arrays of region indices (and weights).
+
+        Equivalent to :func:`~RegionPairsTable.add_edge_simple` for each
+        edge (other edge fields get their default values), but each edge
+        table is written once. Source and sink are stored as given; the
+        edge table is chosen by the smaller index, as for single edges.
+
+        :param sources: source region indices
+        :param sinks: sink region indices
+        :param weights: edge weights, or None for the default weight
+        """
+        sources = np.asarray(sources, dtype=np.int64)
+        sinks = np.asarray(sinks, dtype=np.int64)
+        if len(sources) == 0:
+            return
+
+        if self._regions_dirty:
+            # partitions are only defined once the regions are written
+            self._flush_regions()
+
+        edge_buffer = self._edge_buffer
+        if not edge_buffer._is_initialised:
+            edge_buffer.initialise_buffers()
+        if weights is not None and edge_buffer._weight_field is None:
+            raise ValueError("Cannot add an edge weight: this object has no weight field")
+
+        if not self._edges_dirty:
+            self._edges_dirty = True
+            self._disable_edge_indexes()
+
+        for _ in self._append_edge_arrays(sources, sinks, weights):
+            pass
+
+    def _append_edge_arrays(self, sources, sinks, weights=None, finished=False):
+        """
+        Append edges given as arrays to the edge tables, grouped by table.
+
+        Low-level part of :func:`~RegionPairsTable._add_edge_arrays`: it does
+        not mark the edges as changed. Yields each edge table after appending
+        its rows, so the caller can finish it while it is open.
+
+        :param sources: source region indices (int64 array)
+        :param sinks: sink region indices (int64 array)
+        :param weights: edge weights, or None for the default weight
+        :param finished: If False, new edge tables are created without
+                         indexes (for many appends; see
+                         :func:`~RegionPairsTable._enable_edge_indexes`).
+                         If True, each table must receive all its rows in
+                         this call: new tables are created with their
+                         indexes, which are updated when the rows are
+                         flushed, and the mask index and mask attributes
+                         are set for unmasked rows
+        """
+        sources = np.asarray(sources, dtype=np.int64)
+        sinks = np.asarray(sinks, dtype=np.int64)
+        if len(sources) == 0:
+            return
+
+        if self._regions_dirty:
+            self._flush_regions()
+        edge_buffer = self._edge_buffer
+        if not edge_buffer._is_initialised:
+            edge_buffer.initialise_buffers()
+
+        breaks = np.asarray(self._partition_breaks, dtype=np.int64)
+        source_partitions = np.searchsorted(breaks, np.minimum(sources, sinks), side='right')
+        sink_partitions = np.searchsorted(breaks, np.maximum(sources, sinks), side='right')
+        order = np.lexsort((sink_partitions, source_partitions))
+        source_partitions, sink_partitions = source_partitions[order], sink_partitions[order]
+        run_starts = np.flatnonzero((np.diff(source_partitions) != 0) | (np.diff(sink_partitions) != 0)) + 1
+        run_starts = np.concatenate([[0], run_starts, [len(order)]])
+
+        colnames = edge_buffer._colnames
+        for start, end in zip(run_starts[:-1], run_starts[1:]):
+            ix = order[start:end]
+            rows = np.repeat(edge_buffer._template_row, end - start)
+            rows[colnames[edge_buffer._source_field]] = sources[ix]
+            rows[colnames[edge_buffer._sink_field]] = sinks[ix]
+            if weights is not None:
+                rows[colnames[edge_buffer._weight_field]] = np.asarray(weights)[ix]
+            edge_table = self._edge_table(int(source_partitions[start]), int(sink_partitions[start]),
+                                          create_index=finished)
+            if finished:
+                if edge_table._original_len() > 0:
+                    raise ValueError("Edge table {} already has rows".format(edge_table._v_name))
+                # what MaskedTable._update_ix sets for unmasked rows
+                mask_ixs, masked_length, stats = edge_table._mask_ixs_and_stats_from_masks(
+                    rows[edge_table._mask_field])
+                rows[edge_table._mask_index_field] = mask_ixs
+                edge_table.append(rows)
+                edge_table.attrs['masked_length'] = masked_length
+                edge_table.attrs['mask_stats'] = stats
+            else:
+                edge_table.append(rows)
+            edge_table.flush(update_index=False)
+            yield edge_table
 
     def add_edges(self, edges, flush=True, *args, **kwargs):
         if self._regions_dirty:
@@ -1852,8 +2063,11 @@ class RegionPairsTable(RegionPairsContainer, Maskable, RegionsTable):
         return bisect_right(self._partition_breaks, region_ix)
 
     def _is_partition_covered(self, partition_ix, region_ix_start, region_ix_end):
+        """
+        True if the (inclusive) region index range covers the whole partition.
+        """
         try:
-            partition_end = self._partition_breaks[partition_ix]
+            partition_end = self._partition_breaks[partition_ix] - 1
         except IndexError:
             partition_end = len(self.regions) - 1
 
@@ -1934,15 +2148,17 @@ class RegionPairsTable(RegionPairsContainer, Maskable, RegionsTable):
 
                         yield edge_row
 
-    def _matrix_entries(self, key, row_regions, col_regions,
-                        score_field=None, *args, **kwargs):
-        if score_field is None:
-            score_field = self._default_score_field
+    def _row_to_edge(self, row, lazy_edge=None, region_lookup=None, **kwargs):
+        """
+        Convert an edge table row to an edge.
 
-        for row in self._edge_subset_rows_from_regions(row_regions, col_regions, *args, **kwargs):
-            yield (row['source'], row['sink'], row[score_field])
-
-    def _row_to_edge(self, row, lazy_edge=None, **kwargs):
+        :param lazy_edge: If provided, this lazy edge object is pointed to the
+                          row and returned instead of creating a new :class:`~Edge`
+        :param region_lookup: mapping of region index -> region. If provided,
+                              source and sink nodes of non-lazy edges are taken from
+                              here instead of being read from file for each edge
+                              (see :func:`~RegionPairsTable._region_lookup`)
+        """
         if lazy_edge is None:
             source = row["source"]
             sink = row["sink"]
@@ -1953,41 +2169,93 @@ class RegionPairsTable(RegionPairsContainer, Maskable, RegionsTable):
                     value = value.decode() if isinstance(value, bytes) else value
                     d[field] = value
 
-            source_node = self.regions[source]
-            sink_node = self.regions[sink]
+            if region_lookup is not None:
+                source_node = region_lookup[source]
+                sink_node = region_lookup[sink]
+            else:
+                source_node = self.regions[source]
+                sink_node = self.regions[sink]
             return Edge(source_node, sink_node, **d)
 
         lazy_edge._row = row
         return lazy_edge
 
+    def _region_lookup(self, *ix_ranges):
+        """
+        Read the regions in the given index ranges with one table read per range.
+
+        :param ix_ranges: tuples (start, end) of region indices, end exclusive
+        :return: dict region index -> :class:`~genomic_regions.GenomicRegion`
+        """
+        lookup = {}
+        for start, end in ix_ranges:
+            if end <= start:
+                continue
+            for offset, region in enumerate(self._get_regions(slice(start, end))):
+                lookup.setdefault(start + offset, region)
+        return lookup
+
+    def _partition_region_range(self, partition_ix):
+        """
+        Region index range (start, end exclusive) covered by a partition.
+        """
+        start = self._partition_breaks[partition_ix - 1] if partition_ix > 0 else 0
+        if partition_ix < len(self._partition_breaks):
+            end = self._partition_breaks[partition_ix]
+        else:
+            end = len(self._regions)
+        return start, end
+
     def _edges_subset(self, key=None, row_regions=None, col_regions=None,
                       lazy=False, lazy_edge=None, weight_field='weight',
                       writable=False, *args, **kwargs):
-        if lazy and lazy_edge is None:
-            if writable:
-                lazy_edge = MutableLazyEdge(None, self._regions, _weight_field=weight_field)
-            else:
+        region_lookup = None
+        if lazy:
+            if lazy_edge is None:
+                if writable:
+                    lazy_edge = MutableLazyEdge(None, self._regions, _weight_field=weight_field)
+                else:
+                    lazy_edge = LazyEdge(None, self._regions, _weight_field=weight_field)
+        else:
+            lazy_edge = None
+            row_regions = list(row_regions)
+            col_regions = list(col_regions)
+            row_start, row_end = self._min_max_region_ix(row_regions)
+            col_start, col_end = self._min_max_region_ix(col_regions)
+            region_lookup = self._region_lookup((row_start, row_end + 1), (col_start, col_end + 1))
+
+        excluded_filters = kwargs.get('excluded_filters', 0)
+
+        for row in self._edge_subset_rows_from_regions(row_regions, col_regions,
+                                                       excluded_filters=excluded_filters):
+            yield self._row_to_edge(row, lazy_edge=lazy_edge, region_lookup=region_lookup, **kwargs)
+
+    def _edges_iter(self, lazy=False, lazy_edge=None, weight_field='weight', *args, **kwargs):
+        if lazy:
+            if lazy_edge is None:
                 lazy_edge = LazyEdge(None, self._regions, _weight_field=weight_field)
         else:
             lazy_edge = None
 
         excluded_filters = kwargs.get('excluded_filters', 0)
 
-        for row in self._edge_subset_rows_from_regions(row_regions, col_regions,
-                                                       excluded_filters=excluded_filters):
-            yield self._row_to_edge(row, lazy_edge=lazy_edge, **kwargs)
-
-    def _edges_iter(self, lazy=False, lazy_edge=None, weight_field='weight', *args, **kwargs):
-        if lazy and lazy_edge is None:
-            lazy_edge = LazyEdge(None, self._regions, _weight_field=weight_field)
-        else:
-            lazy_edge = None
-
-        excluded_filters = kwargs.get('excluded_filters', 0)
-
+        # for non-lazy edges, keep regions of the current source partition and
+        # read those of each sink partition once per edge table
+        source_partition, source_lookup = None, None
         for (i, j), edge_table in self._iter_edge_tables():
+            region_lookup = None
+            if not lazy:
+                if i != source_partition:
+                    source_partition = i
+                    source_lookup = self._region_lookup(self._partition_region_range(i))
+                if j == i:
+                    region_lookup = source_lookup
+                else:
+                    region_lookup = ChainMap(source_lookup,
+                                             self._region_lookup(self._partition_region_range(j)))
+
             for row in edge_table.iterrows(maskable=self, excluded_filters=excluded_filters):
-                yield self._row_to_edge(row, lazy_edge=lazy_edge, **kwargs)
+                yield self._row_to_edge(row, lazy_edge=lazy_edge, region_lookup=region_lookup, **kwargs)
 
     def edges_dict(self, *args, **kwargs):
         return self._edge_subset_rows(*args, **kwargs)
@@ -1999,34 +2267,44 @@ class RegionPairsTable(RegionPairsContainer, Maskable, RegionsTable):
         return s
 
     def _edges_getitem(self, item, *args, **kwargs):
+        """
+        Bracket access to edges, using region keys as in :func:`~RegionPairsContainer.edges`.
+
+        :code:`edges[i, j]` returns the edge between regions i and j,
+        :code:`edges[i]` the first edge of region i, and any other key a list
+        of the selected edges.
+        """
         result = list(self.edges(item))
-        if isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], int) and isinstance(item[1], int):
+        if isinstance(item, tuple) and len(item) == 2 and _is_index(item[0]) and _is_index(item[1]):
             return result[0]
-        if isinstance(item, int):
+        if _is_index(item):
             return result[0]
         return result
 
     def _update_mappability(self):
+        """
+        Mark regions with at least one unmasked edge of non-zero weight as
+        valid (region field 'valid').
+
+        Edges without a weight field count with the default value.
+        """
         logger.info("Updating region mappability")
-        mappable = [False] * len(self.regions)
+        mappable = np.zeros(len(self.regions), dtype=bool)
         weight_field = getattr(self, '_default_score_field', None)
         default_value = getattr(self, '_default_value', 1.)
 
-        with RareUpdateProgressBar(max_value=len(self.edges), prefix='Mappability',
+        n_partitions = len(self._partition_breaks or []) + 1
+        with RareUpdateProgressBar(max_value=n_partitions * (n_partitions + 1) // 2, prefix='Mappability',
                                    silent=config.hide_progressbars) as pb:
-            for i, edge in enumerate(self.edges_dict(lazy=True)):
-                try:
-                    if weight_field is not None:
-                        weight = edge[weight_field]
-                    else:
-                        weight = default_value
-                except KeyError:
-                    weight = default_value
-
-                if weight != 0:
-                    mappable[edge['source']] = True
-                    mappable[edge['sink']] = True
-                pb.update(i)
+            for (i, j), edge_table in self._iter_edge_tables():
+                pb.update(i * n_partitions - i * (i - 1) // 2 + j - i)
+                valid = edge_table.col(edge_table._mask_field) == 0
+                if weight_field is not None and weight_field in edge_table.colnames:
+                    valid &= edge_table.col(weight_field) != 0
+                elif default_value == 0:
+                    continue
+                mappable[edge_table.col('source')[valid]] = True
+                mappable[edge_table.col('sink')[valid]] = True
 
         self.region_data('valid', mappable)
 
@@ -2110,7 +2388,7 @@ class RegionPairsTable(RegionPairsContainer, Maskable, RegionsTable):
         :return: :class:`~RegionPairsTable`
         """
         logger.info("Collecting valid pairs")
-        total = int(sum(e.weight for e in self.edges(lazy=True, norm=False)))
+        total = sum(int(e.weight) for e in self.edges(lazy=True, norm=False))
 
         if isinstance(n, string_types) and os.path.exists(os.path.expanduser(n)):
             with load(n) as ref:
@@ -2122,46 +2400,81 @@ class RegionPairsTable(RegionPairsContainer, Maskable, RegionsTable):
             n = float(n)
             if n < 1:
                 logger.info("Using fraction of valid pairs to downsample")
-                n = int(n*total)
+                n = n * total
             else:
                 logger.info("Using specific number to downsample")
-                n = int(n)
+        n = int(n)
         logger.info("Final n: {}/{}".format(n, total))
 
         logger.info("Determining random sample")
-        choice = np.random.choice(int(total), size=int(n), replace=False)
+        choice = np.random.choice(total, size=n, replace=False)
         choice.sort()
 
         logger.info("Adding sampled pairs to new object...")
-        new_pairs = self.__class__(file_name=file_name, mode='w')
+        new_pairs = self.__class__._new_with_fields_of(self, file_name=file_name, mode='w')
         new_pairs.add_regions(self.regions, preserve_attributes=False)
 
+        # pairs are numbered consecutively, edge by edge: an edge with weight w
+        # covers the pair numbers [pairs_counter, pairs_counter + w)
         with RareUpdateProgressBar(max_value=total) as pb:
             choice_counter = 0
             pairs_counter = 0
-            try:
-                for edge in self.edges(lazy=True, norm=False):
-                    new_weight = 0
-                    for i in range(int(edge.weight)):
-                        while pairs_counter == choice[choice_counter]:
-                            new_weight += 1
-                            choice_counter += 1
+            for edge in self.edges(lazy=True, norm=False):
+                if choice_counter >= n:
+                    break
 
-                        pairs_counter += 1
+                end = pairs_counter + int(edge.weight)
+                new_weight = 0
+                while choice_counter < n and choice[choice_counter] < end:
+                    new_weight += 1
+                    choice_counter += 1
+                pairs_counter = end
 
-                        pb.update(pairs_counter)
-
-                    if new_weight > 0:
-                        new_pairs.add_edge_simple(edge.source, edge.sink, new_weight)
-            except IndexError:
-                pass
+                if new_weight > 0:
+                    new_pairs.add_edge_simple(edge.source, edge.sink, new_weight)
+                pb.update(pairs_counter)
 
         new_pairs.flush()
         return new_pairs
 
     @classmethod
+    def _new_with_fields_of(cls, template, *args, **kwargs):
+        """
+        Create a new object of this class with the same edge fields as template.
+
+        The edge fields of template are passed as :code:`additional_edge_fields`
+        unless that is given explicitly or not supported by the constructor
+        (classes that define their own fields).
+        """
+        if 'additional_edge_fields' not in kwargs:
+            try:
+                accepts_fields = 'additional_edge_fields' in inspect.signature(cls.__init__).parameters
+            except (TypeError, ValueError):
+                accepts_fields = False
+            if accepts_fields:
+                descriptions = template._edge_table(0, 0).coldescrs
+                kwargs['additional_edge_fields'] = {name: copy.copy(descriptions[name])
+                                                    for name in template.field_names
+                                                    if name not in ('source', 'sink')}
+
+        new_object = cls(*args, **kwargs)
+        missing = [name for name in template.field_names if name not in new_object.field_names]
+        if len(missing) > 0:
+            warnings.warn("Edge fields {} are not supported by {} and will not "
+                          "be copied".format(missing, cls.__name__))
+        return new_object
+
+    @classmethod
     def merge_region_pairs_tables(cls, pairs, check_regions_identical=True,
                                   *args, **kwargs):
+        """
+        Fast merge of :class:`~RegionPairsTable` objects with identical partitioning
+        by copying their edge tables.
+
+        :raises ValueError: if objects are not :class:`~RegionPairsTable` with
+                            identical partitions, or regions are not identical
+        """
+        pairs = list(pairs)
         try:
             for pair in pairs:
                 assert isinstance(pair, RegionPairsTable)
@@ -2170,49 +2483,52 @@ class RegionPairsTable(RegionPairsContainer, Maskable, RegionsTable):
             breaks = [p._partition_breaks for p in pairs]
             for i in range(1, len(breaks)):
                 assert np.array_equal(breaks[0], breaks[i])
-
-            if check_regions_identical:
-                if not RegionPairsContainer.regions_identical(pairs):
-                    raise ValueError("Regions in pair objects are not identical, cannot perform merge!")
-                else:
-                    logger.info("Regions identical")
-
-            logger.info("Creating merged pairs object")
-            kwargs['mode'] = 'w'
-            kwargs['partition_strategy'] = breaks[0]
-            new_pairs = cls(*args, **kwargs)
-
-            new_pairs.add_regions(pairs[0].regions(lazy=True))
-            new_pairs._disable_edge_indexes()
-
-            # create edge tables
-            partition_pairs = set()
-            for pair in pairs:
-                for (source_partition, sink_partition), _ in pair._iter_edge_tables():
-                    new_pairs._edge_table(source_partition, sink_partition)
-                    partition_pairs.add((source_partition, sink_partition))
-
-            logger.info("Starting fast pair merge")
-            with RareUpdateProgressBar(max_value=len(partition_pairs), prefix='Merge') as pb:
-                for i, (source_partition, sink_partition) in enumerate(partition_pairs):
-                    edge_table = new_pairs._edge_table(source_partition, sink_partition)
-                    fields = edge_table.colnames
-                    new_row = edge_table.row
-                    for pair in pairs:
-                        if not pair._has_edge_table(source_partition, sink_partition):
-                            continue
-                        for row in pair._edge_table(source_partition, sink_partition).iterrows():
-                            for field in fields:
-                                new_row[field] = row[field]
-                            new_row.append()
-                    edge_table.flush()
-                    pb.update(i)
-            new_pairs._edges_dirty = True
-
-            new_pairs.flush()
         except (AttributeError, AssertionError):
             raise ValueError("Partitioning is not identical, cannot "
                              "perform region pairs table merge")
+
+        if check_regions_identical:
+            if not RegionPairsContainer.regions_identical(pairs):
+                raise ValueError("Regions in pair objects are not identical, cannot perform merge!")
+            else:
+                logger.info("Regions identical")
+
+        logger.info("Creating merged pairs object")
+        kwargs = dict(kwargs)
+        kwargs['mode'] = 'w'
+        kwargs['partition_strategy'] = [int(b) for b in breaks[0]]
+        new_pairs = cls._new_with_fields_of(pairs[0], *args, **kwargs)
+
+        new_pairs.add_regions(all_regions(pairs[0]))
+        new_pairs._disable_edge_indexes()
+
+        # create edge tables
+        partition_pairs = set()
+        for pair in pairs:
+            for (source_partition, sink_partition), _ in pair._iter_edge_tables():
+                new_pairs._edge_table(source_partition, sink_partition)
+                partition_pairs.add((source_partition, sink_partition))
+
+        logger.info("Starting fast pair merge")
+        with RareUpdateProgressBar(max_value=len(partition_pairs), prefix='Merge') as pb:
+            for i, (source_partition, sink_partition) in enumerate(sorted(partition_pairs)):
+                edge_table = new_pairs._edge_table(source_partition, sink_partition)
+                fields = [name for name in edge_table.colnames if name in new_pairs.field_names]
+                new_row = edge_table.row
+                for pair in pairs:
+                    if not pair._has_edge_table(source_partition, sink_partition):
+                        continue
+                    pair_fields = [name for name in fields
+                                   if name in pair._edge_table(source_partition, sink_partition).colnames]
+                    for row in pair._edge_table(source_partition, sink_partition).iterrows():
+                        for field in pair_fields:
+                            new_row[field] = row[field]
+                        new_row.append()
+                edge_table.flush()
+                pb.update(i)
+        new_pairs._edges_dirty = True
+
+        new_pairs.flush()
         return new_pairs
 
     @classmethod
@@ -2229,12 +2545,23 @@ class RegionPairsTable(RegionPairsContainer, Maskable, RegionsTable):
                              "cannot perform merge!")
 
         try:
-            return cls.merge_region_pairs_tables(pairs, check_regions_identical=False, **kwargs)
+            return cls.merge_region_pairs_tables(pairs, False, *args, **kwargs)
         except ValueError:
             logger.info("Pair objects not compatible with fast merge, "
                         "performing regular merge")
 
-        return RegionPairsContainer.merge(cls, pairs, *args, **kwargs)
+        kwargs = dict(kwargs)
+        kwargs['mode'] = 'w'
+        merged_pairs = cls._new_with_fields_of(pairs[0], *args, **kwargs)
+        merged_pairs.add_regions(all_regions(pairs[0]))
+
+        # non-lazy, unnormalised edges, so that all edge attributes are copied as stored
+        for pair_object in pairs:
+            merged_pairs.add_edges(pair_object.edges(lazy=False, norm=False, check_valid=False),
+                                   flush=False)
+        merged_pairs.flush()
+
+        return merged_pairs
 
     def subset(self, *regions, **kwargs):
         """
@@ -2243,17 +2570,19 @@ class RegionPairsTable(RegionPairsContainer, Maskable, RegionsTable):
         :param regions: string or GenomicRegion object(s)
         :param kwargs: Supports
                        file_name: destination file name of subset Hic object;
-                       tmpdir: if True works in tmp until object is closed
+                       tmpdir: if True works in tmp until object is closed;
+                       norm: if True, store normalised edge weights (with
+                       unit biases) instead of raw weights and the original biases;
                        additional parameters are passed to
                        :func:`~RegionMatrixTable.edges`
         :return: :class:`~fanc.Hic`
         """
         logger.debug("Subsetting matrix")
-        file_name = kwargs.get("file_name", None)
-        tmpdir = kwargs.get('tmpdir', None)
-        norm = kwargs.get('norm', False)
+        file_name = kwargs.pop("file_name", None)
+        tmpdir = kwargs.pop('tmpdir', None)
+        norm = kwargs.pop('norm', False)
 
-        new_pairs = self.__class__(file_name=file_name, mode='w', tmpdir=tmpdir)
+        new_pairs = self.__class__._new_with_fields_of(self, file_name=file_name, mode='w', tmpdir=tmpdir)
 
         logger.debug("Adding subset regions")
         ix_converter = {}
@@ -2265,7 +2594,6 @@ class RegionPairsTable(RegionPairsContainer, Maskable, RegionsTable):
                 ix += 1
                 new_regions.append(region)
         new_pairs.add_regions(new_regions, preserve_attributes=False)
-        bias_vector = [r.bias for r in new_regions]
 
         logger.debug("Adding subset edges")
         for i, region_string1 in enumerate(regions):
@@ -2274,11 +2602,20 @@ class RegionPairsTable(RegionPairsContainer, Maskable, RegionsTable):
                 for edge in self.edges((region_string1, region_string2), lazy=True, norm=norm, **kwargs):
                     source = ix_converter[edge.source]
                     sink = ix_converter[edge.sink]
+                    if source > sink:
+                        # regions may be given in any order: keep source <= sink
+                        source, sink = sink, source
                     new_pairs.add_edge([source, sink, edge.weight])
-        new_pairs.flush(update_mappability=False)
 
-        logger.debug("Adding subset bias vector")
-        new_pairs.bias_vector(bias_vector)
+        has_biases = hasattr(new_pairs, 'bias_vector')
+        new_pairs.flush(update_mappability=not has_biases)
+
+        if has_biases:
+            logger.debug("Adding subset bias vector")
+            if norm:
+                new_pairs.bias_vector(np.ones(len(new_regions)))
+            else:
+                new_pairs.bias_vector([getattr(r, 'bias', 1.) for r in new_regions])
 
         return new_pairs
 
@@ -2301,12 +2638,16 @@ class RegionMatrixTable(RegionMatrixContainer, RegionPairsTable):
         self._default_score_field = default_score_field
         self._default_value = default_value
 
+        # copies: the caller's field definitions are not modified
         if additional_edge_fields is None:
             additional_edge_fields = {}
+        elif not isinstance(additional_edge_fields, dict) and issubclass(additional_edge_fields,
+                                                                         tables.IsDescription):
+            additional_edge_fields = additional_edge_fields.columns
+        additional_edge_fields = dict(additional_edge_fields)
         additional_edge_fields['weight'] = tables.Float64Col(pos=0)
 
-        if additional_region_fields is None:
-            additional_region_fields = {}
+        additional_region_fields = dict(additional_region_fields or {})
         additional_region_fields['valid'] = tables.BoolCol(dflt=True)
         additional_region_fields['bias'] = tables.Float64Col(dflt=1.0)
 
@@ -2348,6 +2689,141 @@ class RegionMatrixTable(RegionMatrixContainer, RegionPairsTable):
             except tables.NoSuchNodeError:
                 pass
 
+    def _edge_arrays_in_query_order(self, weight_field):
+        """
+        Source, sink and stored weight of all unmasked edges, in the order in
+        which :code:`edges()` (without a key) returns them: chromosome pairs
+        in upper-triangle order and, for each pair, the edge tables of the
+        pair's partitions, read whole or with the conditions of
+        :func:`~RegionPairsTable._edge_subset_rows_from_regions`.
+
+        :return: tuple of arrays (sources, sinks, weights), or None if an edge
+                 table has no float64 weight column
+        """
+        tables_rows = {}
+        for key, edge_table in self._iter_edge_tables():
+            if weight_field not in edge_table.colnames or \
+                    edge_table.coldtypes[weight_field] != np.float64:
+                return None
+            unmasked = edge_table.col(edge_table._mask_field) == 0
+            tables_rows[key] = (edge_table.col('source')[unmasked].astype(np.int64),
+                                edge_table.col('sink')[unmasked].astype(np.int64),
+                                edge_table.col(weight_field)[unmasked])
+
+        pieces = []
+        chromosome_bins = self.chromosome_bins
+        chromosomes = list(chromosome_bins)
+        for a in range(len(chromosomes)):
+            row_start, row_end = chromosome_bins[chromosomes[a]][0], chromosome_bins[chromosomes[a]][1] - 1
+            for b in range(a, len(chromosomes)):
+                col_start, col_end = chromosome_bins[chromosomes[b]][0], chromosome_bins[chromosomes[b]][1] - 1
+                overlap = range_overlap(row_start, row_end, col_start, col_end)
+
+                extracted = set()
+                for pa in range(self._get_partition_ix(row_start), self._get_partition_ix(row_end) + 1):
+                    for pb in range(self._get_partition_ix(col_start), self._get_partition_ix(col_end) + 1):
+                        key = (pb, pa) if pb < pa else (pa, pb)
+                        if key in extracted:
+                            continue
+                        extracted.add(key)
+                        rows = tables_rows.get(key)
+                        if rows is None:
+                            continue
+                        sources, sinks, _ = rows
+
+                        if self._is_partition_covered(pa, row_start, row_end) and \
+                                self._is_partition_covered(pb, col_start, col_end):
+                            pieces.append((key, slice(None)))
+                            continue
+
+                        in_rows = lambda x: (row_start - 1 < x) & (x < row_end + 1)
+                        in_cols = lambda x: (col_start - 1 < x) & (x < col_end + 1)
+                        condition1 = in_rows(sources) & in_cols(sinks)
+                        condition2 = in_cols(sources) & in_rows(sinks)
+                        if row_start > col_start:
+                            condition1, condition2 = condition2, condition1
+                        if overlap is not None:
+                            condition2 &= ~((overlap[0] <= sources) & (sources <= overlap[1]) &
+                                            (overlap[0] <= sinks) & (sinks <= overlap[1]))
+                        pieces.append((key, np.flatnonzero(condition1)))
+                        pieces.append((key, np.flatnonzero(condition2)))
+
+        if not pieces:
+            empty = np.zeros(0, dtype=np.int64)
+            return empty, empty, np.zeros(0, dtype=np.float64)
+        return tuple(np.concatenate([tables_rows[key][k][ix] for key, ix in pieces]) for k in range(3))
+
+    def _expected_value_sums(self, norm=True):
+        """
+        Vectorised :func:`~RegionMatrixContainer._expected_value_sums`.
+
+        Edges are read from the edge tables and summed in the same order as
+        the edge iterator, so the sums are identical (floating point
+        additions in the same order). Falls back to the edge iterator for
+        tables without a float64 weight column.
+        """
+        weight_field = getattr(self, '_default_score_field', None)
+        edges = self._edge_arrays_in_query_order(weight_field) if weight_field is not None else None
+        if edges is None:
+            return RegionMatrixContainer._expected_value_sums(self, norm=norm)
+        sources, sinks, weights = edges
+
+        n_regions = len(self.regions)
+        if weight_field == 'weight':
+            # LazyEdge.weight applies the bias of both regions (other fields are raw)
+            if norm and hasattr(self, 'bias_vector'):
+                bias = np.asarray(self.bias_vector(), dtype=np.float64)
+            else:
+                bias = np.ones(n_regions)
+            weights = weights * (bias[sources] * bias[sinks])
+
+        chromosome_bins = self.chromosome_bins
+        chromosome_of = np.zeros(n_regions, dtype=np.int64)
+        chromosome_max_distance = defaultdict(int)
+        max_distance = 0
+        offsets = {}
+        offset = 0
+        for c, (chromosome, (start, stop)) in enumerate(chromosome_bins.items()):
+            chromosome_of[start:stop] = c
+            max_distance = max(max_distance, stop - start)
+            chromosome_max_distance[chromosome] = max(chromosome_max_distance[chromosome], stop - start)
+            offsets[chromosome] = offset
+            offset += stop - start
+
+        # marginals: source, then sink (unless the same region), edge by edge
+        marginal_ix = np.column_stack([sources, sinks]).ravel()
+        marginal_weights = np.repeat(weights, 2)
+        keep = np.ones(len(marginal_ix), dtype=bool)
+        keep[1::2] = sources != sinks
+        marginals = np.zeros(n_regions)
+        np.add.at(marginals, marginal_ix[keep], marginal_weights[keep])
+
+        valid = np.zeros(n_regions, dtype=bool)
+        non_default = weights != self._default_value
+        valid[sources[non_default]] = True
+        valid[sinks[non_default]] = True
+
+        source_chromosomes = chromosome_of[sources]
+        intra = source_chromosomes == chromosome_of[sinks]
+        inter_weights = weights[~intra]
+        # sequential sum starting at 0.0, as in the edge loop
+        inter_sums = float(np.cumsum(np.concatenate([[0.0], inter_weights]))[-1])
+
+        distances = np.abs(sinks[intra] - sources[intra])
+        intra_weights = weights[intra]
+        intra_sums = np.zeros(max_distance)
+        np.add.at(intra_sums, distances, intra_weights)
+
+        chromosome_offsets = np.array([offsets[c] for c in chromosome_bins], dtype=np.int64)
+        flat_sums = np.zeros(offset)
+        np.add.at(flat_sums, chromosome_offsets[source_chromosomes[intra]] + distances, intra_weights)
+        chromosome_intra_sums = {chromosome: flat_sums[offsets[chromosome]:offsets[chromosome] + d].tolist()
+                                 for chromosome, d in chromosome_max_distance.items()}
+
+        return dict(intra_sums=intra_sums.tolist(), chromosome_intra_sums=chromosome_intra_sums,
+                    inter_sums=inter_sums, marginals=marginals.tolist(), valid=valid.tolist(),
+                    max_distance=max_distance, chromosome_max_distance=chromosome_max_distance)
+
     def _flush_edges(self, **kwargs):
         if self._edges_dirty:
            self._remove_expected_values()
@@ -2355,96 +2831,119 @@ class RegionMatrixTable(RegionMatrixContainer, RegionPairsTable):
         RegionPairsTable._flush_edges(self, **kwargs)
 
     def set_biases(self, biases):
+        # region_data recalculates mappability and expected values
         self.region_data('bias', biases)
-        self._remove_expected_values()
+
+    def _cached_expected_values(self, group_name, selected_chromosome=None):
+        """
+        Expected values and marginals stored in the file, or None if not (fully) available.
+        """
+        if getattr(self, '_expected_value_group', None) is None:
+            return None
+        try:
+            group = self.file.get_node(self._expected_value_group, group_name)
+            marginals = self.file.get_node(group, '__marginals__')[:]
+            if selected_chromosome is not None:
+                chromosome_expected = self.file.get_node(group, '_' + selected_chromosome)[:]
+                return chromosome_expected, marginals, list(self.region_data('valid'))
+            intra_expected = self.file.get_node(group, '__intra__')[:]
+            inter_expected = self.file.get_node(group, '__inter__')[0]
+        except tables.NoSuchNodeError:
+            return None
+
+        chromosome_intra_expected = {}
+        for node in self.file.iter_nodes(group, classname='Array'):
+            if node.name.startswith('_') and not node.name.startswith('__'):
+                chromosome_intra_expected[node.name[1:]] = node[:]
+        if len(chromosome_intra_expected) == 0:
+            return None
+
+        return (intra_expected, chromosome_intra_expected, inter_expected,
+                marginals, list(self.region_data('valid')))
+
+    def _save_expected_values(self, group_name, intra_expected, chromosome_intra_expected,
+                              inter_expected, marginals):
+        if getattr(self, '_expected_value_group', None) is None:
+            return
+
+        logger.debug("Attempting to save expected values and marginals to file")
+        try:
+            try:
+                logger.debug("Removing old expected value vectors")
+                self.file.remove_node(self._expected_value_group, group_name, recursive=True)
+            except tables.NoSuchNodeError:
+                pass
+
+            logger.debug("Creating expected value group")
+            group = self.file.create_group(self._expected_value_group, group_name)
+
+            logger.debug("Saving intra-chromosomal expected values")
+            self.file.create_array(group, '__intra__',
+                                   np.array(intra_expected), "Intra-chromosomal expected values")
+            logger.debug("Saving inter-chromosomal expected values")
+            self.file.create_array(group, '__inter__',
+                                   np.array([inter_expected]), "Inter-chromosomal expected value")
+            logger.debug("Saving marginals")
+            self.file.create_array(group, '__marginals__',
+                                   np.array(marginals), "Marginals")
+
+            for chromosome, values in chromosome_intra_expected.items():
+                logger.debug("Saving intra-chromosomal expected values {}".format(chromosome))
+                self.file.create_array(group, '_' + chromosome,
+                                       np.array(values), "Intra-chromosomal expected "
+                                                         "value {}".format(chromosome))
+        except tables.FileModeError:
+            warnings.warn("Matrix file opened in read-only mode, "
+                          "cannot save expected values to object. "
+                          "Run 'fanc expected <matrix_file>' on the "
+                          "command line or in Python "
+                          "use mode 'a' to add expected values to "
+                          "an existing object. The results of the current "
+                          "computation are not affected if you don't "
+                          "do this, but it will speed things up in the future.")
 
     def expected_values_and_marginals(self, selected_chromosome=None, norm=True,
                                       force=False, *args, **kwargs):
         group_name = 'corrected' if norm else 'uncorrected'
 
-        if not force and self._expected_value_group is not None:
+        if not force:
+            cached = self._cached_expected_values(group_name, selected_chromosome=selected_chromosome)
+            if cached is not None:
+                return cached
+
+        sums = self._expected_value_sums(norm=norm)
+        valid = sums['valid']
+        if norm:
+            # The edge pass determines the current mappability of the (normalised)
+            # matrix. Use it for counting possible contacts, since the stored region
+            # flags may be outdated (e.g. after filtering), and store it.
+            mappability = valid
             try:
-                group = self.file.get_node(self._expected_value_group, group_name)
-                if selected_chromosome is not None:
-                    return self.file.get_node(group, '_' + selected_chromosome)[:]
-                else:
-                    intra_expected = None
-                    inter_expected = None
-                    marginals = None
-                    chromosome_intra_expected = {}
-                    for node in self.file.walk_nodes(group):
-                        if isinstance(node, tables.Group):
-                            continue
-                        if node.name == '__intra__':
-                            intra_expected = node[:]
-                        elif node.name == '__marginals__':
-                            marginals = node[:]
-                        elif node.name == '__inter__':
-                            inter_expected = node[0]
-                        else:
-                            if node.name.startswith('_'):
-                                chromosome = node.name[1:]
-                                chromosome_intra_expected[chromosome] = node[:]
-                    valid = self.region_data('valid')
-                    if intra_expected is not None and inter_expected is not None and marginals is not None \
-                            and len(chromosome_intra_expected) > 0:
-                        return intra_expected, chromosome_intra_expected, inter_expected, marginals, valid
-            except tables.NoSuchNodeError:
+                self.region_data('valid', valid)
+            except (OSError, KeyError, tables.FileModeError):  # older Hic versions, read-only files
                 pass
+        else:
+            # Region mappability is defined on the normalised matrix (e.g. rows
+            # removed by matrix balancing); keep it rather than overwriting it with
+            # the mappability of the raw counts.
+            mappability = None
+            valid = list(self.region_data('valid'))
 
-        (intra_expected, chromosome_intra_expected,
-         inter_expected, marginals, valid) = RegionMatrixContainer.expected_values_and_marginals(self, norm=norm, *args,
-                                                                                                 **kwargs)
+        intra_expected, chromosome_intra_expected, inter_expected = \
+            self._expected_values_from_sums(sums, mappability=mappability)
+        marginals = sums['marginals']
 
-        # try saving to object
-        logger.debug("Attempting to save expected values and marginals to file")
-        if hasattr(self, '_expected_value_group') and self._expected_value_group is not None:
-            try:
-                try:
-                    logger.debug("Removing old expected value vectors")
-                    self.file.remove_node(self._expected_value_group, group_name, recursive=True)
-                except tables.NoSuchNodeError:
-                    pass
-
-                logger.debug("Creating expected value group")
-                group = self.file.create_group(self._expected_value_group, group_name)
-
-                logger.debug("Saving intra-chromosomal expected values")
-                self.file.create_array(group, '__intra__',
-                                       np.array(intra_expected), "Intra-chromosomal expected values")
-                logger.debug("Saving inter-chromosomal expected values")
-                self.file.create_array(group, '__inter__',
-                                       np.array([inter_expected]), "Inter-chromosomal expected value")
-                logger.debug("Saving marginals")
-                self.file.create_array(group, '__marginals__',
-                                       np.array(marginals), "Marginals")
-
-                for chromosome, values in chromosome_intra_expected.items():
-                    logger.debug("Saving intra-chromosomal expected values {}".format(chromosome))
-                    self.file.create_array(group, '_' + chromosome,
-                                           np.array(values), "Intra-chromosomal expected "
-                                                             "value {}".format(chromosome))
-            except tables.FileModeError:
-                warnings.warn("Matrix file opened in read-only mode, "
-                              "cannot save expected values to object. "
-                              "Run 'fanc expected <matrix_file>' on the "
-                              "command line or in Python "
-                              "use mode 'a' to add expected values to "
-                              "an existing object. The results of the current "
-                              "computation are not affected if you don't "
-                              "do this, but it will speed things up in the future.")
-
-        try:
-            self.region_data('valid', valid)
-        except (OSError, KeyError):  # ignore older Hic versions and read-only files
-            pass
+        self._save_expected_values(group_name, intra_expected, chromosome_intra_expected,
+                                   inter_expected, marginals)
 
         if selected_chromosome is not None:
-            return chromosome_intra_expected[selected_chromosome], marginals
+            return chromosome_intra_expected[selected_chromosome], marginals, valid
 
         return intra_expected, chromosome_intra_expected, inter_expected, marginals, valid
 
     def _update_mappability(self):
+        # edges or biases changed: all stored expected values are outdated
+        self._remove_expected_values()
         _ = self.expected_values_and_marginals(force=True)
 
     def region_data(self, key, value=None):
@@ -2459,6 +2958,7 @@ class RegionMatrixTable(RegionMatrixContainer, RegionPairsTable):
     @classmethod
     def merge_region_matrix_tables(cls, matrices, check_regions_identical=True,
                                    *args, **kwargs):
+        matrices = list(matrices)
         try:
             for matrix in matrices:
                 assert isinstance(matrix, RegionMatrixTable)
@@ -2480,13 +2980,24 @@ class RegionMatrixTable(RegionMatrixContainer, RegionPairsTable):
                              "perform region pairs table merge")
 
         logger.info("Creating merged matrix object")
+        kwargs = dict(kwargs)
         kwargs['mode'] = 'w'
-        kwargs['partition_strategy'] = breaks[0]
+        kwargs['partition_strategy'] = [int(b) for b in breaks[0]]
 
         new_matrix = cls(*args, **kwargs)
 
         logger.info("Adding regions to merged matrix")
-        new_matrix.add_regions(matrices[0].regions(lazy=True))
+        new_matrix.add_regions(all_regions(matrices[0]))
+
+        if hasattr(new_matrix, 'bias_vector'):
+            # the merged contacts are raw counts: the biases of the inputs do
+            # not apply to them (validity is recalculated when flushing)
+            if any(hasattr(m, 'bias_vector') and not np.all(np.asarray(m.bias_vector()) == 1)
+                   for m in matrices):
+                warnings.warn("The merged matrix is not normalised: the biases of the input "
+                              "matrices do not apply to the merged contacts. Please normalise "
+                              "the merged matrix again.")
+            new_matrix.region_data('bias', np.ones(len(new_matrix.regions)))
 
         logger.info("Preparing internal file structure")
         # create edge tables
@@ -2551,9 +3062,10 @@ class RegionMatrixTable(RegionMatrixContainer, RegionPairsTable):
                         "performing regular merge")
 
         logger.info("Adding {} regions to merged matrix".format(len(matrices[0].regions)))
+        kwargs = dict(kwargs)
         kwargs['mode'] = 'w'
         merged_matrix = cls(*args, **kwargs)
-        merged_matrix.add_regions(matrices[0].regions(lazy=True), preserve_attributes=False)
+        merged_matrix.add_regions(all_regions(matrices[0]), preserve_attributes=False)
 
         default_field = getattr(merged_matrix, '_default_score_field', 'weight')
 
@@ -2572,10 +3084,15 @@ class RegionMatrixTable(RegionMatrixContainer, RegionPairsTable):
                     edges = defaultdict(int)
                     for matrix_object in matrices:
                         for edge in matrix_object.edges((chromosome1, chromosome2),
-                                                        lazy=True, norm=False):
-                            edges[edge.source, edge.sink] += getattr(edge, default_field)
+                                                        lazy=True, norm=False, check_valid=False):
+                            source, sink = edge.source, edge.sink
+                            if source > sink:
+                                source, sink = sink, source
+                            edges[source, sink] += getattr(edge, default_field)
 
-                    merged_matrix.add_edges(edges, flush=False)
+                    merged_matrix.add_edges(([source, sink, weight]
+                                             for (source, sink), weight in edges.items()),
+                                            flush=False)
                     pb.update(chromosome_pair_ix)
 
         merged_matrix.flush()
@@ -2619,10 +3136,6 @@ class RegionMatrix(np.ma.MaskedArray):
     def __new__(cls, input_matrix, row_regions=None, col_regions=None,
                 mask=True, *args, **kwargs):
         obj = np.asarray(input_matrix).view(cls, *args, **kwargs)
-        obj._row_region_trees = None
-        obj._col_region_trees = None
-        obj.col_regions = None
-        obj.row_regions = None
         obj.set_row_regions(row_regions)
         obj.set_col_regions(col_regions)
         obj._do_mask = mask
@@ -2630,29 +3143,36 @@ class RegionMatrix(np.ma.MaskedArray):
             obj._apply_mask()
         return obj
 
+    def __reduce__(self):
+        return (_rebuild_region_matrix,
+                (np.asarray(self.data), np.ma.getmaskarray(self).copy(),
+                 self.row_regions, self.col_regions, getattr(self, '_do_mask', True)))
+
     def _apply_mask(self):
-        if self.row_regions is not None and self.col_regions is not None:
-            mask = np.zeros(self.shape, dtype=bool)
+        if self.row_regions is None or self.col_regions is None or self.ndim != 2:
+            return
 
-            try:
-                row_offset = self.row_regions[0].ix
-                col_offset = self.col_regions[0].ix
-            except IndexError:
-                return
+        mask = np.zeros(self.shape, dtype=bool)
 
-            for regions in (self.row_regions, self.col_regions):
-                for region in regions:
-                    valid = getattr(region, 'valid', True)
-                    if not valid:
-                        row_ix = region.ix - row_offset
-                        if 0 <= row_ix < self.shape[0]:
-                            mask[row_ix] = True
+        try:
+            row_offset = self.row_regions[0].ix
+            col_offset = self.col_regions[0].ix
+        except IndexError:
+            return
 
-                        col_ix = region.ix - col_offset
-                        if 0 <= col_ix < self.shape[1]:
-                            mask[:, col_ix] = True
+        for regions in (self.row_regions, self.col_regions):
+            for region in regions:
+                valid = getattr(region, 'valid', True)
+                if not valid:
+                    row_ix = region.ix - row_offset
+                    if 0 <= row_ix < self.shape[0]:
+                        mask[row_ix] = True
 
-            self.mask = mask
+                    col_ix = region.ix - col_offset
+                    if 0 <= col_ix < self.shape[1]:
+                        mask[:, col_ix] = True
+
+        self.mask = mask
 
     def _interval_tree_regions(self, regions):
         intervals = defaultdict(list)
@@ -2667,44 +3187,112 @@ class RegionMatrix(np.ma.MaskedArray):
 
     def set_row_regions(self, regions):
         self.row_regions = regions
-        if regions is not None:
-            self._row_region_trees = self._interval_tree_regions(regions)
-        else:
-            self._row_region_trees = None
+        self._row_trees = None  # built on first use
 
     def set_col_regions(self, regions):
         self.col_regions = regions
-        if regions is not None:
-            self._col_region_trees = self._interval_tree_regions(regions)
-        else:
-            self._col_region_trees = None
+        self._col_trees = None  # built on first use
+
+    @property
+    def _row_region_trees(self):
+        return self._region_trees(0)
+
+    @property
+    def _col_region_trees(self):
+        return self._region_trees(1)
+
+    def _region_trees(self, axis):
+        """
+        Interval trees for the row (axis=0) or column (axis=1) regions, built on demand.
+        """
+        regions = self.row_regions if axis == 0 else self.col_regions
+        if regions is None:
+            return None
+        tree_attribute = '_row_trees' if axis == 0 else '_col_trees'
+        trees = getattr(self, tree_attribute, None)
+        if trees is None:
+            trees = self._interval_tree_regions(regions)
+            setattr(self, tree_attribute, trees)
+        return trees
+
+    def _regions_from(self, obj):
+        """
+        Row and column regions of obj, if they match the shape of this matrix.
+        """
+        row_regions = getattr(obj, 'row_regions', None)
+        col_regions = getattr(obj, 'col_regions', None)
+        if row_regions is not None and col_regions is not None and self.ndim == 2 and \
+                self.shape == (len(row_regions), len(col_regions)):
+            return row_regions, col_regions
+        return None, None
 
     def __array_finalize__(self, obj):
-        if isinstance(self, np.ma.core.MaskedArray):
-            np.ma.MaskedArray.__array_finalize__(self, obj)
+        np.ma.MaskedArray.__array_finalize__(self, obj)
 
-        if obj is None:
-            return
+        # regions only carry over to arrays of the same shape (e.g. copies and
+        # element-wise operations); indexing sets the regions of the result itself.
+        # The mask is inherited through numpy's masked array machinery.
+        row_regions, col_regions = self._regions_from(obj)
+        self.set_row_regions(row_regions)
+        self.set_col_regions(col_regions)
+        self._do_mask = getattr(obj, '_do_mask', True)
 
-        self.set_row_regions(getattr(obj, 'row_regions', None))
-        self.set_col_regions(getattr(obj, 'col_regions', None))
-        mask = getattr(obj, '_do_mask', True)
-        self._do_mask = mask
-        if mask:
-            self._apply_mask()
+    def _update_from(self, obj):
+        np.ma.MaskedArray._update_from(self, obj)
+        if getattr(self, 'row_regions', None) is None:
+            row_regions, col_regions = self._regions_from(obj)
+            self.set_row_regions(row_regions)
+            self.set_col_regions(col_regions)
 
-    def __setitem__(self, key, item):
-        self._setitem = True
-        try:
-            if isinstance(self, np.ma.core.MaskedArray):
-                np.ma.MaskedArray.__setitem__(self, key, item)
-            else:
-                np.ndarray.__setitem__(self, key, item)
-        finally:
-            self._setitem = False
+    def transpose(self, *axes):
+        out = np.ma.MaskedArray.transpose(self, *axes)
+        if isinstance(out, RegionMatrix) and self.ndim == 2 and \
+                (len(axes) == 0 or tuple(np.ravel(axes)) == (1, 0)):
+            out.set_row_regions(self.col_regions)
+            out.set_col_regions(self.row_regions)
+        return out
+
+    @property
+    def T(self):
+        return self.transpose()
+
+    def _vector_axis(self):
+        """
+        For a 1D matrix (a single row or column): 0 if its entries correspond
+        to the row regions, 1 if to the column regions, None if unknown.
+        """
+        rows, cols = self.row_regions, self.col_regions
+        if cols is not None and len(cols) == self.shape[0] and (rows is None or len(rows) == 1):
+            return 1
+        if rows is not None and len(rows) == self.shape[0]:
+            return 0
+        return None
+
+    def _getitem_vector(self, index):
+        axis = self._vector_axis()
+        if isinstance(index, tuple) and len(index) == 1:
+            index = index[0]
+        if axis is not None and not isinstance(index, tuple):
+            index = self._convert_key(index, self._region_trees(axis))
+
+        out = np.ma.MaskedArray.__getitem__(self, index)
+        if not isinstance(out, RegionMatrix):
+            return out
+
+        rows, cols = self.row_regions, self.col_regions
+        if axis is None or isinstance(index, tuple):
+            rows, cols = None, None
+        elif axis == 0:
+            rows = _select_regions(rows, index)
+        else:
+            cols = _select_regions(cols, index)
+        out.set_row_regions(rows)
+        out.set_col_regions(cols)
+        return out
 
     def __getitem__(self, index):
-        self._getitem = True
+        if self.ndim == 1:
+            return self._getitem_vector(index)
 
         try:
             all_cols = slice(0, len(self.col_regions), 1)
@@ -2717,20 +3305,11 @@ class RegionMatrix(np.ma.MaskedArray):
         # convert string types into region indexes
         if isinstance(index, tuple):
             if len(index) == 2:
-                row_key = self._convert_key(
-                    index[0],
-                    self._row_region_trees if hasattr(self, '_row_region_trees') else None
-                )
-                col_key = self._convert_key(
-                    index[1],
-                    self._col_region_trees if hasattr(self, '_col_region_trees') else None
-                )
+                row_key = self._convert_key(index[0], self._region_trees(0))
+                col_key = self._convert_key(index[1], self._region_trees(1))
                 index = (row_key, col_key)
             elif len(index) == 1:
-                row_key = self._convert_key(index[0],
-                                            self._row_region_trees
-                                            if hasattr(self, '_row_region_trees') else None)
-
+                row_key = self._convert_key(index[0], self._region_trees(0))
                 col_key = all_cols
                 index = (row_key, )
             else:
@@ -2738,47 +3317,27 @@ class RegionMatrix(np.ma.MaskedArray):
                 row_key = index
                 index = row_key
         else:
-            row_key = self._convert_key(index,
-                                        self._row_region_trees
-                                        if hasattr(self, '_row_region_trees') else None)
-
+            row_key = self._convert_key(index, self._region_trees(0))
             col_key = all_cols
             index = row_key
 
-        try:
-            if isinstance(self, np.ma.core.MaskedArray):
-                out = np.ma.MaskedArray.__getitem__(self, index)
-            else:
-                out = np.ndarray.__getitem__(self, index)
-        finally:
-            self._getitem = False
+        out = np.ma.MaskedArray.__getitem__(self, index)
 
         if not isinstance(out, np.ndarray):
             return out
 
         # get regions
-        try:
-            row_regions = self.row_regions[row_key]
-        except TypeError:
-            row_regions = None
+        row_regions = _select_regions(self.row_regions, row_key)
+        col_regions = _select_regions(self.col_regions, col_key)
 
-        try:
-            col_regions = self.col_regions[col_key]
-        except TypeError:
-            col_regions = None
+        if isinstance(row_regions, GenomicRegion):
+            row_regions = [row_regions]
+        if isinstance(col_regions, GenomicRegion):
+            col_regions = [col_regions]
 
-        try:
-            if isinstance(row_regions, GenomicRegion):
-                out.row_regions = [row_regions]
-            else:
-                out.row_regions = row_regions
-
-            if isinstance(col_regions, GenomicRegion):
-                out.col_regions = [col_regions]
-            else:
-                out.col_regions = col_regions
-        except AttributeError:
-            pass
+        if isinstance(out, RegionMatrix):
+            out.set_row_regions(row_regions)
+            out.set_col_regions(col_regions)
 
         return out
 
@@ -2790,6 +3349,9 @@ class RegionMatrix(np.ma.MaskedArray):
             key = GenomicRegion.from_string(key)
 
         if isinstance(key, GenomicRegion):
+            if region_trees is None:
+                raise ValueError("Cannot select region {}: this matrix has no regions".format(key))
+
             start = None
             stop = None
             try:
@@ -2808,3 +3370,35 @@ class RegionMatrix(np.ma.MaskedArray):
 
             return slice(start, stop, 1)
         return key
+
+
+def _select_regions(regions, key):
+    """
+    Regions selected by a numpy index (int, slice, integer or boolean array),
+    or None if the key does not select regions.
+    """
+    if regions is None:
+        return None
+    try:
+        return regions[key]
+    except TypeError:
+        pass
+    try:
+        key = np.asarray(key)
+    except Exception:
+        return None
+    if key.ndim != 1:
+        return None
+    if key.dtype == bool and len(key) == len(regions):
+        return [region for region, selected in zip(regions, key) if selected]
+    if np.issubdtype(key.dtype, np.integer):
+        return [regions[i] for i in key]
+    return None
+
+
+def _rebuild_region_matrix(data, mask, row_regions, col_regions, do_mask):
+    """Unpickle a :class:`~RegionMatrix`."""
+    m = RegionMatrix(data, row_regions=row_regions, col_regions=col_regions, mask=False)
+    m.mask = mask
+    m._do_mask = do_mask
+    return m

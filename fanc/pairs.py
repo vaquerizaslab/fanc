@@ -4,14 +4,16 @@ import copy
 import gzip
 import logging
 import multiprocessing as mp
+import numbers
 import os
 import threading
+import traceback
 import uuid
 from abc import abstractmethod, ABCMeta
 from bisect import bisect_right
 from builtins import object
 from collections import defaultdict
-from queue import Empty
+from queue import Empty, Full
 from timeit import default_timer as timer
 import tempfile
 import shutil
@@ -21,7 +23,7 @@ import msgpack
 import numpy as np
 import pysam
 import tables as t
-from future.utils import with_metaclass, viewitems, string_types
+from future.utils import with_metaclass, string_types
 
 from genomic_regions import GenomicRegion, RegionBased
 from .config import config
@@ -29,12 +31,63 @@ from .general import MaskFilter, Mask
 from .hic import Hic
 from .matrix import Edge, RegionPairsTable
 from .regions import genome_regions
-from .tools.general import RareUpdateProgressBar, add_dict, find_alignment_match_positions, WorkerMonitor
+from .tools.general import RareUpdateProgressBar, add_dict, find_alignment_match_positions, WorkerMonitor, spawn_manager
 from .tools.sambam import natural_cmp
 from .tools.files import split_sam_pairs
 
 
 logger = logging.getLogger(__name__)
+
+# Maximum distance (bp) between the alignment of a chimeric read and the
+# alignment of the other mate for them to be considered the same locus
+MAX_DIST_SAME_LOCUS = 500
+
+
+def _put(queue, item, stop_event=None, timeout=1):
+    """
+    Put an item on a (bounded) queue, giving up once stop_event is set.
+
+    A plain blocking put can wait forever when the consumer has stopped.
+
+    :return: True if the item was queued, False if stop_event was set first
+    """
+    while True:
+        if stop_event is not None and stop_event.is_set():
+            return False
+        try:
+            queue.put(item, block=True, timeout=timeout)
+            return True
+        except Full:
+            continue
+
+
+def _worker_error(exception):
+    """
+    Wrap an exception raised in a worker process so it can be sent to the
+    main process and re-raised there.
+    """
+    return RuntimeError("Error in read pair worker: {}: {}\n{}".format(
+        type(exception).__name__, exception, traceback.format_exc()))
+
+
+def five_prime_position(read):
+    """
+    Get the (0-based) reference position of the 5' end of an aligned read.
+
+    For reads on the forward strand this is the leftmost aligned base
+    (:code:`read.pos`), for reads on the reverse strand it is the rightmost
+    aligned base (:code:`read.reference_end - 1`). Reads without alignment
+    end information (e.g. :class:`~MinimalRead` from pairs text files, which
+    already store 5' positions) return :code:`read.pos`.
+
+    :param read: :class:`~pysam.AlignedSegment` or :class:`~MinimalRead`
+    :return: int
+    """
+    if read.flag & 16:
+        reference_end = getattr(read, 'reference_end', None)
+        if reference_end is not None:
+            return reference_end - 1
+    return read.pos
 
 
 def generate_pairs(sam1_file, sam2_file, regions,
@@ -128,54 +181,112 @@ def generate_pairs_split(sam1_file, sam2_file, regions,
     return pairs
 
 
+def _alignment_distance(read1, read2):
+    """
+    Distance in bp between two alignments on the same reference
+    (0 if they overlap), None if they are on different references.
+    """
+    if read1.reference_id != read2.reference_id:
+        return None
+    return max(0, max(read1.reference_start, read2.reference_start) -
+               min(read1.reference_end, read2.reference_end))
+
+
+def resolve_mates(reads1, reads2, max_dist_same_locus=MAX_DIST_SAME_LOCUS):
+    """
+    Choose one alignment per mate from the mapped alignments of a read pair.
+
+    If each mate has a single alignment, these are returned. If one mate is
+    chimeric (split into two alignments, as reported by e.g. BWA mem), one
+    part of it lies next to the other mate (it reads through the ligation
+    junction into the partner fragment), and the other part is returned
+    together with the other mate's alignment. All other cases (both mates
+    chimeric, more than two alignments, no or both parts next to the other
+    mate) cannot be resolved.
+
+    :param reads1: list of alignments of the first mate
+    :param reads2: list of alignments of the second mate
+    :param max_dist_same_locus: maximum distance (bp) between a chimeric part
+                                and the other mate for them to be at the
+                                same locus
+    :return: tuple (read1, read2, is_chimeric); reads are None if the pair
+             cannot be resolved
+    """
+    if len(reads1) == 1 and len(reads2) == 1:
+        return reads1[0], reads2[0], False
+    if sorted((len(reads1), len(reads2))) != [1, 2]:
+        return None, None, False
+
+    mate1_is_chimeric = len(reads1) == 2
+    chimeric, other = (reads1, reads2[0]) if mate1_is_chimeric else (reads2, reads1[0])
+    at_other_locus = []
+    for read in chimeric:
+        distance = _alignment_distance(read, other)
+        at_other_locus.append(distance is not None and distance <= max_dist_same_locus)
+    if sum(at_other_locus) != 1:
+        return None, None, False
+
+    distinct = chimeric[at_other_locus.index(False)]
+    if mate1_is_chimeric:
+        return distinct, other, True
+    return other, distinct, True
+
+
 class Monitor(WorkerMonitor):
     """
     Class to monitor fragment info worker threads.
     """
     def __init__(self, value=0, manager=None):
         if manager is None:
-            manager = mp.Manager()
+            manager = spawn_manager()
         WorkerMonitor.__init__(self, value=value, manager=manager)
         self.generating_pairs_lock = manager.Lock()
-
-        with self.generating_pairs_lock:
-            self.generating_pairs = True
+        self._generating_pairs = manager.Value('b', True)
 
     def set_generating_pairs(self, value):
         """
         Set the pair generating status.
         """
         with self.generating_pairs_lock:
-            self.generating_pairs = value
+            self._generating_pairs.value = value
 
     def is_generating_pairs(self):
         """
         Check the pair generating status.
         """
         with self.generating_pairs_lock:
-            return self.generating_pairs
+            return self._generating_pairs.value
 
 
 def _split_sam_worker(sam_file1, sam_file2, input_queue, monitor, batch_size=10000000,
-                      tmpdir=None, check_sorted=True):
+                      tmpdir=None, check_sorted=True, errors=None, stop_event=None):
+    """
+    Split and pair SAM files into chunks and submit them to the input queue.
+
+    Runs in a thread of the main process. Any exception is appended to
+    'errors' so that the consumer can re-raise it instead of finishing silently.
+    Stops when stop_event is set (the consumer has finished or failed).
+    """
     monitor.set_generating_pairs(True)
     try:
         if tmpdir is None:
             tmpdir = tempfile.mkdtemp()
 
         output_prefix = os.path.join(tmpdir, 'split_pairs')
-        try:
-            logger.debug("Splitting and pairing SAM files")
-            for pairs_file, chunk_size, unmappable in split_sam_pairs(sam_file1, sam_file2, output_prefix,
-                                                                      chunk_size=batch_size,
-                                                                      check_sorted=check_sorted):
-                logger.debug("Split pairs batch {}".format(pairs_file))
-                input_queue.put([pairs_file, chunk_size, unmappable])
-                monitor.increment()
-        except ValueError as e:
-            logger.error(e)
+        logger.debug("Splitting and pairing SAM files")
+        for pairs_file, chunk_size, unmappable in split_sam_pairs(sam_file1, sam_file2, output_prefix,
+                                                                  chunk_size=batch_size,
+                                                                  check_sorted=check_sorted):
+            logger.debug("Split pairs batch {}".format(pairs_file))
+            if not _put(input_queue, [pairs_file, chunk_size, unmappable], stop_event):
+                return
             monitor.increment()
-            input_queue.put(e)
+    except Exception as e:
+        logger.error("Error while splitting SAM files: {}".format(e))
+        if errors is not None:
+            errors.append(e)
+        else:
+            raise
     finally:
         monitor.set_generating_pairs(False)
 
@@ -198,76 +309,78 @@ def _load_paired_sam_worker(monitor, input_file_queue, output_file_queue, fi, fe
         monitor.set_worker_idle(worker_uuid)
         logger.debug("Worker {} waiting for input".format(worker_uuid))
         s = datetime.now()
-        input_data = input_file_queue.get(True)
-        if isinstance(input_data, Exception):
-            output_file_queue.put(input_data)
-            break
-        read_pairs_file, chunk_size, unmappable = input_data
+        read_pairs_file, chunk_size, unmappable = input_file_queue.get(True)
         w = datetime.now() - s
         logger.debug("Worker {} wait time: {}".format(worker_uuid, w))
         cumulative_wait_time += w.total_seconds()
 
-        s = datetime.now()
-        monitor.set_worker_busy(worker_uuid)
-        logger.debug('Worker {} received input!'.format(worker_uuid))
+        try:
+            s = datetime.now()
+            monitor.set_worker_busy(worker_uuid)
+            logger.debug('Worker {} received input!'.format(worker_uuid))
 
-        output_file = os.path.join(tmpdir, 'fragment_info_{}_{}.txt'.format(worker_uuid, file_counter))
-        logger.debug("Writing fragment info to output file {}".format(output_file))
-        file_counter += 1
+            output_file = os.path.join(tmpdir, 'fragment_info_{}_{}.txt'.format(worker_uuid, file_counter))
+            logger.debug("Writing fragment info to output file {}".format(output_file))
+            file_counter += 1
 
-        lines = []
-        skipped_counter = 0
-        pair_generator = PairedSamBamReadPairGenerator(read_pairs_file)
-        if read_filters is not None:
-            for f in read_filters:
-                pair_generator.add_filter(f)
-        pair_generator._unmappable_count = unmappable
+            lines = []
+            skipped_counter = 0
+            pair_generator = PairedSamBamReadPairGenerator(read_pairs_file)
+            if read_filters is not None:
+                for f in read_filters:
+                    pair_generator.add_filter(f)
+            pair_generator._unmappable_count = unmappable
 
-        for read1, read2 in pair_generator:
-            chrom1, pos1, flag1 = read1.reference_name, read1.pos, read1.flag
-            chrom2, pos2, flag2 = read2.reference_name, read2.pos, read2.flag
-            chrom1 = chrom1.decode() if isinstance(chrom1, bytes) else chrom1
-            chrom2 = chrom2.decode() if isinstance(chrom2, bytes) else chrom2
+            for read1, read2 in pair_generator:
+                chrom1, pos1, flag1 = read1.reference_name, five_prime_position(read1), read1.flag
+                chrom2, pos2, flag2 = read2.reference_name, five_prime_position(read2), read2.flag
+                chrom1 = chrom1.decode() if isinstance(chrom1, bytes) else chrom1
+                chrom2 = chrom2.decode() if isinstance(chrom2, bytes) else chrom2
 
-            try:
-                pos_ix1 = bisect_right(fe[chrom1], pos1)
-                pos_ix2 = bisect_right(fe[chrom2], pos2)
+                try:
+                    pos_ix1 = bisect_right(fe[chrom1], pos1)
+                    pos_ix2 = bisect_right(fe[chrom2], pos2)
 
-                f_ix1, f_chromosome_ix1, f_start1, f_end1 = fi[chrom1][pos_ix1]
-                f_ix2, f_chromosome_ix2, f_start2, f_end2 = fi[chrom2][pos_ix2]
+                    f_ix1, f_chromosome_ix1, f_start1, f_end1 = fi[chrom1][pos_ix1]
+                    f_ix2, f_chromosome_ix2, f_start2, f_end2 = fi[chrom2][pos_ix2]
 
-                p_ix1 = bisect_right(partition_breaks, f_ix1)
-                p_ix2 = bisect_right(partition_breaks, f_ix2)
+                    p_ix1 = bisect_right(partition_breaks, f_ix1)
+                    p_ix2 = bisect_right(partition_breaks, f_ix2)
 
-                r_strand1 = -1 if flag1 & 16 else 1
-                r_strand2 = -1 if flag2 & 16 else 1
+                    r_strand1 = -1 if flag1 & 16 else 1
+                    r_strand2 = -1 if flag2 & 16 else 1
 
-                if p_ix1 > p_ix2:
-                    line = "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n".format(
-                        p_ix2, pos2, r_strand2, f_ix2, f_chromosome_ix2, f_start2, f_end2,
-                        p_ix1, pos1, r_strand1, f_ix1, f_chromosome_ix1, f_start1, f_end1
-                    )
-                else:
-                    line = "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n".format(
-                        p_ix1, pos1, r_strand1, f_ix1, f_chromosome_ix1, f_start1, f_end1,
-                        p_ix2, pos2, r_strand2, f_ix2, f_chromosome_ix2, f_start2, f_end2
-                    )
-                lines.append(line)
+                    if p_ix1 > p_ix2:
+                        line = "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n".format(
+                            p_ix2, pos2, r_strand2, f_ix2, f_chromosome_ix2, f_start2, f_end2,
+                            p_ix1, pos1, r_strand1, f_ix1, f_chromosome_ix1, f_start1, f_end1
+                        )
+                    else:
+                        line = "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n".format(
+                            p_ix1, pos1, r_strand1, f_ix1, f_chromosome_ix1, f_start1, f_end1,
+                            p_ix2, pos2, r_strand2, f_ix2, f_chromosome_ix2, f_start2, f_end2
+                        )
+                    lines.append(line)
 
-                if len(lines) > buffer_size:
-                    with open(output_file, 'a') as o:
-                        for line in lines:
-                            o.write(line)
-                    lines = []
-            except (KeyError, IndexError):
-                skipped_counter += 1
+                    if len(lines) > buffer_size:
+                        with open(output_file, 'a') as o:
+                            for line in lines:
+                                o.write(line)
+                        lines = []
+                except (KeyError, IndexError):
+                    skipped_counter += 1
 
-        with open(output_file, 'a') as o:
-            for line in lines:
-                o.write(line)
+            with open(output_file, 'a') as o:
+                for line in lines:
+                    o.write(line)
 
-        logger.debug("Done obtaining fragment info for {} in {}".format(read_pairs_file, output_file))
-        output_file_queue.put((read_pairs_file, output_file, pair_generator.stats()))
+            logger.debug("Done obtaining fragment info for {} in {}".format(read_pairs_file, output_file))
+            output_file_queue.put((read_pairs_file, output_file, pair_generator.stats()))
+        except Exception as e:
+            # an uncaught exception would kill this worker and leave the
+            # main process waiting for the batch forever
+            output_file_queue.put(_worker_error(e))
+            continue
 
         l = datetime.now() - s
         logger.debug("Worker {} load time: {}".format(worker_uuid, l))
@@ -297,61 +410,81 @@ def _fragment_info_worker(monitor, input_queue, output_queue, fi, fe):
         read_pairs = input_queue.get(True)
         monitor.set_worker_busy(worker_uuid)
         logger.debug('Worker {} reveived input!'.format(worker_uuid))
-        read_pairs = msgpack.loads(read_pairs, strict_map_key=False)
+        try:
+            read_pairs = msgpack.loads(read_pairs, strict_map_key=False)
 
-        fragment_infos = []
-        skipped_counter = 0
-        for (chrom1, pos1, flag1), (chrom2, pos2, flag2) in read_pairs:
-            chrom1 = chrom1.decode() if isinstance(chrom1, bytes) else chrom1
-            chrom2 = chrom2.decode() if isinstance(chrom2, bytes) else chrom2
+            fragment_infos = []
+            skipped_counter = 0
+            for (chrom1, pos1, flag1), (chrom2, pos2, flag2) in read_pairs:
+                chrom1 = chrom1.decode() if isinstance(chrom1, bytes) else chrom1
+                chrom2 = chrom2.decode() if isinstance(chrom2, bytes) else chrom2
 
-            try:
-                pos_ix1 = bisect_right(fe[chrom1], pos1)
-                pos_ix2 = bisect_right(fe[chrom2], pos2)
+                try:
+                    pos_ix1 = bisect_right(fe[chrom1], pos1)
+                    pos_ix2 = bisect_right(fe[chrom2], pos2)
 
-                f_ix1, f_chromosome_ix1, f_start1, f_end1 = fi[chrom1][pos_ix1]
-                f_ix2, f_chromosome_ix2, f_start2, f_end2 = fi[chrom2][pos_ix2]
+                    f_ix1, f_chromosome_ix1, f_start1, f_end1 = fi[chrom1][pos_ix1]
+                    f_ix2, f_chromosome_ix2, f_start2, f_end2 = fi[chrom2][pos_ix2]
 
-                r_strand1 = -1 if flag1 & 16 else 1
-                r_strand2 = -1 if flag2 & 16 else 1
+                    r_strand1 = -1 if flag1 & 16 else 1
+                    r_strand2 = -1 if flag2 & 16 else 1
 
-                fragment_infos.append(
-                    ((pos1, r_strand1, f_ix1, f_chromosome_ix1, f_start1, f_end1),
-                     (pos2, r_strand2, f_ix2, f_chromosome_ix2, f_start2, f_end2))
-                )
-            except (KeyError, IndexError):
-                skipped_counter += 1
-        logger.debug("Worker {} skipped {} pairs".format(worker_uuid, skipped_counter))
-        output_queue.put(msgpack.dumps(fragment_infos))
+                    fragment_infos.append(
+                        ((pos1, r_strand1, f_ix1, f_chromosome_ix1, f_start1, f_end1),
+                         (pos2, r_strand2, f_ix2, f_chromosome_ix2, f_start2, f_end2))
+                    )
+                except (KeyError, IndexError):
+                    skipped_counter += 1
+            logger.debug("Worker {} skipped {} pairs".format(worker_uuid, skipped_counter))
+            output_queue.put(msgpack.dumps(fragment_infos))
+        except Exception as e:
+            # an uncaught exception would kill this worker and leave the
+            # main process waiting for the batch forever
+            output_queue.put(_worker_error(e))
         del read_pairs
 
 
-def _read_pairs_worker(read_pairs, input_queue, monitor, batch_size=100000):
+def _read_pairs_worker(read_pairs, input_queue, monitor, batch_size=100000, errors=None,
+                       stop_event=None):
     """
     Worker to distribute incoming read pairs to fragment info workers.
+
+    Runs in a thread of the main process. Any exception is appended to
+    'errors' so that the consumer can re-raise it instead of finishing silently.
+    Stops when stop_event is set (the consumer has finished or failed).
 
     :param read_pairs: Iterator of read tuples (read1, read2)
     :param input_queue: Input queue for read pairs
     :param monitor: :class:`~Monitor`
     :param batch_size: Number of read pairs sent to each worker
+    :param errors: list to which exceptions are appended
+    :param stop_event: :class:`threading.Event`
     """
     logger.debug("Starting read pairs worker")
     try:
         read_pairs_batch = []
         for read1, read2 in read_pairs:
             read_pairs_batch.append((
-                (read1.reference_name, read1.pos, read1.flag),
-                (read2.reference_name, read2.pos, read2.flag)
+                (read1.reference_name, five_prime_position(read1), read1.flag),
+                (read2.reference_name, five_prime_position(read2), read2.flag)
             ))
             if len(read_pairs_batch) >= batch_size:
                 logger.debug("Submitting read pair batch ({}) to input queue".format(batch_size))
-                input_queue.put(msgpack.dumps(read_pairs_batch))
+                if not _put(input_queue, msgpack.dumps(read_pairs_batch), stop_event):
+                    return
                 read_pairs_batch = []
                 monitor.increment()
         if len(read_pairs_batch) > 0:
             logger.debug("Submitting read pair batch ({}) to input queue".format(batch_size))
-            input_queue.put(msgpack.dumps(read_pairs_batch))
+            if not _put(input_queue, msgpack.dumps(read_pairs_batch), stop_event):
+                return
             monitor.increment()
+    except Exception as e:
+        logger.error("Error while reading read pairs: {}".format(e))
+        if errors is not None:
+            errors.append(e)
+        else:
+            raise
     finally:
         monitor.set_generating_pairs(False)
     logger.debug("Terminating read pairs worker")
@@ -385,16 +518,20 @@ class MinimalRead(object):
 
     .. attribute:: flag
 
-        Flag representing the strandedness of a read.
-        0 if on forward strand, else -1
+        SAM-style flag representing the strandedness of a read.
+        0 if on forward (or unknown) strand, 16 if on reverse strand
     """
+
+    _reverse_strands = {'-', '-1'}
 
     def __init__(self, chromosome, position, strand):
         self.chromosome = chromosome
         self.reference_name = chromosome
         self.position = position
         self.strand = strand
-        self.flag = 0 if strand == '+' or strand == 1 else -1
+        # strand may be '+', '-', '1', '+1', '-1', '.' (unknown, treated as forward),
+        # or an integer
+        self.flag = 16 if str(strand).strip() in MinimalRead._reverse_strands else 0
         self.pos = position
         self.tags = {}
 
@@ -687,28 +824,42 @@ class PairedSamBamReadPairGenerator(ReadPairGenerator):
     """
     Generate read pairs from single SAM/BAM files from reads with identical qname.
 
-    Chimeric reads (mapping partially to multiple genomic locations),
-    such as output by BWA, are handled as follows: If both mate pairs
-    are chimeric, they are removed. If only one mate is chimeric, but
-    it is split into more than 2 alignments, it is also removed. If
-    one mate is chimeric and split into two alignments. If one part
-    of the chimeric alignment maps within 100bp of the regular alignment,
-    the read pair is kept and returned. In all other cases, the pair is
-    removed.
+    Mates are identified by the SAM read1/read2 flags, which
+    :func:`~fanc.tools.files.split_sam_pairs` sets. Chimeric reads are
+    resolved with :func:`~resolve_mates`: if one mate is split into two
+    alignments and one part maps within :data:`MAX_DIST_SAME_LOCUS` bp of the
+    other mate, the other part is paired with the other mate. In all other
+    cases with more than one alignment per mate, the pair is removed.
     """
-    def __init__(self, sam_file):
+    def __init__(self, sam_file, max_dist_same_locus=MAX_DIST_SAME_LOCUS):
         ReadPairGenerator.__init__(self)
         self.sam_file = sam_file
+        self.max_dist_same_locus = max_dist_same_locus
+
+    def _resolve(self, reads):
+        reads1 = [read for read in reads if read.is_read1]
+        reads2 = [read for read in reads if read.is_read2]
+        if len(reads1) > 0 and len(reads2) > 0 and len(reads1) + len(reads2) == len(reads):
+            return resolve_mates(reads1, reads2, self.max_dist_same_locus)
+        # no mate information: fall back to positional resolution
+        return PairedSamBamReadPairGenerator.resolve_chimeric(reads, self.max_dist_same_locus)
 
     @staticmethod
-    def resolve_chimeric(reads, max_dist_same_locus=500):
+    def resolve_chimeric(reads, max_dist_same_locus=MAX_DIST_SAME_LOCUS):
         """
+        Resolve read pairs from alignments without mate information.
+
+        Only used when the read1/read2 SAM flags are missing. Which read of
+        two alignments at the same locus is returned depends on the order of
+        the alignments, so a mate can be paired with its own chimeric part;
+        prefer :func:`~resolve_mates`.
+
         :return: read1, read2, is_chimeric
         """
         if len(reads) == 2:
             return reads[0], reads[1], False
         elif len(reads) == 3:
-            if reads[0].reference_id != reads[1].reference_id != reads[2].reference_id:
+            if len({read.reference_id for read in reads}) == 3:
                 return None, None, False
             else:
                 start0, stop0 = reads[0].pos, reads[0].pos + reads[0].alen
@@ -766,7 +917,7 @@ class PairedSamBamReadPairGenerator(ReadPairGenerator):
                 reads.append(read)
             else:
                 if len(reads) >= 2:
-                    read1, read2, is_chimeric = PairedSamBamReadPairGenerator.resolve_chimeric(reads)
+                    read1, read2, is_chimeric = self._resolve(reads)
                     if read1 is not None and read2 is not None:
                         yield (read1, read2)
                         if is_chimeric:
@@ -780,7 +931,7 @@ class PairedSamBamReadPairGenerator(ReadPairGenerator):
 
         # final reads
         if len(reads) >= 2:
-            read1, read2, is_chimeric = PairedSamBamReadPairGenerator.resolve_chimeric(reads)
+            read1, read2, is_chimeric = self._resolve(reads)
             if read1 is not None and read2 is not None:
                 yield (read1, read2)
                 if is_chimeric:
@@ -805,13 +956,11 @@ class SamBamReadPairGenerator(ReadPairGenerator):
     :code:`samtools sort -n`).
 
     Chimeric reads (mapping partially to multiple genomic locations),
-    such as output by BWA, are handled as follows: If both mate pairs
-    are chimeric, they are removed. If only one mate is chimeric, but
-    it is split into more than 2 alignments, it is also removed. If
-    one mate is chimeric and split into two alignments. If one part
-    of the chimeric alignment maps within 100bp of the regular alignment,
-    the read pair is kept and returned. In all other cases, the pair is
-    removed.
+    such as output by BWA, are resolved with :func:`~resolve_mates`: if one
+    mate is split into two alignments and one part maps within
+    :data:`MAX_DIST_SAME_LOCUS` bp of the other mate, the other part is
+    paired with the other mate. In all other cases with more than one
+    alignment per mate, the pair is removed.
     """
     def __init__(self, sam_file1, sam_file2, check_sorted=True):
         ReadPairGenerator.__init__(self)
@@ -824,7 +973,7 @@ class SamBamReadPairGenerator(ReadPairGenerator):
             raise ValueError("File {} does not exist!".format(self.sam_file2))
 
     def _iter_read_pairs(self, *args, **kwargs):
-        max_dist_same_locus = kwargs.get('max_dist_same_locus', 100)
+        max_dist_same_locus = kwargs.get('max_dist_same_locus', MAX_DIST_SAME_LOCUS)
         logger.info("Starting to generate read pairs from SAM")
 
         def _all_reads(iterator, last_read=None):
@@ -845,6 +994,9 @@ class SamBamReadPairGenerator(ReadPairGenerator):
                         self._unmappable_count += 1
                     next_read = next(iterator)
             except StopIteration:
+                # every read taken from the iterator has been handled; keeping
+                # the last one as 'next_read' would return it again as a group
+                next_read = None
                 if len(reads) == 0:
                     raise
             return reads[0].qname.encode(), reads, next_read
@@ -853,36 +1005,7 @@ class SamBamReadPairGenerator(ReadPairGenerator):
             """
             :return: read1, read2, is_chimeric
             """
-            if len(reads1) == len(reads2) == 1:
-                return reads1[0], reads2[0], False
-            elif (len(reads1) == 1 and len(reads2) == 2) or (len(reads2) == 1 and len(reads1) == 2):
-                if len(reads2) > len(reads1):
-                    reads1, reads2 = reads2, reads1
-
-                read2 = reads2[0]
-                match_pos2 = find_alignment_match_positions(read2, longest=True)[0]
-                if match_pos2 is None:
-                    return None, None, True
-
-                read1 = None
-                same_locus = False
-                for read in reads1:
-                    if read.reference_id != read2.reference_id:
-                        read1 = read
-                    else:
-                        match_pos1 = find_alignment_match_positions(read, longest=True)[0]
-                        if match_pos1 is None:
-                            return None, None, True
-
-                        if min(abs(match_pos1[0] - match_pos2[1]),
-                               abs(match_pos1[1] - match_pos2[0])) > max_dist_same_locus:
-                            read1 = read
-                        else:
-                            same_locus = True
-
-                if same_locus:
-                    return read1, read2, True
-            return None, None, False
+            return resolve_mates(reads1, reads2, max_dist_same_locus)
 
         with pysam.AlignmentFile(self.sam_file1) as sam1:
             with pysam.AlignmentFile(self.sam_file2) as sam2:
@@ -967,8 +1090,8 @@ class SamBamReadPairGenerator(ReadPairGenerator):
         internal _mapper attribute.
 
         :param strict: If True will filter if XS tag is present. If False,
-                       will filter only when XS tag is not 0. This is applied if
-                       alignments are from bowtie2.
+                       will filter only when XS is at least the alignment
+                       score (AS). This is applied if alignments are from bowtie2.
         """
         mask = Mask('multi-mapping', 'Mask reads that do not map uniquely (according to XS tag)',
                     ix=len(self.filters))
@@ -1012,9 +1135,21 @@ class FragmentRead(object):
 
     def re_distance(self):
         """
-        Get the distance of the alignment to the nearest restriction site.
+        Get the distance of the read's 5' end to the restriction site it points towards.
+
+        Hi-C reads are sequenced from the end of the molecule towards the
+        ligation junction, i.e. towards the fragment end for reads on the
+        + strand and towards the fragment start for reads on the - strand.
+        The sum of this distance for both reads of a pair approximates the
+        size of the sequenced DNA molecule. If the strand is unknown (0),
+        the distance to the nearest restriction site is returned.
+
         :return: int
         """
+        if self.strand > 0:
+            return abs(self.fragment.end - self.position)
+        if self.strand < 0:
+            return abs(self.position - self.fragment.start)
         return min(abs(self.position - self.fragment.start),
                    abs(self.position - self.fragment.end))
 
@@ -1246,9 +1381,12 @@ class ReadPairs(RegionPairsTable):
 
     def _read_fragment_info(self, read):
         chromosome = read.reference_name
+        # read positions are 0-based, fragments 1-based and end-inclusive
+        # (the bulk loaders use bisect_right on fragment ends to the same effect)
+        position = five_prime_position(read) + 1
         fragment_info = None
-        for row in self._regions.where(
-                        "(start <= %d) & (end >= %d) & (chromosome == b'%s')" % (read.pos, read.pos, chromosome)):
+        for row in self._regions.where("(start <= position) & (end >= position) & (chromosome == name)",
+                                       condvars={'position': position, 'name': chromosome.encode()}):
             fragment_info = [row['ix'], self._chromosome_to_ix[chromosome], row['start'], row['end']]
 
         if fragment_info is None:
@@ -1262,8 +1400,8 @@ class ReadPairs(RegionPairsTable):
         f_ix2, f_chromosome_ix2, f_start2, f_end2 = self._read_fragment_info(read2)
         r_strand1 = -1 if read1.flag & 16 else 1
         r_strand2 = -1 if read2.flag & 16 else 1
-        return ((read1.pos, r_strand1, f_ix1, f_chromosome_ix1, f_start1, f_end1),
-                (read2.pos, r_strand2, f_ix2, f_chromosome_ix2, f_start2, f_end2))
+        return ((five_prime_position(read1), r_strand1, f_ix1, f_chromosome_ix1, f_start1, f_end1),
+                (five_prime_position(read2), r_strand2, f_ix2, f_chromosome_ix2, f_start2, f_end2))
 
     def _read_pairs_fragment_info(self, read_pairs, threads=4, batch_size=1000000, timeout=600):
         """
@@ -1288,15 +1426,18 @@ class ReadPairs(RegionPairsTable):
 
         worker_pool = None
         t_pairs = None
+        producer_errors = []
+        stop_event = threading.Event()
         try:
-            manager = mp.Manager()
+            manager = spawn_manager()
             monitor = Monitor(manager=manager)
             input_queue = manager.Queue(maxsize=2*threads)
             output_queue = manager.Queue(maxsize=2*threads)
 
             monitor.set_generating_pairs(True)
             t_pairs = threading.Thread(target=_read_pairs_worker, args=(read_pairs, input_queue,
-                                                                        monitor, batch_size))
+                                                                        monitor, batch_size,
+                                                                        producer_errors, stop_event))
             t_pairs.daemon = True
             t_pairs.start()
 
@@ -1305,25 +1446,49 @@ class ReadPairs(RegionPairsTable):
                                               (monitor, input_queue, output_queue,
                                                fragment_infos, fragment_ends)) as worker_pool:
                 output_counter = 0
-                while output_counter < monitor.value() or not monitor.workers_idle() or monitor.is_generating_pairs():
+                seconds_without_output = 0
+                while True:
+                    if producer_errors:
+                        raise producer_errors[0]
+                    # Read the flag before the counter: the producer increments
+                    # the counter before clearing the flag, so a counter read
+                    # after seeing the flag cleared is final. Reading them in the
+                    # other order loses the last batch if the producer finishes
+                    # in between.
+                    if not monitor.is_generating_pairs() and output_counter >= monitor.value():
+                        break
                     try:
-                        read_pair_infos = output_queue.get(block=True, timeout=timeout)
-
-                        for read1_info, read2_info in msgpack.loads(read_pair_infos, strict_map_key=False):
-                            yield read1_info, read2_info
-                        output_counter += 1
-                        del read_pair_infos
+                        read_pair_infos = output_queue.get(block=True, timeout=1)
                     except Empty:
-                        logger.warning("Reached SAM pair generator timeout. This could mean that no "
-                                       "valid read pairs were found after filtering. "
-                                       "Check filter settings!")
+                        seconds_without_output += 1
+                        if seconds_without_output == timeout:
+                            logger.warning("No read pairs received for {}s. This could mean that no "
+                                           "valid read pairs were found after filtering. "
+                                           "Check filter settings!".format(timeout))
+                        continue
+                    seconds_without_output = 0
+                    if isinstance(read_pair_infos, Exception):
+                        raise read_pair_infos
+
+                    for read1_info, read2_info in msgpack.loads(read_pair_infos, strict_map_key=False):
+                        yield read1_info, read2_info
+                    output_counter += 1
+                    del read_pair_infos
+            if producer_errors:
+                raise producer_errors[0]
         finally:
+            # let the producer give up on a full queue, otherwise join() can
+            # wait forever when we stop early (error, Ctrl-C, closed generator)
+            stop_event.set()
             if worker_pool is not None:
                 worker_pool.terminate()
             if t_pairs is not None:
                 t_pairs.join()
 
     def _add_infos(self, fi1, fi2):
+        # left read: lower fragment index, or lower position on the same fragment
+        if (fi1[2], fi1[0]) > (fi2[2], fi2[0]):
+            fi1, fi2 = fi2, fi1
         r_pos1, r_strand1, f_ix1, f_chromosome_ix1, f_start1, f_end1 = fi1
         r_pos2, r_strand2, f_ix2, f_chromosome_ix2, f_start2, f_end2 = fi2
 
@@ -1342,12 +1507,6 @@ class ReadPairs(RegionPairsTable):
 
         self._add_pair(edge)
 
-    def _default_edge_list(self):
-        record = [None] * len(self._field_names_dict)
-        for name, ix in self._field_names_dict.items():
-            record[ix] = self._edge_field_defaults[name]
-        return record
-
     def add_read_pair(self, read_pair, flush=True):
         fi1, fi2 = self._read_pair_fragment_info(read_pair)
         self._add_infos(fi1, fi2)
@@ -1365,7 +1524,7 @@ class ReadPairs(RegionPairsTable):
                                    for _, edge_table in self._iter_edge_tables())
 
         edge = {}
-        with open_(read_pairs_file) as f:
+        with open_(read_pairs_file, 'rt') as f:
             for line in f:
                 line = line.rstrip()
                 if line == '':
@@ -1373,14 +1532,15 @@ class ReadPairs(RegionPairsTable):
 
                 fields = line.split("\t")
                 info1, info2 = fields[:7], fields[7:]
-                if int(info1[3]) > int(info2[3]):
+                # left read: lower fragment index, or lower position on the same fragment
+                if (int(info1[3]), int(info1[1])) > (int(info2[3]), int(info2[1])):
                     info1, info2 = info2, info1
 
                 edge['ix'] = self._pair_count
                 edge['source'] = int(info1[3])
                 edge['sink'] = int(info2[3])
                 edge['left_read_position'], edge['right_read_position'] = int(info1[1]), int(info2[1])
-                edge['left_read_strand'], edge['right_read_strand'] = info1[2], info2[2]
+                edge['left_read_strand'], edge['right_read_strand'] = int(info1[2]), int(info2[2])
                 edge['left_fragment_start'], edge['right_fragment_start'] = int(info1[5]), int(info2[5])
                 edge['left_fragment_end'], edge['right_fragment_end'] = int(info1[6]), int(info2[6])
                 edge['left_fragment_chromosome'], edge['right_fragment_chromosome'] = int(info1[4]), int(info2[4])
@@ -1411,8 +1571,10 @@ class ReadPairs(RegionPairsTable):
         worker_pool = None
         t_split = None
         all_stats = defaultdict(int)
+        producer_errors = []
+        stop_event = threading.Event()
         try:
-            queue_manager = mp.Manager()
+            queue_manager = spawn_manager()
             input_file_queue = queue_manager.Queue(maxsize=threads * 3)
             output_file_queue = queue_manager.Queue(maxsize=threads * 3)
 
@@ -1422,7 +1584,9 @@ class ReadPairs(RegionPairsTable):
                                                                        input_file_queue,
                                                                        monitor, batch_size,
                                                                        split_tmpdir,
-                                                                       check_sorted))
+                                                                       check_sorted,
+                                                                       producer_errors,
+                                                                       stop_event))
             t_split.daemon = True
             logger.debug("Launching SAM splitting thread")
             t_split.start()
@@ -1437,33 +1601,40 @@ class ReadPairs(RegionPairsTable):
                 output_counter = 0
                 cumulative_wait_time = 0
                 cumulative_load_time = 0
-                while output_counter < monitor.value() or not monitor.workers_idle() or monitor.is_generating_pairs():
+                s = datetime.now()
+                while True:
+                    if producer_errors:
+                        raise producer_errors[0]
+                    # flag before counter, see _read_pairs_fragment_info
+                    if not monitor.is_generating_pairs() and output_counter >= monitor.value():
+                        break
                     try:
-                        logger.debug("SAM output collection counter: {}".format(output_counter))
-                        s = datetime.now()
-                        output_data = output_file_queue.get(block=True)
-                        if isinstance(output_data, Exception):
-                            raise output_data
-                        input_file, read_pairs_file, chunk_stats = output_data
-                        w = datetime.now() - s
-                        logger.debug("Wait time: {}".format(w))
-                        cumulative_wait_time += w.total_seconds()
-
-                        s = datetime.now()
-                        os.remove(input_file)
-                        self.load_read_pairs_fragment_info_file(read_pairs_file)
-                        os.remove(read_pairs_file)
-                        for key, value in chunk_stats.items():
-                            all_stats[key] += value
-                        output_counter += 1
-                        l = datetime.now() - s
-                        logger.debug("Load time: {}".format(l))
-                        cumulative_load_time += l.total_seconds()
+                        output_data = output_file_queue.get(block=True, timeout=1)
                     except Empty:
-                        logger.warning("Reached SAM pair generator timeout. This could mean that no "
-                                       "valid read pairs were found after filtering. "
-                                       "Check filter settings!")
+                        continue
+                    logger.debug("SAM output collection counter: {}".format(output_counter))
+                    if isinstance(output_data, Exception):
+                        raise output_data
+                    input_file, read_pairs_file, chunk_stats = output_data
+                    w = datetime.now() - s
+                    logger.debug("Wait time: {}".format(w))
+                    cumulative_wait_time += w.total_seconds()
+
+                    s = datetime.now()
+                    os.remove(input_file)
+                    self.load_read_pairs_fragment_info_file(read_pairs_file)
+                    os.remove(read_pairs_file)
+                    for key, value in chunk_stats.items():
+                        all_stats[key] += value
+                    output_counter += 1
+                    l = datetime.now() - s
+                    logger.debug("Load time: {}".format(l))
+                    cumulative_load_time += l.total_seconds()
+                    s = datetime.now()
+            if producer_errors:
+                raise producer_errors[0]
         finally:
+            stop_event.set()
             if worker_pool is not None:
                 worker_pool.terminate()
             if t_split is not None:
@@ -1521,7 +1692,8 @@ class ReadPairs(RegionPairsTable):
         edge = {}
         for fi1, fi2 in self._read_pairs_fragment_info(read_pairs, batch_size=batch_size, threads=threads):
             source, sink = int(fi1[2]), int(fi2[2])
-            if source > sink:
+            # left read: lower fragment index, or lower position on the same fragment
+            if (source, int(fi1[0])) > (sink, int(fi2[0])):
                 source, sink = sink, source
                 fi1, fi2 = fi2, fi1
 
@@ -1645,6 +1817,8 @@ class ReadPairs(RegionPairsTable):
             return gaps, types
 
         def _sort_data(gaps, types):
+            if len(gaps) == 0:
+                return [], []
             points = zip(gaps, types)
             sorted_points = sorted(points)
             return zip(*sorted_points)
@@ -1744,6 +1918,7 @@ class ReadPairs(RegionPairsTable):
                     pb.update(i)
             if log_progress:
                 logger.debug("Total: {}. Valid: {}".format(total, total - filtered))
+            self._update_mappability()
         else:
             self._queued_filters.append(pair_filter)
 
@@ -1806,7 +1981,7 @@ class ReadPairs(RegionPairsTable):
         if minimum_distance is None:
             dists, inward_ratios, _, bins_sizes = self.get_ligation_structure_biases(**kwargs)
             minimum_distance = self._auto_dist(dists, inward_ratios, bins_sizes)
-        if minimum_distance:
+        if minimum_distance is not None:
             mask = self.add_mask_description('inward ligation error',
                                              'Mask read pairs that are inward facing and < {}bp apart'
                                              .format(minimum_distance))
@@ -1832,7 +2007,7 @@ class ReadPairs(RegionPairsTable):
         if minimum_distance is None:
             dists, _, outward_ratios, bins_sizes = self.get_ligation_structure_biases(**kwargs)
             minimum_distance = self._auto_dist(dists, outward_ratios, bins_sizes)
-        if minimum_distance:
+        if minimum_distance is not None:
             mask = self.add_mask_description('outward ligation error',
                                              'Mask read pairs that are outward facing and < {}bp apart'
                                              .format(minimum_distance))
@@ -1865,15 +2040,16 @@ class ReadPairs(RegionPairsTable):
         """
         Convenience function that applies an :class:`~ReDistanceFilter`.
 
-        :param maximum_distance: Maximum distance a read can have to the
-                                 nearest region border (=restriction site)
+        :param maximum_distance: Maximum sum of the distances of both reads'
+                                 5' ends to the restriction site each read
+                                 points towards
         :param queue: If True, filter will be queued and can be executed
                       along with other queued filters using
                       run_queued_filters
         """
         mask = self.add_mask_description('restriction site distance',
-                                         'Mask read pairs where the cumulative distance of reads to '
-                                         'the nearest RE site exceeds {}'.format(maximum_distance))
+                                         'Mask read pairs where the summed distance of the reads\' 5\' '
+                                         'ends to the RE site they point towards exceeds {}'.format(maximum_distance))
         re_filter = ReDistanceFilter(maximum_distance=maximum_distance, mask=mask)
         self.filter(re_filter, queue)
 
@@ -1942,8 +2118,10 @@ class ReadPairs(RegionPairsTable):
         raise IndexError("index out of range (%d)" % item)
 
     def __getitem__(self, item):
-        if isinstance(item, int):
-            edge = self.get_edge(item)
+        if isinstance(item, slice):
+            return [self[i] for i in range(*item.indices(len(self)))]
+        if isinstance(item, numbers.Integral):
+            edge = self.get_edge(int(item))
             fragment1 = GenomicRegion(start=edge.left_fragment_start,
                                       end=edge.left_fragment_end,
                                       chromosome=self._ix_to_chromosome[edge.left_fragment_chromosome],
@@ -1959,11 +2137,7 @@ class ReadPairs(RegionPairsTable):
                                       strand=edge.right_read_strand)
 
             return FragmentReadPair(left_read=left_read, right_read=right_read, ix=edge.ix)
-        else:
-            pairs = []
-            for row in self.edges.get_row_range(item):
-                pairs.append(self._pair_from_row(row))
-            return pairs
+        raise TypeError("ReadPairs indices must be integers or slices, not {}".format(type(item)))
 
     def __len__(self):
         l = 0
@@ -1975,43 +2149,51 @@ class ReadPairs(RegionPairsTable):
         """
         Convert this :class:`~ReadPairs` to a :class:`~fanc.Hic` object.
 
+        Each pair of fragments becomes a contact whose weight is the number
+        of valid (unfiltered) read pairs between them.
+
         :param file_name: Path to the :class:`~fanc.Hic` output file
         :param tmpdir: If True (or path to temporary directory) will
                        work in temporary directory until closed
         """
         hic = _hic_class(file_name=file_name, mode='w', tmpdir=tmpdir)
-        hic.add_regions(self.regions(), preserve_attributes=False)
+        hic.add_regions(self.regions, preserve_attributes=False)
+        n_regions = np.int64(len(hic.regions))
 
-        hic._disable_edge_indexes()
+        def contacts(pairs_edge_table):
+            # number of valid read pairs per fragment pair
+            valid = pairs_edge_table.col(pairs_edge_table._mask_field) == 0
+            sources = pairs_edge_table.col('source')[valid].astype(np.int64)
+            sinks = pairs_edge_table.col('sink')[valid].astype(np.int64)
+            return np.unique(sources * n_regions + sinks, return_counts=True)
 
-        n_pairs = len(self)
-        pairs_counter = 0
-        with RareUpdateProgressBar(max_value=n_pairs, silent=config.hide_progressbars,
-                                   prefix="Hi-C convert") as pb:
-            for _, pairs_edge_table in self._iter_edge_tables():
+        n_partitions = len(self._partition_breaks or []) + 1
+        progress = RareUpdateProgressBar(max_value=n_partitions * (n_partitions + 1) // 2,
+                                         silent=config.hide_progressbars, prefix="Hi-C convert")
 
-                partition_edge_buffer = defaultdict(lambda: defaultdict(int))
-                for row in pairs_edge_table:
-                    key = (row['source'], row['sink'])
-                    source_partition = self._get_partition_ix(key[0])
-                    sink_partition = self._get_partition_ix(key[1])
-                    partition_edge_buffer[(source_partition, sink_partition)][key] += 1
-                    pb.update(pairs_counter)
-                    pairs_counter += 1
-
-                for hic_partition_key, edge_buffer in viewitems(partition_edge_buffer):
-                    hic_edge_table = hic._edge_table(hic_partition_key[0], hic_partition_key[1])
-                    row = hic_edge_table.row
-
-                    for (source, sink), weight in viewitems(edge_buffer):
-                        row['source'] = source
-                        row['sink'] = sink
-                        row[hic._default_score_field] = float(weight)
-                        row.append()
-                    hic_edge_table.flush(update_index=False)
+        if list(hic._partition_breaks or []) == list(self._partition_breaks or []):
+            # each pairs table fills exactly one Hi-C table: write it complete, with indexes
+            with progress as pb:
+                for (i, j), pairs_edge_table in self._iter_edge_tables():
+                    pb.update(i * n_partitions - i * (i - 1) // 2 + j - i)
+                    keys, counts = contacts(pairs_edge_table)
+                    for _ in hic._append_edge_arrays(keys // n_regions, keys % n_regions,
+                                                     counts.astype(np.float64), finished=True):
+                        pass
+        else:
+            # a Hi-C table can receive rows from several pairs tables
+            parts = []
+            with progress as pb:
+                for (i, j), pairs_edge_table in self._iter_edge_tables():
+                    pb.update(i * n_partitions - i * (i - 1) // 2 + j - i)
+                    parts.append(contacts(pairs_edge_table))
+            if parts:
+                keys = np.concatenate([k for k, _ in parts])
+                counts = np.concatenate([c for _, c in parts])
+                for _ in hic._append_edge_arrays(keys // n_regions, keys % n_regions,
+                                                 counts.astype(np.float64), finished=True):
+                    pass
         hic.flush()
-
-        hic._enable_edge_indexes()
 
         return hic
 
@@ -2045,8 +2227,25 @@ class ReadPairs(RegionPairsTable):
     
     @classmethod
     def merge(cls, pairs, *args, **kwargs):
+        """
+        Merge two or more :class:`~ReadPairs` objects.
+
+        Only read pairs that pass the filters of their input object are
+        merged; the merged object has no pair filters applied. Read filter
+        statistics are summed. Pairs are numbered anew, so that each pair
+        index (used e.g. by the PCR duplicate filter) is unique.
+
+        :param pairs: list of :class:`~ReadPairs`
+        :param args: Positional arguments passed to the constructor of
+                     the merged object
+        :param kwargs: Keyword arguments passed to the constructor of
+                       the merged object
+        :return: merged :class:`~ReadPairs`
+        """
+        pairs = list(pairs)
         merged_pairs = super(ReadPairs, cls).merge(pairs, *args, **kwargs)
-        
+        merged_pairs._renumber_pairs()
+
         read_stats = defaultdict(int)
         for pair in pairs:
             try:
@@ -2054,10 +2253,25 @@ class ReadPairs(RegionPairsTable):
                     read_stats[key] += value
             except AttributeError:
                 pass
-            
+
         merged_pairs.meta.read_filter_stats = read_stats
-        
+
         return merged_pairs
+
+    def _renumber_pairs(self):
+        """
+        Assign consecutive pair indexes to all stored pairs (in edge table
+        order, including masked pairs), and continue from there for pairs
+        added later.
+        """
+        offset = 0
+        for _, edge_table in self._iter_edge_tables():
+            n = edge_table._original_len()
+            if n > 0:
+                edge_table.modify_column(colname='ix', column=np.arange(offset, offset + n))
+            offset += n
+        self._pair_count = offset
+        self.flush()
 
 
 class FragmentReadPair(object):
@@ -2069,6 +2283,18 @@ class FragmentReadPair(object):
         self.left = left_read
         self.right = right_read
         self.ix = ix
+
+    def _upstream_downstream(self):
+        """
+        Return the reads in genomic order.
+
+        Pairs are stored with the read on the lower fragment first. Files
+        written by earlier versions kept reads on the same fragment in
+        mate order, so these are ordered by position here.
+        """
+        if self.is_same_fragment() and self.left.position > self.right.position:
+            return self.right, self.left
+        return self.left, self.right
 
     def is_same_chromosome(self):
         """
@@ -2083,8 +2309,8 @@ class FragmentReadPair(object):
         """
         Check if reads form an "inward-facing" pair.
 
-        A pair is considered inward-facing if the left read maps
-        to the plus the right read to the minus strand and both
+        A pair is considered inward-facing if the upstream read maps
+        to the plus and the downstream read to the minus strand and both
         reads map to the same chromosome.
 
         :return: True if reads are inward-facing, False otherwise
@@ -2092,7 +2318,8 @@ class FragmentReadPair(object):
         if not self.is_same_chromosome():
             return False
 
-        if self.left.strand == 1 and self.right.strand == -1:
+        upstream, downstream = self._upstream_downstream()
+        if upstream.strand == 1 and downstream.strand == -1:
             return True
         return False
 
@@ -2100,8 +2327,8 @@ class FragmentReadPair(object):
         """
         Check if reads form an "outward-facing" pair.
 
-        A pair is considered outward-facing if the left read maps
-        to the minus the right read to the plus strand and both
+        A pair is considered outward-facing if the upstream read maps
+        to the minus and the downstream read to the plus strand and both
         reads map to the same chromosome.
 
         :return: True if reads are outward-facing, False otherwise
@@ -2109,7 +2336,8 @@ class FragmentReadPair(object):
         if not self.is_same_chromosome():
             return False
 
-        if self.left.strand == -1 and self.right.strand == 1:
+        upstream, downstream = self._upstream_downstream()
+        if upstream.strand == -1 and downstream.strand == 1:
             return True
         return False
 
@@ -2225,6 +2453,12 @@ class ReadFilter(object):
         raise NotImplementedError("ReadFilters must implement valid_read function")
 
 
+def _require_alignment(read, filter_name):
+    if isinstance(read, MinimalRead):
+        raise ValueError("{} needs SAM/BAM alignments; read pairs from text files do not "
+                         "have the required information".format(filter_name))
+
+
 class QualityFilter(ReadFilter):
     """
     Filter mapped reads based on mapping quality.
@@ -2244,6 +2478,7 @@ class QualityFilter(ReadFilter):
         """
         Check if a read has a mapq >= cutoff.
         """
+        _require_alignment(read, 'QualityFilter')
         return read.mapq >= self.cutoff
 
     def __reduce__(self):
@@ -2274,6 +2509,7 @@ class ContaminantFilter(ReadFilter):
         """
         Check if a read also maps to a contaminant
         """
+        _require_alignment(read, 'ContaminantFilter')
         if read.qname in self.contaminant_names:
             return False
         return True
@@ -2302,6 +2538,7 @@ class BwaMemQualityFilter(ReadFilter):
         """
         Check if a read has a high alignment score.
         """
+        _require_alignment(read, 'BwaMemQualityFilter')
         if read.alen:
             return float(read.get_tag('AS')) / read.alen >= self.cutoff
         return False
@@ -2317,9 +2554,10 @@ class UniquenessFilter(ReadFilter):
 
     def __init__(self, strict=True, mask=None):
         """
-        :param strict: If True, valid_read checks only for the
-                       presence of an XS tag. If False, the value
-                       of an XS tag also has to be different from 0.
+        :param strict: If True, reads with an XS tag (score of the
+                       best alternative alignment) are invalid. If False,
+                       only reads whose XS is at least their alignment
+                       score (AS) are invalid.
         :param mask: Optional Mask object describing the mask
                      that is applied to filtered reads.
         """
@@ -2513,46 +2751,60 @@ class PCRDuplicateFilter(FragmentReadPairFilter):
             self._mark_duplicates(edge_table)
 
         n_dups = len(self.duplicates_set)
-        percent_dups = 1. * n_dups / original_len
+        percent_dups = 1. * n_dups / original_len if original_len > 0 else 0.
         logger.info("PCR duplicate stats: " +
                     "{} ({:.1%}) of pairs marked as duplicate. ".format(n_dups, percent_dups) +
                     " (multiplicity:occurances) " +
                     " ".join("{}:{}".format(k, v) for k, v in self.duplicate_stats.items()))
 
     def _mark_duplicates(self, edge_table):
-        pairs = [
+        """
+        Mark pairs as duplicates if both their left and right read positions
+        are within self.threshold of an earlier, non-duplicate pair
+        ("representative") on the same chromosome pair.
+
+        Pairs are swept in order of (chromosomes, left position, right position).
+        Representatives are indexed by right position, so each pair is only
+        compared to representatives with a right position within the threshold,
+        independent of any other pairs that sort in between.
+        """
+        pairs = sorted(
             (
-                row['ix'],
                 row['left_fragment_chromosome'], row['right_fragment_chromosome'],
-                row['left_read_position'], row['right_read_position']
-             ) for row in edge_table._iter_visible_and_masked()
-        ]
-        pairs = sorted(pairs, key=lambda p: p[3])
+                row['left_read_position'], row['right_read_position'],
+                row['ix']
+            ) for row in edge_table._iter_visible_and_masked()
+        )
 
-        current_positions = {}
-        current_duplicates = {}
-        for ix, left_chromosome, right_chromosome, left_position, right_position in pairs:
+        threshold = self.threshold
+        current_chromosomes = None
+        representatives = {}  # right position -> (left position, representative ix)
+        cluster_sizes = defaultdict(int)  # representative ix -> pairs in cluster
+        for left_chromosome, right_chromosome, left_position, right_position, ix in pairs:
             chromosomes = (left_chromosome, right_chromosome)
+            if chromosomes != current_chromosomes:
+                current_chromosomes = chromosomes
+                representatives = {}
 
-            # case 1: no current duplicates
-            if current_positions.get(chromosomes) is None:
-                current_positions[chromosomes] = (left_position, right_position)
-                current_duplicates[chromosomes] = 1
-                continue
+            duplicate_of = None
+            for candidate_right_position in range(right_position - threshold,
+                                                  right_position + threshold + 1):
+                representative = representatives.get(candidate_right_position)
+                # sorted by left position, so left_position >= representative left position
+                if representative is not None and left_position - representative[0] <= threshold:
+                    duplicate_of = representative[1]
+                    break
 
-            # case 2: found duplicate
-            if (abs(left_position - current_positions[chromosomes][0]) <= self.threshold and
-                    abs(right_position - current_positions[chromosomes][1]) <= self.threshold):
+            if duplicate_of is None:
+                representatives[right_position] = (left_position, ix)
+                cluster_sizes[ix] = 1
+            else:
                 self.duplicates_set.add(ix)
-                current_duplicates[chromosomes] += 1
-                continue
+                cluster_sizes[duplicate_of] += 1
 
-            # update statistics
-            if current_duplicates[chromosomes] > 1:
-                self.duplicate_stats[current_duplicates[chromosomes]] += 1
-
-            current_positions[chromosomes] = (left_position, right_position)
-            current_duplicates[chromosomes] = 1
+        for size in cluster_sizes.values():
+            if size > 1:
+                self.duplicate_stats[size] += 1
 
     def valid_pair(self, pair):
         """
@@ -2592,8 +2844,12 @@ class OutwardPairsFilter(FragmentReadPairFilter):
 
 class ReDistanceFilter(FragmentReadPairFilter):
     """
-    Filters read pairs where the sum of distances of each read to its nearest
-    restriction site is larger than a certain distance.
+    Filters read pairs where the sum of distances of each read's 5' end to
+    the restriction site it points towards is larger than a certain distance.
+
+    This sum approximates the size of the sequenced DNA molecule, so pairs
+    exceeding the expected library fragment size are unlikely to originate
+    from a ligation junction. See :func:`~FragmentRead.re_distance`.
     """
 
     def __init__(self, maximum_distance=10000, mask=None):
@@ -2602,12 +2858,10 @@ class ReDistanceFilter(FragmentReadPairFilter):
 
     def valid_pair(self, pair):
         """
-        Check sum of restriction site distances < maximum_distance.
+        Check sum of restriction site distances <= maximum_distance.
         """
-        d1 = min(abs(pair.left.position - pair.left.fragment.start),
-                 abs(pair.left.position - pair.left.fragment.end))
-        d2 = min(abs(pair.right.position - pair.right.fragment.start),
-                 abs(pair.right.position - pair.right.fragment.end))
+        d1 = pair.left.re_distance()
+        d2 = pair.right.re_distance()
 
         if d1 + d2 > self.maximum_distance:
             return False
